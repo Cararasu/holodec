@@ -1,0 +1,307 @@
+# holodec roadmap
+
+Working plan for the Odin rewrite. It builds on what the thesis taught: accuracy needs testing,
+assumptions must be explicit and revocable, and later layers must be able to feed facts back to
+earlier ones.
+
+Status as of 2026-12-21: layers 0 and 1 work for classic AVR (`src/`, 19 tests passing).
+
+---
+
+## Guiding rules
+
+These apply to every phase. A feature that breaks one of them is not done.
+
+1. **Every layer can be executed.** Flat IR, SSA and AST each get an interpreter. The test
+   programs (starting with the Fibonacci binaries) are run at every layer and must give the
+   same results as the C source. This is how "correct" is checked instead of claimed.
+2. **Lower layers never change once built; facts flow back.** L1 (lifted instructions) is never
+   modified. Everything above is derived from it plus a set of facts, and can be thrown away
+   and rebuilt.
+3. **Every fact has a source:** `Proven`, `Binary_Metadata`, `Calling_Convention`,
+   `Heuristic` or `User`. Output can show which results depend on non-proven facts. Turning
+   an assumption off must be possible and must make the dependent results go away.
+4. **Measure, don't anecdote.** Every phase ends with exit criteria checked by a test or a
+   metric over a corpus, not by reading two outputs.
+5. **AVR first, all the way to readable output, before the second architecture.** One
+   architecture end to end teaches more than two half-finished ones.
+
+---
+
+## Phase 0: Housekeeping (small)
+
+- [ ] Commit the WIP on `rebuild` (the ~80 C++ changes) as a checkpoint, then commit `src/`,
+      `tests/`, `ROADMAP.md` separately.
+- [ ] Move `main/`, `main2/`, `main3/`, `cyaml/`, `CMakeLists.txt`, `holodec.sln` etc. into
+      `legacy/` (or delete them on this branch; they stay in history). Keep `workingdir/`.
+- [ ] Replace the old `README.md` with a short description of the new design; link
+      `src/README.md` and this roadmap.
+- [ ] CI: GitHub Actions running `odin build src -vet -strict-style` and `odin test tests` on
+      Windows and Linux. Pin the Odin nightly version used.
+- [ ] `ols.json` for the Odin language server in VS Code.
+
+**Exit:** CI is green on a clean checkout.
+
+---
+
+## Phase 1: Make layer 1 trustworthy (AVR)
+
+Today the per-instruction expectations come from reading the manual by hand. This phase
+replaces that with an independent oracle and adds the inputs later phases need.
+
+### 1.1 Toolchain and corpus
+- [ ] Install `avr-gcc`, `avr-objdump` and `simavr` (easiest in WSL; MSYS2 also packages
+      avr-gcc).
+- [ ] `corpus/`: small C programs (the thesis examples, plus loops, switch statements,
+      function pointers, structs, 8/16/32/64-bit arithmetic, division helpers, varargs).
+      A script builds each at `-O0 -O1 -O2 -Os` for 2–3 devices (e.g. atmega328p,
+      atmega2560) as ELF with debug info plus a stripped `.hex`.
+- [ ] Keep the corpus build reproducible (script + pinned toolchain version); commit sources,
+      not necessarily binaries.
+
+### 1.2 Differential testing against simavr
+- [ ] A small C harness on simavr's library: set registers, SREG, SP and a memory window,
+      execute exactly one instruction, dump the state. Called from Odin as a subprocess
+      (start with JSON lines; `foreign import` later if needed).
+- [ ] Per opcode class, generate random machine states (biased toward edge values: 0x00,
+      0x7F, 0x80, 0xFF, carry in/out) and compare simavr's result with `ir.execute`.
+- [ ] Run it over every decodable opcode word, not just a hand-picked list.
+- [ ] Fix every mismatch, or record it as a documented modelling choice (e.g. the undefined
+      `ld r26, X+` cases).
+- [ ] Cross-check the decoder text against `avr-objdump` for the whole corpus.
+
+**Exit:** 0 unexplained mismatches over N≥1000 random states per opcode class; disassembly
+matches `avr-objdump` for every corpus binary.
+
+### 1.3 Device profiles
+- [ ] Replace `avr.Config` booleans with device profiles in a data file: flash size, return
+      address bytes, RAM start/end, which of RAMPZ/EIND/RAMPD exist, the I/O map, and the
+      interrupt vector count and size.
+- [ ] Mark I/O ranges as **volatile memory regions** (needed by the optimiser in phase 5).
+- [ ] `-device=atmega328p` on the CLI; infer a default from the ELF `e_flags` where possible.
+
+### 1.4 ELF loader
+- [ ] Small ELF32 reader: program headers to segments, section headers, `.symtab`.
+      (AVR ELFs map `.data` to 0x800000+; translate to `dmem` and the load address in flash.)
+- [ ] Symbols become `Binary_Metadata` facts (function names and sizes). This is the ground
+      truth for evaluating function discovery.
+- [ ] Optional: read DWARF just enough for function parameters/return types, as ground truth
+      for phase 4. Keep it test-only; the decompiler itself must not depend on it.
+
+### 1.5 Robustness and performance
+- [ ] Vector table entries from the device profile instead of the "jumps before reset"
+      heuristic (keep the heuristic for unknown devices).
+- [ ] Don't always add address 0 as an entry when the file format says otherwise; add
+      `-no-default-entry`.
+- [ ] Measure lifting and discovery time on `media_unit_fw.hex`; set a budget (e.g. under
+      50 ms) and keep it in CI.
+- [ ] Decide what happens on overlapping instructions (already representable: instructions are
+      keyed by address); add a test with a deliberately overlapping jump.
+
+**Phase 1 exit:** the oracle tests pass, the corpus disassembles identically to objdump, and
+discovered function entries reach ≥95% recall against ELF symbols for non-indirect code.
+
+---
+
+## Phase 2: Fact store and function composition (layer 2)
+
+### 2.1 Fact store
+- [ ] `facts` package. A fact has a subject (code address, function, call site, register or
+      memory location), a kind, a value, a source, and an id.
+      First kinds: `Function_Entry`, `No_Return`, `Jump_Targets`, `Call_Target`,
+      `Call_Contract` (phase 4), `Location_Value` (e.g. avr-gcc's `r1 == 0`), `Stack_Delta`.
+- [ ] Conflict rule: `User` > `Proven` > `Binary_Metadata` > `Calling_Convention` > `Heuristic`.
+      Keep losing facts too, so the UI can show "the heuristic said X, you overrode it".
+- [ ] Dependency tracking: every derived artifact (function CFG, SSA, AST) records the fact
+      ids it read. Changing a fact marks exactly those artifacts dirty. Start simple: a
+      generation counter per function plus a read set.
+- [ ] Serialization: user facts are saved in a project file next to the binary, so
+      decisions survive restarts.
+
+### 2.2 Function composition
+- [ ] A function = entry plus the blocks reachable from it without crossing a call edge.
+- [ ] Blocks reachable from two entries (shared epilogues, code after a `jmp` into another
+      function): detect tail calls (a jump to a known entry), otherwise allow a block to belong
+      to several functions.
+- [ ] No-return detection: a function with no reachable return (e.g. `_exit`'s infinite loop)
+      produces a `No_Return` fact (Proven), which removes the assumed `Call_Return` edges at its
+      call sites, which can remove blocks. This is the first real feedback loop: test it.
+- [ ] Call graph plus strongly connected components (needed for recursion in phase 4).
+- [ ] Re-run discovery from new facts without lifting again (L1 cache).
+
+**Exit:** function boundaries in the corpus match ELF symbols (report precision/recall);
+setting or removing a `No_Return` fact rebuilds only the affected functions (test).
+
+---
+
+## Phase 3: SSA construction (layer 3)
+
+- [ ] SSA data structure: per function, an arena (`virtual.Arena`) so rebuilding means
+      `free_all`. Blocks with phis listed separately and terminators on the block, as the
+      `main2` sketch already had.
+- [ ] Construction with Braun et al. 2013 ("Simple and Efficient Construction of SSA Form")
+      straight from the flat IR, including removal of trivial phis.
+- [ ] Variables: each root register and flag. Sub-registers (needed for x86 later) as reads
+      and writes of root pieces; design it now even if AVR doesn't need it.
+- [ ] Memory: start with one SSA memory value per space; prepare the region split (phase 5).
+- [ ] Call sites with a conservative contract: every register and memory space in and out.
+- [ ] **SSA interpreter.** Run the Fibonacci tests (and later the whole corpus) through SSA.
+      Calls are executed by interpreting the callee's SSA (or by falling back to flat IR).
+- [ ] SSA validator: dominance of definitions, phi argument count equals predecessor count,
+      widths.
+
+**Exit:** every corpus test program gives identical results when executed from SSA as from
+flat IR.
+
+---
+
+## Phase 4: Signatures and inter-procedural analysis
+
+This was the thesis's hardest unsolved part. The design change: contracts live on call sites
+(and on functions as defaults), start conservative, and are refined by facts with sources.
+
+- [ ] Contract per location: inputs `used | unused`; outputs `preserved | clobbered |
+      written | delta(+k)`; memory regions `read | written | untouched`.
+- [ ] **Bottom-up over SCCs of the call graph** (Van Emmerik's preservation analysis):
+      callee-saved registers, stack-pointer delta, parameters (live at entry). Recursion and
+      mutual recursion are handled by iterating within an SCC to a fixed point, which the thesis
+      could not do.
+- [ ] **Top-down:** which return values are used by any caller. Only valid under a
+      closed-world assumption, so this produces facts with source `Heuristic`, and indirect
+      calls break it.
+- [ ] Calling-convention profiles as data, e.g. avr-gcc: args r25..r8, return r25:r22..,
+      call-saved r2–r17, r28, r29, `r1 == 0` at call boundaries, `r0` scratch.
+      Facts with source `Calling_Convention`, switchable per function.
+- [ ] Indirect calls get the ABI contract (marked assumed), until resolved.
+- [ ] User overrides of a contract, which mark callers dirty and rebuild them.
+- [ ] Group byte registers into wider parameters (r25:r22 as one 32-bit argument) when every
+      use treats them together: dataflow evidence (`Proven`), otherwise ABI (`Calling_Convention`).
+
+**Exit:** on the corpus, signature accuracy against DWARF (parameter count and width, return
+width) is reported per optimisation level, separately for proven-only and with ABI facts.
+Turning ABI facts off still gives correct (if noisier) output.
+
+---
+
+## Phase 5: Optimisation passes
+
+Every rule must preserve executable semantics: after each pass, the SSA interpreter must
+still pass the corpus tests.
+
+### 5.1 Conservative (no assumptions)
+- [ ] Dead code elimination, copy propagation, constant folding (reuse `ir.eval_*`).
+- [ ] Peephole framework. Each rule has a unit test that evaluates before and after on
+      random inputs (exhaustively for widths ≤ 8 bits).
+- [ ] Rules carried over from the thesis, re-done with tests:
+      append/split simplification, flag patterns to comparisons (unsigned and signed `<`,
+      `<=`, ...), multi-byte arithmetic fusion (add/adc chains into one 32-bit add, sub/sbc,
+      cp/cpc chains into one compare), `x - 0xFFFFFFFF` to `x + 1`.
+
+### 5.2 With assumptions (tagged)
+- [ ] Stack frame not aliasable (source `Heuristic`): split memory into stack slots and
+      promote them to variables. Spills and saved registers disappear.
+- [ ] Volatile regions from the device profile are never optimised; everything else can be.
+- [ ] `r1 == 0` (avr-gcc) as a `Calling_Convention` fact.
+- [ ] Two SSA variants, conservative and with assumptions. Every expression in the second
+      records which facts it relies on and which conservative expression it came from.
+
+**Exit:** the iterative Fibonacci in SSA is reduced to 32-bit operations with no flag or
+byte-split noise, with assumptions on; with assumptions off it is correct but longer.
+Both variants pass the corpus execution tests.
+
+---
+
+## Phase 6: Leaving SSA and building the AST (layer 4)
+
+- [ ] SSA destruction with parallel copies on phi edges plus interference-based coalescing
+      (Sreedhar et al. 1999 "Method I"; Boissinot et al. 2009). Regression test: the
+      `first`/`second` swap in the iterative Fibonacci loop that the thesis output lost.
+- [ ] Control-flow structuring based on "No More Gotos" (Yakdan et al., NDSS 2015), which the
+      thesis implementation was based on; gotos only as a last resort, counted.
+- [ ] AST: statements, expressions, typed variables (width and signedness from the operations
+      that use them; real type recovery comes later).
+- [ ] Expression simplification on the AST (not while printing).
+- [ ] **AST interpreter**, same corpus tests again.
+- [ ] Variable naming: parameters `arg_N`, return `result`, locals by role; user renames are
+      facts.
+
+**Exit:** both Fibonacci functions print as code a reader recognises as the C source, the
+AST interpreter agrees with the binary on the corpus, and the goto count is reported.
+
+---
+
+## Phase 7: Output and interaction (layer 5)
+
+- [ ] Pseudo-C printer. Results that depend on non-proven facts are marked (e.g. a comment
+      or highlight naming the assumption).
+- [ ] CLI commands: `list`, `show <function>`, `fact set/unset ...`; each re-runs only what is
+      dirty.
+- [ ] JSON export of every layer (blocks, functions, contracts, SSA, AST) for external tools
+      and for diffing outputs between versions.
+- [ ] Later: interactive UI. Options: an HTML viewer fed by the JSON export, or a native Odin
+      UI (microui/raylib from `vendor:`). Decide after the CLI workflow has been used for a while.
+
+**Exit:** changing a call-site signature from the CLI rebuilds the affected callers and the
+printed code changes accordingly, with no full restart.
+
+---
+
+## Phase 8: Second architecture (x86-32/64)
+
+Start only after phase 6 works for AVR.
+
+- [ ] Prerequisite: operands wider than 64 bits (SSE/AVX). Replace `u64` values with a wide
+      value type in IR, interpreter and folding (`core:math/big` or a fixed 512-bit type).
+- [ ] Decision point: how to write the semantics.
+      Options: (a) capstone for decoding plus semantics in our own spec language;
+      (b) Ghidra SLEIGH specs through a C shim around libsla (Odin can't call C++);
+      (c) hand-written Odin builder code as for AVR.
+      Recommendation: (a) or (b); hand-writing x86 semantics is where the thesis bugs were.
+      Whichever is chosen, it is checked against **Unicorn**, the same way phase 1 checks AVR
+      against simavr.
+- [ ] If (a): the spec language. It produces exactly the `ir.Builder` calls the AVR lifter makes
+      today; port AVR to it as the first test, and check the generated IR is identical.
+- [ ] Sub-registers with `zero_extends_parent` (already in `arch.Register`), flags as separate
+      registers, segment registers.
+- [ ] Loaders: ELF64 and PE.
+- [ ] Calling conventions: SysV x86-64, Microsoft x64, cdecl/stdcall.
+- [ ] Stack-pointer delta analysis becomes essential (x86 `ret` is just a load and a jump).
+
+**Exit:** x86-64 corpus (gcc and clang, -O0..-O2) passes the same layer-by-layer execution tests.
+
+---
+
+## Phase 9: Evaluation and further work
+
+- [ ] Benchmark report generated from the corpus: function boundary F1, signature accuracy,
+      execution equivalence, readability (lines, gotos, variable count), per optimisation level.
+- [ ] Comparison with Ghidra (which supports AVR8) on the same corpus and metrics.
+- [ ] Jump tables and switch recovery: value-set analysis on SSA produces `Jump_Targets` facts,
+      which flow back into L2.
+- [ ] Type recovery (structs, pointers, arrays), in the spirit of TIE / Mycroft.
+- [ ] Scripting or plugin interface for custom passes and facts.
+
+---
+
+## Order of the next concrete steps
+
+1. Phase 0 completely (commit, legacy move, CI).
+2. 1.1 toolchain and a first corpus of ~10 programs.
+3. 1.4 ELF loader (gives ground truth early).
+4. 1.2 simavr harness: the biggest increase in confidence per effort.
+5. 2.1 fact store, then 2.2 function composition with the `No_Return` feedback loop.
+6. Phase 3, with the SSA interpreter written alongside the SSA builder, not after it.
+
+## Open questions and risks
+
+- **Odin and C++:** SLEIGH, and most existing lifters, are C++. Option (b) in phase 8 needs a C
+  shim; budget for it or choose (a).
+- **Interpreter speed:** fuzzing and corpus execution at three layers need a fast enough
+  interpreter. Measure in phase 1; if needed, compile the flat IR of a block into a compact
+  bytecode.
+- **Closed-world analysis:** top-down return-value pruning is wrong whenever an indirect caller
+  is missed. Keeping it as a `Heuristic` fact (shown, revocable) is the mitigation.
+- **Self-modifying code / `spm`:** out of scope; `spm` is an opaque intrinsic and the output
+  should say so.
+- **Scope creep:** types, a GUI and the second architecture are the usual time sinks. Each
+  starts only after its prerequisite phase meets its exit criteria.

@@ -1,0 +1,83 @@
+package tests
+
+import "core:testing"
+import "../src/blocks"
+
+// End to end: run the compiled fibonacci functions from the thesis test binaries through
+// the lifted IR and compare with the C source's results. This checks decoder, lifter and
+// interpreter together against ground truth that does not come from this code.
+
+FIB_ENTRY :: u64(0x28)
+RETURN_SENTINEL :: u64(0xFFF0) // a byte address with no code: reaching it means "returned"
+
+@(private = "file")
+fib :: proc(n: u32) -> u32 {
+	a, b: u32 = 0, 1
+	for _ in 0 ..< n do a, b = b, a + b
+	return a
+}
+
+// Calls the function at FIB_ENTRY like avr-gcc code would: argument in r25:r22, result in
+// r25:r22, return address on the stack.
+@(private = "file")
+call_fib :: proc(t: ^testing.T, f: ^Fixture, n: u32) -> (result: u32, steps: int, ok: bool) {
+	SP_TOP :: 0x045F
+	set_sp(f, SP_TOP)
+	// ABI assumption (avr-gcc): r1 is the always-zero register. The function relies on it.
+	set_r(f, 1, 0)
+	ret_word := RETURN_SENTINEL / 2
+	poke(f, SP_TOP, u8(ret_word))
+	poke(f, SP_TOP - 1, u8(ret_word >> 8))
+	set_sp(f, SP_TOP - 2)
+	for i in 0 ..< u8(4) do set_r(f, 22 + i, u64(n >> (8 * i)) & 0xFF)
+
+	pc, n_steps, res := blocks.run(&f.store, &f.m, FIB_ENTRY, RETURN_SENTINEL, 5_000_000)
+	if !testing.expectf(t, res == .Reached_Stop, "fib(%d): stopped with %v at 0x%x after %d steps", n, res, pc, n_steps) do return 0, n_steps, false
+	testing.expect_value(t, get_sp(f), SP_TOP)
+	for i in 0 ..< u8(4) do result |= u32(get_r(f, 22 + i)) << (8 * i)
+	return result, n_steps, true
+}
+
+@(test)
+fibonacci_iterative_runs_correctly :: proc(t: ^testing.T) {
+	f: Fixture
+	testing.expect(t, fixture_init_hex(&f, FIBSEQ_HEX))
+	defer fixture_destroy(&f)
+	for n in u32(0) ..= 40 {
+		got, _, ok := call_fib(t, &f, n)
+		if ok do testing.expectf(t, got == fib(n), "fib(%d): got %d, want %d", n, got, fib(n))
+	}
+}
+
+@(test)
+fibonacci_recursive_runs_correctly :: proc(t: ^testing.T) {
+	f: Fixture
+	testing.expect(t, fixture_init_hex(&f, FIBREC_HEX))
+	defer fixture_destroy(&f)
+	for n in u32(0) ..= 15 {
+		got, _, ok := call_fib(t, &f, n)
+		if ok do testing.expectf(t, got == fib(n), "fib(%d): got %d, want %d", n, got, fib(n))
+	}
+}
+
+@(test)
+discovery_finds_fibonacci_blocks :: proc(t: ^testing.T) {
+	f: Fixture
+	testing.expect(t, fixture_init_hex(&f, FIBREC_HEX))
+	defer fixture_destroy(&f)
+	entries := []blocks.Entry{{0, .Binary_Entry}}
+	d := blocks.discover(&f.store, entries)
+	defer blocks.discovery_destroy(&d)
+
+	testing.expect_value(t, len(d.failed), 0)
+	// the recursive call is found and marked as a function entry
+	found := false
+	for e in d.functions do if e.addr == FIB_ENTRY && e.source == .Call_Target do found = true
+	testing.expect(t, found)
+	// blocks start at every branch target and after every call
+	for start in ([]u64{0x28, 0x42, 0x4c, 0x5e, 0x78, 0x82, 0x8c, 0x94}) {
+		testing.expectf(t, start in d.block_at, "no block at 0x%x", start)
+	}
+	last := d.blocks[d.block_at[0x94]]
+	testing.expect(t, last.is_return)
+}
