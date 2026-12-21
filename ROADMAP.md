@@ -42,8 +42,8 @@ These apply to every phase. A feature that breaks one of them is not done.
       Windows and Linux. Pin the Odin nightly version used. (Pinned to release `dev-2026-03`.)
 - [x] `ols.json` for the Odin language server in VS Code.
 
-**Exit:** CI is green on a clean checkout. (Verified locally on a fresh clone; GitHub CI runs
-once the branch is pushed.)
+**Exit:** CI is green on a clean checkout. (Done: first run green on ubuntu-latest and
+windows-latest.)
 
 ---
 
