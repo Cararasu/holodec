@@ -1,18 +1,41 @@
+# holodec
 
-# HoloDec
-The goal of HoloDec is to write an open source decompiler for x86/x86-64 binaries. For starters only ELF binaries with x86-64 will be supported, but the process is going to be extendable to support multiple architectures.
-## Currently Planned Features
-* Support of x86, x86-64, ARM and MIPS instruction sets (ARM and MIPS at a later point)
-* Support of ELF and PE binaries
-* Scripting support for dynamically interacting with the program, so that results of all steps can be changed or overwritten
-* Recursive descending disassembler(in the works)
-* Semantic based Decompiler
-    * Raising of disassembled result into intermediate representation(IR)
-    * Convert IR into an SSA form
-    * Generation of Pseudocode from SSA
+An open-source decompiler aimed at accuracy: every transformation should be checkable by
+executing the program before and after it, and every assumption should be visible and
+revocable.
 
+This is a rewrite in [Odin](https://odin-lang.org) of the decompiler from my master thesis
+*Multi-architecture Binary Decompilation* (TU Wien, 2019). The thesis code is kept in
+[`legacy/`](legacy/).
 
+## Design
 
+The decompiler is built in layers. A layer never changes the ones below it; facts found later
+(a jump table, a function signature, a user's correction) are stored with their source and
+cause only the dependent layers above to be rebuilt.
 
+```
+L0  loader    file -> memory map, entry points, symbols
+L1  blocks    instructions decoded and lifted once into a flat IR, basic blocks
+L2  functions blocks grouped into functions, call graph          (planned)
+L3  SSA       SSA construction, signatures, optimisation           (planned)
+L4  AST       leaving SSA, control-flow structuring                (planned)
+L5  output    readable pseudo-C                                    (planned)
+```
 
+Status: layers 0 and 1 work for classic AVR. See [`src/README.md`](src/README.md) for the
+code layout and how the semantics are tested, and [`ROADMAP.md`](ROADMAP.md) for the plan.
 
+## Build
+
+Requires Odin `dev-2026-03` or a compatible nightly.
+
+```
+odin build src -out:build/holodec.exe -vet -strict-style
+odin test tests -vet -strict-style
+build/holodec.exe workingdir/fibrec.hex -ir
+```
+
+## License
+
+See [LICENSE](LICENSE).

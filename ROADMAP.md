@@ -4,7 +4,8 @@ Working plan for the Odin rewrite. It builds on what the thesis taught: accuracy
 assumptions must be explicit and revocable, and later layers must be able to feed facts back to
 earlier ones.
 
-Status as of 2026-12-21: layers 0 and 1 work for classic AVR (`src/`, 19 tests passing).
+Status as of 2026-12-21: phase 0 done; layers 0 and 1 work for classic AVR (`src/`, 19 tests
+passing).
 
 ---
 
@@ -30,17 +31,19 @@ These apply to every phase. A feature that breaks one of them is not done.
 
 ## Phase 0: Housekeeping (small)
 
-- [ ] Commit the WIP on `rebuild` (the ~80 C++ changes) as a checkpoint, then commit `src/`,
+- [x] Commit the WIP on `rebuild` (the ~80 C++ changes) as a checkpoint, then commit `src/`,
       `tests/`, `ROADMAP.md` separately.
-- [ ] Move `main/`, `main2/`, `main3/`, `cyaml/`, `CMakeLists.txt`, `holodec.sln` etc. into
+- [x] Move `main/`, `main2/`, `main3/`, `cyaml/`, `CMakeLists.txt`, `holodec.sln` etc. into
       `legacy/` (or delete them on this branch; they stay in history). Keep `workingdir/`.
-- [ ] Replace the old `README.md` with a short description of the new design; link
+      (The capstone submodule stays at the root; its checkout has local changes.)
+- [x] Replace the old `README.md` with a short description of the new design; link
       `src/README.md` and this roadmap.
-- [ ] CI: GitHub Actions running `odin build src -vet -strict-style` and `odin test tests` on
-      Windows and Linux. Pin the Odin nightly version used.
-- [ ] `ols.json` for the Odin language server in VS Code.
+- [x] CI: GitHub Actions running `odin build src -vet -strict-style` and `odin test tests` on
+      Windows and Linux. Pin the Odin nightly version used. (Pinned to release `dev-2026-03`.)
+- [x] `ols.json` for the Odin language server in VS Code.
 
-**Exit:** CI is green on a clean checkout.
+**Exit:** CI is green on a clean checkout. (Verified locally on a fresh clone; GitHub CI runs
+once the branch is pushed.)
 
 ---
 

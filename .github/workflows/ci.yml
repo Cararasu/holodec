@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned to the monthly release the code was developed against.
+      # Bump together with any code changes a newer Odin needs.
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: dev-2026-03
+
+      - name: Odin version
+        run: odin version
+
+      - name: Build
+        shell: bash
+        run: |
+          mkdir -p build
+          odin build src -out:build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -vet -strict-style
+
+      - name: Test
+        run: odin test tests -vet -strict-style
+
+      - name: Smoke run
+        shell: bash
+        run: |
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex > build/fibrec.txt
+          head -1 build/fibrec.txt
