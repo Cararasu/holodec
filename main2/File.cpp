@@ -1,5 +1,6 @@
 #include "pch.h"
 
+/*
 #include "Header.h"
 #include "File.h"
 
@@ -9,21 +10,24 @@
 namespace holodec {
 
 
-	FileData read_file(const char* filename) {
+	bool read_file(const char* filename, DataBlock* filedata) {
 		FILE *f = fopen(filename, "rb");
+		if(!f) return false;
 		fseek(f, 0, SEEK_END);
 		long size = ftell(f);
 		fseek(f, 0, SEEK_SET);
 
 		char *data = (char*)malloc(size + 1);
+		if(!f) return false;
 		fread(data, size, 1, f);
 		fclose(f);
 
 		data[size] = 0;
-		return FileData(data, size);
+		*filedata = DataBlock(data, size);
+		return true;
 	}
 
-	bool parse_line(FileData* fdata, Line* line, bool is_value) {
+	bool parse_line(DataBlock* fdata, Line* line, bool is_value) {
 		line->line = { fdata->current_ptr(), 0 };
 		line->offset = fdata->offset;
 		line->indent = fdata->whitespaces();
@@ -66,7 +70,7 @@ namespace holodec {
 		return true;
 	}
 
-	bool get_next_line(FileData* fdata, Line* line, bool is_value) {
+	bool get_next_line(DataBlock* fdata, Line* line, bool is_value) {
 		while (!fdata->eof()) {
 			if (parse_line(fdata, line, is_value)) {
 				if (line->token || line->value) return true;
@@ -79,7 +83,7 @@ namespace holodec {
 	}
 
 
-	bool parse_unknown_token(DecompContext* context, FileData* fdata, Line* line, void* data) {
+	bool parse_unknown_token(DecompContext* context, DataBlock* fdata, Line* line, void* data) {
 		if (line->token && line->value) printf("Unknown Token |%*c %.*s; %.*s\n", (int)line->indent, ' ', (int)line->token.size, line->token.ptr, (int)line->value.size, line->value.ptr);
 		else if (line->token && line->valuetoken) printf("Unknown Token |%*c %.*s;\n", (int)line->indent, ' ', (int)line->token.size, line->token.ptr);
 		else if (line->token) printf("Unknown Token |%*c %.*s\n", (int)line->indent, ' ', (int)line->token.size, line->token.ptr);
@@ -89,3 +93,5 @@ namespace holodec {
 	}
 
 }
+
+*/

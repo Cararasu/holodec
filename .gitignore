@@ -4,4 +4,7 @@ x64/
 cpython/
 capstone/
 clang/
+build/
 *.batch_build
+*.gch
+Debug/

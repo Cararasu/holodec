@@ -11,13 +11,13 @@ namespace holodec {
 
 namespace translation {
 
-	u32 parse_expression(DecompContext* context, FileData* fdata);
+	u32 parse_expression(DecompContext* context, DataBlock* fdata);
 
 	template<typename T>
-	using MODIFIER_PARSER = bool(*) (DecompContext* context, FileData*, DataPart*, T*);
+	using MODIFIER_PARSER = bool(*) (DecompContext* context, DataBlock*, DataPart*, T*);
 
 
-	bool parse_arguments(DecompContext* context, FileData* fdata, translation::Expression* expr) {
+	bool parse_arguments(DecompContext* context, DataBlock* fdata, translation::Expression* expr) {
 		fdata->whitespaces();
 		u32 i = 0;
 		if (fdata->character('(')) {
@@ -44,7 +44,7 @@ namespace translation {
 		}
 		return true;
 	}
-	bool parse_generic_modifier(DecompContext* context, FileData* fdata, DataPart* token, Expression* expr) {
+	bool parse_generic_modifier(DecompContext* context, DataBlock* fdata, DataPart* token, Expression* expr) {
 		if (match_part(token, "t")) {
 			DataPart typetoken;
 			fdata->whitespaces();
@@ -76,7 +76,7 @@ namespace translation {
 		}
 		return true;
 	}
-	bool parse_cast_modifier(DecompContext* context, FileData* fdata, DataPart* token, Expression* expr) {
+	bool parse_cast_modifier(DecompContext* context, DataBlock* fdata, DataPart* token, Expression* expr) {
 		if (match_part(token, "t")) {
 			DataPart typetoken;
 			fdata->whitespaces();
@@ -103,7 +103,7 @@ namespace translation {
 		return true;
 	}
 	template<typename T>
-	bool parse_modifiers(DecompContext* context, FileData* fdata, MODIFIER_PARSER<T> modify_parser, T* data) {
+	bool parse_modifiers(DecompContext* context, DataBlock* fdata, MODIFIER_PARSER<T> modify_parser, T* data) {
 		fdata->whitespaces();
 		if (fdata->character('[')) {
 			do {
@@ -134,7 +134,7 @@ namespace translation {
 		}
 		return true;
 	}
-	bool parse_string_modifier(DecompContext* context, FileData* fdata, DataPart* token) {
+	bool parse_string_modifier(DecompContext* context, DataBlock* fdata, DataPart* token) {
 		fdata->whitespaces();
 		if (fdata->character('[')) {
 			fdata->whitespaces();
@@ -150,7 +150,7 @@ namespace translation {
 		}
 		return true;
 	}
-	bool parse_op(DecompContext* context, FileData* fdata, DataPart* token, translation::Expression* expr) {
+	bool parse_op(DecompContext* context, DataBlock* fdata, DataPart* token, translation::Expression* expr) {
 		fdata->whitespaces();
 		if (match_part(token, "extract")) {
 			expr->type = ExpressionType::eExtract;
@@ -213,7 +213,7 @@ namespace translation {
 		if (!parse_arguments(context, fdata, expr)) return false;
 		return true;
 	}
-	u32 parse_expression(DecompContext* context, FileData* fdata) {
+	u32 parse_expression(DecompContext* context, DataBlock* fdata) {
 		DataPart token;
 		u32 index;
 		u64 ival;
@@ -350,7 +350,7 @@ namespace translation {
 		printf("ERROR: Unknown Expression %.*s\n", (int)(fdata->size - fdata->offset), fdata->current_ptr());
 		return 0;
 	}
-	bool is_ending(FileData* fdata) {
+	bool is_ending(DataBlock* fdata) {
 		fdata->whitespaces();
 		if (!fdata->eof()) {
 			printf("ERROR: Not parsed whole line %.*s\n", (int)(fdata->size - fdata->offset), fdata->current_ptr());
@@ -359,13 +359,13 @@ namespace translation {
 		return true;
 	}
 
-	bool parse_ir_string(DecompContext* context, FileData* fdata, IRLine* line) {
+	bool parse_ir_string(DecompContext* context, DataBlock* fdata, IRLine* line) {
 		printf("%.*s\n", (int)fdata->size, fdata->data);
 		DataPart token;
 		u32 index;
 
 		fdata->whitespaces();
-		if (fdata->character('ง')) {
+		if (fdata->character('ยง')) {
 			if (!fdata->integer(&line->label_id)) { //label
 				//ERROR
 				return false;
@@ -377,8 +377,6 @@ namespace translation {
 
 		fdata->whitespaces();
 		if (!fdata->character('=')) {
-			//ERROR
-			//printf("ERROR: Expected '=' %.*s\n", (int)(fdata->size - fdata->offset), fdata->current_ptr());
 			line->expr_id = line->write_id;
 			line->write_id = 0;
 			return true;
@@ -403,7 +401,7 @@ namespace translation {
 		return is_ending(fdata);
 	}
 	bool parse_ir_string(DecompContext* context, IRLine* line) {
-		FileData fdata(line->str);
+		DataBlock fdata(line->str);
 		return parse_ir_string(context, &fdata, line);
 	}
 	bool validate_ir_expression(DecompContext* context, u32 id);

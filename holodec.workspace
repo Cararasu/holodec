@@ -1,19 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <CodeLite_Workspace Name="radpp" Database="" Version="10.0.0">
-  <Project Name="main" Path="main/main.project" Active="Yes"/>
+  <Project Name="main" Path="main/main.project" Active="No"/>
+  <Project Name="main2" Path="main2/main2.project" Active="Yes"/>
   <BuildMatrix>
     <WorkspaceConfiguration Name="Debug" Selected="yes">
       <Environment/>
       <Project Name="main" ConfigName="Debug"/>
       <Project Name="main" ConfigName="Debug"/>
+      <Project Name="main2" ConfigName="Debug"/>
     </WorkspaceConfiguration>
-    <WorkspaceConfiguration Name="Release" Selected="no">
+    <WorkspaceConfiguration Name="Release" Selected="yes">
       <Environment/>
       <Project Name="main" ConfigName="Release"/>
+      <Project Name="main2" ConfigName="Release"/>
     </WorkspaceConfiguration>
-    <WorkspaceConfiguration Name="Debug Windows" Selected="no">
+    <WorkspaceConfiguration Name="Debug Windows" Selected="yes">
       <Environment/>
       <Project Name="main" ConfigName="Debug VC17"/>
+      <Project Name="main2" ConfigName="Debug"/>
     </WorkspaceConfiguration>
   </BuildMatrix>
 </CodeLite_Workspace>

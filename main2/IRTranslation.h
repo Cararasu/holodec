@@ -1,10 +1,11 @@
 #pragma once
 
+#include "Header.h"
 #include "BitValue.h"
 
 namespace holodec{
 
-struct FileData;
+struct DataBlock;
 struct DecompContext;
 
 namespace translation {
@@ -12,7 +13,7 @@ namespace translation {
 	const u32 MAX_SUBEXPRESSIONS = 4;
 
 	bool parse_all_ir_strings(DecompContext* context);
-	bool parse_ir_string(DecompContext* context, FileData* fdata);
+	bool parse_ir_string(DecompContext* context, DataBlock* fdata);
 
 
 	enum class ExpressionType {

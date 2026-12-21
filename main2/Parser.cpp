@@ -8,7 +8,7 @@
 namespace holodec {
 
 
-	bool parse_string_value_rec(DecompContext* context, FileData* fdata, Line* line, String* string) {
+	bool parse_string_value_rec(DecompContext* context, DataBlock* fdata, Line* line, String* string) {
 		if (line->value) {
 			*string = ProxyString(line->value.ptr, line->value.size, context->string_store);
 			return true;
@@ -18,7 +18,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_string_value(DecompContext* context, FileData* fdata, Line* line, String* string) {
+	bool parse_string_value(DecompContext* context, DataBlock* fdata, Line* line, String* string) {
 		if (parse_string_value_rec(context, fdata, line, string)) {
 			return true;
 		}
@@ -29,7 +29,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_string_value_rec(DecompContext* context, FileData* fdata, Line* line, ProxyString* string) {
+	bool parse_string_value_rec(DecompContext* context, DataBlock* fdata, Line* line, ProxyString* string) {
 		if (line->value) {
 			*string = ProxyString(line->value.ptr, line->value.size, context->string_store);
 			return true;
@@ -39,7 +39,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_string_value(DecompContext* context, FileData* fdata, Line* line, ProxyString* string) {
+	bool parse_string_value(DecompContext* context, DataBlock* fdata, Line* line, ProxyString* string) {
 		if (parse_string_value_rec(context, fdata, line, string)) {
 			return true;
 		}
@@ -50,7 +50,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_stringref_value_rec(DecompContext* context, FileData* fdata, Line* line, StringRef* string) {
+	bool parse_stringref_value_rec(DecompContext* context, DataBlock* fdata, Line* line, StringRef* string) {
 		if (line->value) {
 			*string = StringRef(line->value.ptr, line->value.size, context->string_store);
 			return true;
@@ -60,7 +60,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_stringref_value(DecompContext* context, FileData* fdata, Line* line, StringRef* ref) {
+	bool parse_stringref_value(DecompContext* context, DataBlock* fdata, Line* line, StringRef* ref) {
 		if (parse_stringref_value_rec(context, fdata, line, ref)) {
 			return true;
 		}
@@ -71,7 +71,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_stringreflist_value_rec(DecompContext* context, FileData* fdata, Line* line, DynArray<StringRef>* strlist) {
+	bool parse_stringreflist_value_rec(DecompContext* context, DataBlock* fdata, Line* line, DynArray<StringRef>* strlist) {
 		if (line->value) {
 			strlist->emplace_back(line->value.ptr, line->value.size, context->string_store);
 			return true;
@@ -81,7 +81,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_stringreflist_value(DecompContext* context, FileData* fdata, Line* line, DynArray<StringRef>* strlist) {
+	bool parse_stringreflist_value(DecompContext* context, DataBlock* fdata, Line* line, DynArray<StringRef>* strlist) {
 		if (parse_stringreflist_value_rec(context, fdata, line, strlist)) {
 			return true;
 		}
@@ -92,7 +92,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_stringlist_value_rec(DecompContext* context, FileData* fdata, Line* line, DynArray<ProxyString>* strings) {
+	bool parse_stringlist_value_rec(DecompContext* context, DataBlock* fdata, Line* line, DynArray<ProxyString>* strings) {
 		if (line->value) {
 			strings->emplace_back(line->value.ptr, line->value.size, context->string_store);
 			return true;
@@ -102,7 +102,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_stringlist_value(DecompContext* context, FileData* fdata, Line* line, DynArray<ProxyString>* strlist) {
+	bool parse_stringlist_value(DecompContext* context, DataBlock* fdata, Line* line, DynArray<ProxyString>* strlist) {
 		if (parse_stringlist_value_rec(context, fdata, line, strlist)) {
 			return true;
 		}
@@ -113,9 +113,9 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_int_value_rec(DecompContext* context, FileData* fdata, Line* line, u64* i) {
+	bool parse_int_value_rec(DecompContext* context, DataBlock* fdata, Line* line, u64* i) {
 		if (line->value) {
-			FileData valdata(line->value.ptr, line->value.size);
+			DataBlock valdata(line->value.ptr, line->value.size);
 			return valdata.integer(i);
 		}
 		else {
@@ -123,9 +123,9 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_int_value_rec(DecompContext* context, FileData* fdata, Line* line, u32* i) {
+	bool parse_int_value_rec(DecompContext* context, DataBlock* fdata, Line* line, u32* i) {
 		if (line->value) {
-			FileData valdata(line->value.ptr, line->value.size);
+			DataBlock valdata(line->value.ptr, line->value.size);
 			u64 li;
 			bool res = valdata.integer(&li);
 			*i = static_cast<u32>(li);
@@ -136,7 +136,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_int_value(DecompContext* context, FileData* fdata, Line* line, u64* i) {
+	bool parse_int_value(DecompContext* context, DataBlock* fdata, Line* line, u64* i) {
 		if (parse_int_value_rec(context, fdata, line, i)) {
 			return true;
 		}
@@ -147,7 +147,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_int_value(DecompContext* context, FileData* fdata, Line* line, u32* i) {
+	bool parse_int_value(DecompContext* context, DataBlock* fdata, Line* line, u32* i) {
 		if (parse_int_value_rec(context, fdata, line, i)) {
 			return true;
 		}
@@ -158,7 +158,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_intlist_value_rec(DecompContext* context, FileData* fdata, Line* line, DynArray<u64>* ilist) {
+	bool parse_intlist_value_rec(DecompContext* context, DataBlock* fdata, Line* line, DynArray<u64>* ilist) {
 		if (line->value) {
 			u64 i;
 			bool res = parse_int_value(context, fdata, line, &i);
@@ -169,7 +169,7 @@ namespace holodec {
 		}
 		return false;
 	}
-	bool parse_intlist_value_rec(DecompContext* context, FileData* fdata, Line* line, DynArray<u32>* ilist) {
+	bool parse_intlist_value_rec(DecompContext* context, DataBlock* fdata, Line* line, DynArray<u32>* ilist) {
 		if (line->value) {
 			u32 i;
 			bool res = parse_int_value(context, fdata, line, &i);
@@ -180,7 +180,7 @@ namespace holodec {
 		}
 		return false;
 	}
-	bool parse_intlist_value(DecompContext* context, FileData* fdata, Line* line, DynArray<u64>* ilist) {
+	bool parse_intlist_value(DecompContext* context, DataBlock* fdata, Line* line, DynArray<u64>* ilist) {
 		if (parse_intlist_value_rec(context, fdata, line, ilist)) {
 			return true;
 		}
@@ -191,7 +191,7 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_intlist_value(DecompContext* context, FileData* fdata, Line* line, DynArray<u32>* ilist) {
+	bool parse_intlist_value(DecompContext* context, DataBlock* fdata, Line* line, DynArray<u32>* ilist) {
 		if (parse_intlist_value_rec(context, fdata, line, ilist)) {
 			return true;
 		}
@@ -202,14 +202,14 @@ namespace holodec {
 			return false;
 		}
 	}
-	bool parse_ir_value_rec(DecompContext* context, FileData* fdata, Line* line, DynArray<translation::IRLine>* linelist) {
+	bool parse_ir_value_rec(DecompContext* context, DataBlock* fdata, Line* line, DynArray<translation::IRLine>* linelist) {
 		if (line->value) {
 			linelist->emplace_back(String(line->value.ptr, line->value.size));
 			return true;
 		}
 		return false;
 	}
-	bool parse_ir_value(DecompContext* context, FileData* fdata, Line* line, DynArray<translation::IRLine>* linelist) {
+	bool parse_ir_value(DecompContext* context, DataBlock* fdata, Line* line, DynArray<translation::IRLine>* linelist) {
 		if (parse_ir_value_rec(context, fdata, line, linelist)) {
 			return true;
 		}
@@ -221,7 +221,7 @@ namespace holodec {
 		}
 	}
 
-	bool parse_translation_token(DecompContext* context, FileData* fdata, Line* line, translation::IRTranslation* translation) {
+	bool parse_translation_token(DecompContext* context, DataBlock* fdata, Line* line, translation::IRTranslation* translation) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "argcount")) {
 			return parse_int_value(context, fdata, line, &translation->argcount);
@@ -239,7 +239,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_instruction_token(DecompContext* context, FileData* fdata, Line* line, InstructionDefinition* instruction_def) {
+	bool parse_instruction_token(DecompContext* context, DataBlock* fdata, Line* line, InstructionDefinition* instruction_def) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "mnemonic")) {
 			return parse_string_value(context, fdata, line, &instruction_def->mnemonic);
@@ -255,7 +255,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_argument_token(DecompContext* context, FileData* fdata, Line* line, Argument* arg) {
+	bool parse_argument_token(DecompContext* context, DataBlock* fdata, Line* line, Argument* arg) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "name")) {
 			return parse_string_value(context, fdata, line, &arg->name);
@@ -273,7 +273,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_builtin_token(DecompContext* context, FileData* fdata, Line* line, Builtin* builtin) {
+	bool parse_builtin_token(DecompContext* context, DataBlock* fdata, Line* line, Builtin* builtin) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "name")) {
 			return parse_string_value(context, fdata, line, &builtin->name);
@@ -293,7 +293,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_primitivetype_token(DecompContext* context, FileData* fdata, Line* line, PrimitiveType* primitivetype) {
+	bool parse_primitivetype_token(DecompContext* context, DataBlock* fdata, Line* line, PrimitiveType* primitivetype) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "name")) {
 			return parse_string_value(context, fdata, line, &primitivetype->name);
@@ -314,7 +314,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_register_token(DecompContext* context, FileData* fdata, Line* line, Register* reg) {
+	bool parse_register_token(DecompContext* context, DataBlock* fdata, Line* line, Register* reg) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "name")) {
 			return parse_string_value(context, fdata, line, &reg->name);
@@ -335,7 +335,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_memory_token(DecompContext* context, FileData* fdata, Line* line, Memory* memory) {
+	bool parse_memory_token(DecompContext* context, DataBlock* fdata, Line* line, Memory* memory) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "name")) {
 			return parse_string_value(context, fdata, line, &memory->name);
@@ -350,7 +350,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_stack_token(DecompContext* context, FileData* fdata, Line* line, Stack* stack) {
+	bool parse_stack_token(DecompContext* context, DataBlock* fdata, Line* line, Stack* stack) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "name")) {
 			return parse_string_value(context, fdata, line, &stack->name);
@@ -386,7 +386,7 @@ namespace holodec {
 		return true;
 	}
 
-	bool parse_arch_token(DecompContext* context, FileData* fdata, Line* line, Architecture* arch) {
+	bool parse_arch_token(DecompContext* context, DataBlock* fdata, Line* line, Architecture* arch) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "name")) {
 			return parse_string_value(context, fdata, line, &arch->name);
@@ -443,7 +443,7 @@ namespace holodec {
 		}
 		return true;
 	}
-	bool parse_base_token(DecompContext* context, FileData* fdata, Line* line, void* data) {
+	bool parse_base_token(DecompContext* context, DataBlock* fdata, Line* line, void* data) {
 		if (!line->token) return false;
 		if (match_part(&line->token, "architecture")) {
 
@@ -466,7 +466,9 @@ namespace holodec {
 	}
 
 	bool parse_conf_file(const char* filename) {
-		FileData fdata = read_file(filename);
+		DataBlock fdata;
+		if(!read_file(filename, &fdata))
+			return false;
 
 		StringStore string_store;
 		DecompContext context;

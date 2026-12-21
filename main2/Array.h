@@ -1,8 +1,10 @@
 #pragma once
 
 #include "Header.h"
+#include <vector>
 #include <map>
 #include <unordered_map>
+#include <optional>
 
 namespace holodec {
 
@@ -32,8 +34,6 @@ namespace holodec {
 
 	template<typename T>
 	struct Array;
-	//template<typename T>
-	//struct DynArray;
 	template<typename T>
 	using DynArray = std::vector<T>;
 	template<typename T, u32 LOCALSIZE = 4>
@@ -1017,39 +1017,19 @@ namespace holodec {
 	};
 
 
-	#define CREATE_MEMBER_DETECTOR(X)                                                   \
-	template<typename T> class has_member_##X {                                         \
-		struct Fallback { int X; };                                                     \
-		struct Derived : T, Fallback { };                                               \
-																						\
-		template<typename U, U> struct Check;                                           \
-																						\
-		typedef char ArrayOfOne[1];                                                     \
-		typedef char ArrayOfTwo[2];                                                     \
-																						\
-		template<typename U> static ArrayOfOne & func(Check<int Fallback::*, &U::X> *); \
-		template<typename U> static ArrayOfTwo & func(...);                             \
-	  public:                                                                           \
-		typedef has_member_##X type;                                                    \
-		enum { value = sizeof(func<Derived>(0)) == 2 };                                 \
-	};
-	CREATE_MEMBER_DETECTOR(id);
-
-	template<bool SHOULD_CONTAIN>
-	struct Optional {};
-
-	template<>
-	struct Optional<true> {};
-
 	template<typename T>
 	struct SparseDynArray {
 		struct ElementBlock {
 			union {
 				T m_element;
-				u32 m_next_free;
+				struct {
+					u32 m_prev_free;
+					u32 m_next_free;
+				};
 			};
-			ElementBlock(u32 next_index) {
-				m_next_free = next_index;
+			ElementBlock(u32 prev_free, u32 next_free) {
+				m_prev_free = prev_free;
+				m_next_free = next_free;
 			}
 			ElementBlock(const T& element) {
 				new (&m_element)T(element);
@@ -1059,19 +1039,23 @@ namespace holodec {
 			}
 			~ElementBlock() {}
 
-			void replace_ele_by_next_free(u32 next_free) {
+			void replace_ele_by_free(u32 prev_free, u32 next_free) {
 				m_element.~T();
+				m_prev_free = prev_free;
 				m_next_free = next_free;
 			}
-			void replace_next_free_by_ele(const T& element) {
+			std::pair<u32, u32> replace_free_by_ele(const T& element) {
+				u32 next_free = m_next_free;
+				u32 prev_free = m_prev_free;
 				new (&m_element)T(element);
+				return std::make_pair(prev_free, next_free);
 			}
 		};
 
 		DynArray<bool> m_filled_flags;
 		DynArray<ElementBlock> m_elements;
 		IdGenerator gen;
-		u32 m_first_free = 0;
+		u32 m_first_free = 0, m_size = 0;
 
 		void delete_elements() {
 			for (size_t i = 0; i < m_elements.size(); i++) {
@@ -1082,6 +1066,8 @@ namespace holodec {
 		}
 
 		SparseDynArray() : m_filled_flags(), m_elements() {}
+		SparseDynArray(const SparseDynArray& array) = default;
+		SparseDynArray(SparseDynArray&& array) = default;
 		~SparseDynArray() {
 			delete_elements();
 		}
@@ -1095,57 +1081,73 @@ namespace holodec {
 
 				assert(!m_filled_flags[free_index]);
 
-				ElementBlock* block = &m_elements[free_index];
-				m_first_free = block->m_next_free;
-				block->replace_next_free_by_ele(element);
-
-				if constexpr (has_member_id<T>::value) {
-					if constexpr (std::is_same<u32, decltype(T::id)>::value) {
-						block->m_element.id = free_index;
-					}
-					else if constexpr (std::is_same<u64, decltype(T::id)>::value) {
-						block->m_element.id = pack_handle(free_index, gen.next());
-					}
-				}
+				std::pair<u32, u32> free_pair = m_elements[free_index].replace_free_by_ele(element);
+				m_first_free = free_pair.second;
 
 				m_filled_flags[free_index] = true;
+				++m_size;
 				return free_index + 1;
 			}
 			else {
 				m_filled_flags.push_back(true);
 				m_elements.emplace_back(element);
 				assert(m_filled_flags.size() == m_elements.size());
-				if constexpr (has_member_id<T>::value) {
-					if constexpr (std::is_same<u32, decltype(T::id)>::value) {
-						m_elements.back().m_element.id = static_cast<u32>(m_elements.size());
-					}
-					else if constexpr (std::is_same<u64, decltype(T::id)>::value) {
-						m_elements.back().m_element.id = pack_handle(static_cast<u32>(m_elements.size()), gen.next());
-					}
-				}
+				++m_size;
 				return static_cast<u32>(m_elements.size());
 			}
 		}
 		u32 insert(T&& element) {
 			return insert(element);
 		}
+		
+		void remove_trailing() {
+			while (!m_filled_flags.back()) {
+				u32 prev_free = m_elements.back().m_prev_free;
+				u32 next_free = m_elements.back().m_next_free;
+				
+				if(prev_free) m_elements[prev_free - 1].m_next_free = next_free;
+				else m_first_free = next_free;
+				
+				if(next_free) m_elements[next_free - 1].m_prev_free = prev_free;
+				
+				m_filled_flags.pop_back();
+				m_elements.pop_back();
+			}
+		}
 		void remove(u32 index) {
 			if (m_filled_flags[index - 1]) {
-				m_elements[index - 1].replace_ele_by_next_free(m_first_free);
+				if(m_first_free) m_elements[m_first_free - 1].m_prev_free = index;
+				m_elements[index - 1].replace_ele_by_free(0, m_first_free);
+				
 				m_first_free = index;
 				m_filled_flags[index - 1] = false;
 
-				// remove trailing elements
-				while (!m_filled_flags.back()) {
-					m_filled_flags.pop_back();
-					m_elements.pop_back();
-				}
+				--m_size;
+				remove_trailing();
+			}
+		}
+		void remove(u32 index, T* ele) {
+			if (m_filled_flags[index - 1]) {
+				*ele = m_elements[index - 1].m_ele;
+				m_elements[index - 1].replace_ele_by_free(0, m_first_free);
+				m_first_free = index;
+				m_filled_flags[index - 1] = false;
+
+				--m_size;
+				remove_trailing();
 			}
 		}
 		void clear() {
 			delete_elements();
 			m_filled_flags.clear();
 			m_elements.clear();
+			m_size = 0;
+		}
+		bool empty() {
+			return size == 0;
+		}
+		bool empty(u32 index) {
+			return !m_filled_flags[index];
 		}
 		T* get(u32 index) {
 			assert(m_filled_flags[index]);
@@ -1156,93 +1158,93 @@ namespace holodec {
 			return m_elements[index].m_element;
 		}
 
+		size_t size() {
+			return m_size;
+		}
 
 
 		struct iterator {
-			SparseDynArray<T>* arr;
-			u32 index = 0;
+			typename DynArray<bool>::iterator m_bit;
+			typename DynArray<ElementBlock>::iterator m_eit;
 
-			iterator(SparseDynArray<T>* arr, u32 index) : arr(arr), index(index) {}
-			iterator(const iterator& it) : arr(it.arr), index(it.index) {}
-			iterator(iterator&& it) : arr(it.arr), index(it.index) {}
-			iterator& operator=(iterator&& it) {
-				this->arr = it.arr;
-				this->index = it.index;
-			}
-			~iterator() {}
+			iterator(SparseDynArray<T>* arr) : m_bit(arr->m_filled_flags.begin()), m_eit(arr->m_elements.begin()) {}
+			iterator(typename DynArray<bool>::iterator bit, typename DynArray<ElementBlock>::iterator eit) : m_bit(bit), m_eit(eit) {}
+			iterator(const iterator& it) = default;
+			iterator(iterator&& it) = default;
+			iterator& operator=(iterator&& it) = default;
+			~iterator() = default;
 
-
-			T& operator[] (size_t i) {
-				return arr->operator[](index + i);
-			}
-			const T& operator[] (size_t i) const {
-				return arr->operator[](index + i);
-			}
 			T& operator->() {
-				return arr->operator[](index);
+				return *m_eit;
 			}
-			T& operator*() {
-				return arr->operator[](index);
+			std::optional<T*> operator*() {
+				if(*m_bit) {
+					return std::make_optional<T*>(&m_eit->m_element);
+				} else {
+					return std::optional<T*>();
+				}
 			}
 			bool operator<(iterator& it) {
-				return index < it.index;
+				return m_eit < it.m_eit;
 			}
 			bool operator<=(iterator& it) {
-				return index <= it.index;
+				return m_eit <= it.m_eit;
 			}
 			bool operator>(iterator& it) {
-				return index > it.index;
+				return m_eit > it.m_eit;
 			}
 			bool operator>=(iterator& it) {
-				return index >= it.index;
+				return m_eit >= it.m_eit;
 			}
 			bool operator==(iterator& it) {
-				return index == it.index;
+				return m_eit == it.m_eit;
 			}
 			bool operator!=(iterator& it) {
-				return index != it.index;
+				return m_eit != it.m_eit;
 			}
-			iterator operator+(size_t i) {
-				return iterator(arr, index + i);
-			}
-			iterator operator-(size_t i) {
-				return iterator(arr, index - i);
-			}
-			iterator& operator+=(size_t i) {
-				index += i;
-				return *this;
-			}
-			iterator& operator-=(size_t i) {
-				index -= i;
-				return *this;
+			operator bool() {
+				return *m_bit;
 			}
 			iterator& operator++() {
-				++index;
+				++m_bit;
+				++m_eit;
 				return *this;
 			}
 			iterator& operator--() {
-				--index;
+				++m_bit;
+				++m_eit;
 				return *this;
 			}
-			iterator& operator++(int) {
-				return iterator(arr, index++);
+			iterator&& operator++(int) {
+				return std::move(++iterator(m_bit, m_eit));
 			}
-			iterator& operator--(int) {
-				return iterator(arr, index--);
+			iterator&& operator--(int) {
+				return std::move(--iterator(m_bit, m_eit));
 			}
 		};
 
 		iterator begin() {
-			return iterator(this, 0);
+			return iterator(this);
 		}
 		iterator end() {
-			return iterator(this, static_cast<u32>(m_elements.size()));
+			return iterator(this->m_filled_flags.end(), this->m_elements.end());
 		}
 		const iterator begin() const {
-			return iterator(this, 0);
+			return iterator(this);
 		}
 		const iterator end() const {
-			return iterator(this, static_cast<u32>(m_elements.size()));
+			return iterator(this->m_filled_flags.end(), this->m_elements.end());
+		}
+	
+		iterator erase(iterator& it) {
+			if(*it.m_bit) {
+				printf("erase\n");
+				*it.m_bit = false;
+				it.m_eit->replace_ele_by_free(0, m_first_free);
+				--m_size;
+				remove_trailing();
+			}
+			return ++it;
 		}
 	};
 

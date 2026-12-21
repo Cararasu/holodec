@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "Array.h"
+#include <cstring>
 
 namespace holodec {
 

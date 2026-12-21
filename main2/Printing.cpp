@@ -22,20 +22,30 @@ namespace holodec {
 		print_indent(indent + 1, file);
 		fprintf(file, "wordbase; %" PRIu32 "\n", wordbase);
 
-		for (Register& reg : registers) {
-			reg.print(indent + 1, file);
+		for (std::optional<Register*> reg : registers) {
+			if(reg) {
+				(*reg)->print(indent + 1, file);
+			}
 		}
-		for (Memory& memory : memories) {
-			memory.print(indent + 1, file);
+		for (std::optional<Memory*> memory : memories) {
+			if(memory) {
+				(*memory)->print(indent + 1, file);
+			}
 		}
-		for (Stack& stack : stacks) {
-			stack.print(indent + 1, file);
+		for (std::optional<Stack*> stack : stacks) {
+			if(stack) {
+				(*stack)->print(indent + 1, file);
+			}
 		}
-		for (PrimitiveType& primtype : primitivetypes) {
-			primtype.print(indent + 1, file);
+		for (std::optional<PrimitiveType*> primtype : primitivetypes) {
+			if(primtype) {
+				(*primtype)->print(indent + 1, file);
+			}
 		}
-		for (Builtin& builtin : builtins) {
-			builtin.print(indent + 1, file);
+		for (std::optional<Builtin*> builtin : builtins) {
+			if(builtin) {
+				(*builtin)->print(indent + 1, file);
+			}
 		}
 		for (InstructionDefinition& instr_def : instruction_defs) {
 			instr_def.print(indent + 1, file);
@@ -405,7 +415,7 @@ namespace holodec {
 		fprintf(file, "%.*s\n", (int)str.size(), str.str());
 
 		if (label_id) {
-			fprintf(file, "ง% " PRIu32, label_id);
+			fprintf(file, "ยง% " PRIu32, label_id);
 		}
 		if (write_id) {
 			print_expr(context, write_id, file);

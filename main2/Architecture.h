@@ -1,6 +1,6 @@
 #pragma once
 
-#include "String.h"
+#include "CustomString.h"
 #include "Array.h"
 #include "File.h"
 #include "Binary.h"

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Header.h"
+
 namespace holodec {
 
 	struct BitValue {

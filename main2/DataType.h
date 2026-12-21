@@ -1,6 +1,7 @@
 #pragma once
 
-#include "String.h"
+#include "Header.h"
+#include "CustomString.h"
 
 namespace holodec {
 

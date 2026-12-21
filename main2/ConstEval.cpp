@@ -1,9 +1,14 @@
 #include "pch.h"
 
+/*
 #include "ConstEval.h"
 #include "BitValue.h"
 
-#include <intrin.h>
+#ifdef _MSC_VER
+	#include <intrin.h>
+#else
+	#include <x86intrin.h>
+#endif
 
 namespace holodec {
 
@@ -147,7 +152,7 @@ namespace holodec {
 
 	bool bitfield_shift_right(BitValue* lhs, BitValue* rhs, VMState* state, BitValue* result) {
 		
-		/*state->overflow = false;
+		state->overflow = false;
 		state->carry = false;
 		state->underflow = false;
 
@@ -173,7 +178,7 @@ namespace holodec {
 				return true;
 			}
 		}
-		result->truncate();*/
+		result->truncate();
 		// WARNING
 		return false;
 	}
@@ -448,3 +453,4 @@ namespace holodec {
 		bitfield_boolean
 	};
 }
+*/

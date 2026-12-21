@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Header.h"
 #include "File.h"
 #include "DataSource.h"
 
@@ -11,6 +12,15 @@ namespace holodec {
 		size_t size;
 		void* data;
 	};
+
+	/*struct DataMapping {
+		u64 m_mapped_addr;
+		u64 
+		u32 m_datasement;
+		
+		
+	};*/
+
 
 	struct MemorySpace {
 		u32 id;

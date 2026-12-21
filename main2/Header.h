@@ -8,6 +8,13 @@
 #define MAX(lhs, rhs) lhs < rhs ? rhs : lhs
 #define MIN(lhs, rhs) lhs > rhs ? rhs : lhs
 
+#ifdef _MSC_VER // maybe check the specific version, too...
+//	#define SSCANF sscanf_s
+#else
+    #define sscanf_s sscanf
+#endif
+
+
 namespace holodec {
 
 	typedef uint8_t u8;

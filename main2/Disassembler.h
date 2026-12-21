@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Header.h"
 #include "Instruction.h"
 #include "Architecture.h"
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Header.h"
 
 namespace holodec {
 	struct Binary;

@@ -1,0 +1,61 @@
+{
+	"architecture" : 
+	{
+		"bitSize" : 64,
+		"endian" : "little",
+		"name" : "x86-64"
+	},
+	"classes" : [],
+	"date" : "2018-12-05",
+	"decompParams" : 
+	{
+		"abiPaths" : [],
+		"frontEndOutputFile" : "",
+		"frontendFunctions" : [],
+		"keepAllFuncs" : false,
+		"libraryTypeInfoPaths" : [],
+		"outputFile" : "",
+		"selectedDecodeOnly" : false,
+		"selectedFunctions" : [],
+		"selectedNotFoundFncs" : [],
+		"selectedRanges" : [],
+		"staticSignPaths" : [],
+		"userStaticSignPaths" : [],
+		"verboseOut" : false
+	},
+	"entryPoint" : "0x560",
+	"fileFormat" : "elf64",
+	"fileType" : "shared",
+	"functions" : [],
+	"globals" : [],
+	"inputFile" : "G:\\GNUProg\\holodec\\workingdir\\fibseq",
+	"languages" : [],
+	"patterns" : [],
+	"registers" : [],
+	"segments" : [],
+	"structures" : [],
+	"time" : "12:19:14",
+	"tools" : 
+	[
+		{
+			"heuristics" : true,
+			"identicalSignificantNibbles" : 0,
+			"name" : "gcc",
+			"percentage" : 0.0,
+			"totalSignificantNibbles" : 0,
+			"type" : "compiler",
+			"version" : "7.3.0"
+		},
+		{
+			"additional" : "Ubuntu",
+			"heuristics" : false,
+			"identicalSignificantNibbles" : 46,
+			"name" : "gcc",
+			"percentage" : 57.499999999999993,
+			"totalSignificantNibbles" : 80,
+			"type" : "compiler",
+			"version" : "4.6.3"
+		}
+	],
+	"vtables" : []
+}

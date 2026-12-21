@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Header.h"
+#include "Array.h"
+
 namespace holodec {
 
 	struct DataSource {
@@ -17,6 +20,9 @@ namespace holodec {
 			return m_addr <= addr && addr < (m_addr + m_size);
 		}
 	};
+	//Datasources actual data
+	//Datapatches
+	//Datamapping
 
 	struct DataSegment {
 		u64 m_addr = 0, m_size = 0;

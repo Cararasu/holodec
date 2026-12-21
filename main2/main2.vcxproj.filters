@@ -18,9 +18,6 @@
     <ClInclude Include="pch.h">
       <Filter>Headerdateien</Filter>
     </ClInclude>
-    <ClInclude Include="String.h">
-      <Filter>Headerdateien</Filter>
-    </ClInclude>
     <ClInclude Include="Header.h">
       <Filter>Headerdateien</Filter>
     </ClInclude>
@@ -66,6 +63,9 @@
     <ClInclude Include="DataSource.h">
       <Filter>Headerdateien</Filter>
     </ClInclude>
+    <ClInclude Include="CustomString.h">
+      <Filter>Headerdateien</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp">
@@ -102,6 +102,12 @@
       <Filter>Quelldateien</Filter>
     </ClCompile>
     <ClCompile Include="DataSource.cpp">
+      <Filter>Quelldateien</Filter>
+    </ClCompile>
+    <ClCompile Include="Makefile">
+      <Filter>Ressourcendateien</Filter>
+    </ClCompile>
+    <ClCompile Include="CustomString.cpp">
       <Filter>Quelldateien</Filter>
     </ClCompile>
   </ItemGroup>

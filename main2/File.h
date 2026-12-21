@@ -2,7 +2,7 @@
 
 #include "Header.h"
 #include "Array.h"
-#include "String.h"
+#include "CustomString.h"
 
 
 namespace holodec {
@@ -51,15 +51,15 @@ namespace holodec {
 		return c == ' ' || c == '\t';
 	}
 
-	struct FileData {
+	struct DataBlock {
 		char* data;
 		size_t offset;
 		size_t size;
 
-		FileData() : data(nullptr), offset(0), size(0) {}
-		FileData(char* data) : data(data), offset(0), size(strlen(data)) {}
-		FileData(char* data, size_t size) : data(data), offset(0), size(size) {}
-		FileData(String& s) : data(s.str()), offset(0), size(s.size()) {}
+		DataBlock() : data(nullptr), offset(0), size(0) {}
+		DataBlock(char* data) : data(data), offset(0), size(strlen(data)) {}
+		DataBlock(char* data, size_t size) : data(data), offset(0), size(size) {}
+		DataBlock(String& s) : data(s.str()), offset(0), size(s.size()) {}
 
 		char* current_ptr() {
 			return &data[offset];
@@ -267,17 +267,17 @@ namespace holodec {
 
 	struct DecompContext;
 
-	FileData read_file(const char* filename);
+	bool read_file(const char* filename, DataBlock* filedata);
 	
-	bool parse_unknown_token(DecompContext* context, FileData* fdata, Line* line, void*);
+	bool parse_unknown_token(DecompContext* context, DataBlock* fdata, Line* line, void*);
 
-	bool get_next_line(FileData* fdata, Line* line, bool is_value);
-
-	template<typename T>
-	using LINE_PARSER = bool(*)(DecompContext* context, FileData* fdata, Line* line, T* obj);
+	bool get_next_line(DataBlock* fdata, Line* line, bool is_value);
 
 	template<typename T>
-	bool parse_token_args(DecompContext* context, FileData* fdata, LINE_PARSER<T> line_parser, T* obj, Line* base_line) {
+	using LINE_PARSER = bool(*)(DecompContext* context, DataBlock* fdata, Line* line, T* obj);
+
+	template<typename T>
+	bool parse_token_args(DecompContext* context, DataBlock* fdata, LINE_PARSER<T> line_parser, T* obj, Line* base_line) {
 		bool firstline = true;
 		size_t indent;
 		Line line;
