@@ -43,7 +43,8 @@ load_ihex :: proc(text: string, space: arch.Space_Id, perms: bit_set[Perm], allo
 
 	upper: u64 // from type 02 (segment * 16) or type 04 (linear << 16)
 	seen_eof := false
-	rest := text
+	// Editors may save a UTF-8 BOM; detect_format accepts one, so skip it here too.
+	rest := strings.trim_prefix(text, "\xEF\xBB\xBF")
 	line_no := 0
 	buf: [260]u8
 	for line_raw in strings.split_lines_iterator(&rest) {
