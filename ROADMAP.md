@@ -308,3 +308,10 @@ Start only after phase 6 works for AVR.
   should say so.
 - **Scope creep:** types, a GUI and the second architecture are the usual time sinks. Each
   starts only after its prerequisite phase meets its exit criteria.
+- **Perf bound in CI:** the 2000 ms timing test on `media_unit_fw.hex` only catches slowdowns
+  above roughly 40-50x (cubic cost); a 60 s runner timeout fails the two `media_unit_fw`
+  tests on a hang (forced thread kill, which in rare cases, e.g. while a lock is held, may
+  still not let the runner finish). Other tests have no timeout; a CI job timeout is the real
+  backstop and is not set yet. A quadratic lookup at 6902
+  instructions passes it (measured ~130 ms). A ~10x larger synthetic input would let the bound
+  catch quadratic cost; left open.
