@@ -150,7 +150,8 @@ Error :: enum u8 {
 	Unknown_Fact,        // no fact with this id
 	Retracted,           // the fact was retracted and cannot change state any more
 	User_Suppression,    // user facts are retracted or disabled, never suppressed
-	Bad_Producer,        // retract_by_producer(0) (input facts), or an id new_producer never returned
+	Bad_Producer,        // producer 0 where one is needed, an id new_producer never returned, or a User fact with a producer
+	Self_Dependency,     // add_derived: the producer read the key, or enumerated its kind
 }
 
 Store :: struct {
@@ -158,8 +159,8 @@ Store :: struct {
 	by_key:           map[Key][dynamic]Fact_Id, // ids ascending
 	suppressed:       map[Key]bit_set[Source],
 	disabled_sources: bit_set[Source],
-	// Bumped on every change that can change a winner, for read sets (step 2 of the facts
-	// plan): generation on every change, kind_version[k] on changes to facts of kind k.
+	// Bumped on every change that can change a winner, for read sets (reads.odin):
+	// generation on every change, kind_version[k] on changes to facts of kind k.
 	generation:       u64,
 	kind_version:     [Kind]u64,
 	next_producer:    Producer_Id,
@@ -290,6 +291,8 @@ add :: proc(fs: ^Store, key: Key, value: Value, source: Source, note := "", prod
 	if err = check_key(key); err != .None do return 0, err
 	if !value_matches(key.kind, value) do return 0, .Kind_Value_Mismatch
 	if producer > fs.next_producer do return 0, .Bad_Producer
+	// User facts are input by definition; a derived fact is never one.
+	if producer != 0 && source == .User do return 0, .Bad_Producer
 
 	if source == .User {
 		for old in facts_of(fs, key) {
@@ -367,7 +370,7 @@ retract :: proc(fs: ^Store, id: Fact_Id) -> Error {
 
 // Retracts every fact of producer `p`, for a deriver about to replace its output.
 retract_by_producer :: proc(fs: ^Store, p: Producer_Id) -> (n: int, err: Error) {
-	if p == 0 do return 0, .Bad_Producer
+	if p == 0 || p > fs.next_producer do return 0, .Bad_Producer
 	for &f in fs.facts {
 		if f.producer != p || f.state == .Retracted do continue
 		f.state = .Retracted
@@ -436,7 +439,7 @@ is_suppressed :: proc(fs: ^Store, key: Key, source: Source) -> bool {
 }
 
 // --- reading the store ------------------------------------------------------------------
-// These do not record reads. Analyses use the recording reads of step 2; these are for
+// These do not record reads. Analyses use the recording reads in reads.odin; these are for
 // printing, saving and the UI.
 
 // The fact that holds for `key`: among active facts of enabled sources the highest source

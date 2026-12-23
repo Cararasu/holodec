@@ -554,3 +554,307 @@ facts_mutations_bump_generation :: proc(t: ^testing.T) {
 	expect_bumped(t, &fs, &g, "retract")
 	testing.expect_value(t, fs.kind_version[.Function_Entry], 5)
 }
+
+// --- read sets ------------------------------------------------------------------------------
+
+@(private = "file")
+no_return_key :: proc(entry: u64) -> facts.Key {
+	return facts.make_key(.No_Return, facts.function(entry))
+}
+
+// read_kind for its recording only.
+@(private = "file")
+enumerate :: proc(fs: ^facts.Store, rs: ^facts.Read_Set, kind: facts.Kind) {
+	delete(facts.read_kind(fs, rs, kind))
+}
+
+@(test)
+reads_absent_fact_then_added_is_stale :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	add_ok(t, &fs, entry_key(0), ENTRY, .Binary_Metadata) // a store that is not empty
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	_, ok := facts.read(&fs, &rs, no_return_key(0x106))
+	testing.expect(t, !ok)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+	add_ok(t, &fs, no_return_key(0x106), facts.No_Return_Info{true}, .User)
+	testing.expect(t, facts.is_stale(&fs, &rs))
+	testing.expect(t, facts.is_stale(&fs, &rs)) // stays stale
+}
+
+@(test)
+reads_losing_fact_does_not_dirty :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	k := entry_key(4)
+	u := add_ok(t, &fs, k, NOT_ENTRY, .User)
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	f, ok := facts.read(&fs, &rs, k)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.id, u)
+	g := fs.generation
+	h := add_ok(t, &fs, k, ENTRY, .Heuristic)
+	testing.expect(t, fs.generation > g) // the slow path runs
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+	testing.expect_value(t, rs.generation, fs.generation)
+	// Switching the loser off and on again does not dirty either.
+	testing.expect_value(t, facts.disable(&fs, h), facts.Error.None)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+	testing.expect_value(t, facts.enable(&fs, h), facts.Error.None)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+}
+
+@(test)
+reads_disabling_winner_dirties :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	k := entry_key(4)
+	add_ok(t, &fs, k, ENTRY, .Heuristic)
+	u := add_ok(t, &fs, k, NOT_ENTRY, .User)
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	facts.read(&fs, &rs, k)
+	testing.expect_value(t, facts.disable(&fs, u), facts.Error.None)
+	testing.expect(t, facts.is_stale(&fs, &rs))
+	// The same winner back means the same answer: clean again.
+	testing.expect_value(t, facts.enable(&fs, u), facts.Error.None)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+	// Retracting it dirties too.
+	testing.expect_value(t, facts.retract(&fs, u), facts.Error.None)
+	testing.expect(t, facts.is_stale(&fs, &rs))
+}
+
+@(test)
+reads_enumeration_sees_new_key :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	b := add_ok(t, &fs, entry_key(0x20), ENTRY, .Binary_Metadata)
+	add_ok(t, &fs, entry_key(8), ENTRY, .Heuristic)
+	u := add_ok(t, &fs, entry_key(8), NOT_ENTRY, .User)
+	h := add_ok(t, &fs, entry_key(0x30), ENTRY, .Heuristic)
+	testing.expect_value(t, facts.disable(&fs, h), facts.Error.None) // a key with no winner
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	got := facts.read_kind(&fs, &rs, .Function_Entry)
+	defer delete(got)
+	// Winners only, in address order; the disabled key is left out.
+	testing.expect_value(t, len(got), 2)
+	if len(got) == 2 {
+		testing.expect_value(t, got[0].id, u)
+		testing.expect_value(t, got[1].id, b)
+	}
+	peeked := facts.peek_kind(&fs, .Function_Entry)
+	defer delete(peeked)
+	testing.expect_value(t, len(peeked), len(got))
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+
+	// Another kind does not dirty the enumeration.
+	add_ok(t, &fs, no_return_key(0x100), facts.No_Return_Info{true}, .User)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+	// An entry at an address the reader never looked at does.
+	add_ok(t, &fs, entry_key(0x40), ENTRY, .Heuristic)
+	testing.expect(t, facts.is_stale(&fs, &rs))
+}
+
+@(test)
+reads_source_toggle_dirties :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	k := entry_key(4)
+	add_ok(t, &fs, k, ENTRY, .Heuristic, "vector slot 2")
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	facts.read(&fs, &rs, k)
+	facts.set_source_enabled(&fs, .Heuristic, false)
+	testing.expect(t, facts.is_stale(&fs, &rs))
+	facts.set_source_enabled(&fs, .Heuristic, true)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+
+	// Toggling a source the reader's winner does not come from: not stale for a point
+	// read, stale for an enumeration (source toggles bump every kind).
+	enumerate(&fs, &rs, .No_Return)
+	facts.set_source_enabled(&fs, .Calling_Convention, false)
+	testing.expect(t, facts.is_stale(&fs, &rs))
+	point: facts.Read_Set
+	facts.read_set_init(&point)
+	defer facts.read_set_destroy(&point)
+	facts.read(&fs, &point, k)
+	facts.set_source_enabled(&fs, .Calling_Convention, true)
+	testing.expect(t, !facts.is_stale(&fs, &point))
+}
+
+@(test)
+reads_unchanged_store_is_clean :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	add_ok(t, &fs, entry_key(4), ENTRY, .Heuristic)
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	facts.read(&fs, &rs, entry_key(4))
+	facts.read(&fs, &rs, no_return_key(4))
+	kinds := facts.read_kind(&fs, &rs, .Function_Entry)
+	delete(kinds)
+	testing.expect_value(t, rs.generation, fs.generation)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+
+	// The zero value works too, and a destroyed set is empty and clean.
+	zero: facts.Read_Set
+	facts.read(&fs, &zero, entry_key(4))
+	testing.expect(t, !facts.is_stale(&fs, &zero))
+	facts.read_set_destroy(&zero)
+	testing.expect_value(t, len(zero.points), 0)
+	add_ok(t, &fs, entry_key(8), ENTRY, .Heuristic)
+	testing.expect(t, !facts.is_stale(&fs, &zero))
+}
+
+// A read after a change must not hide that an earlier read went stale.
+@(test)
+reads_later_read_keeps_earlier_staleness :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	facts.read(&fs, &rs, no_return_key(0x10))
+	add_ok(t, &fs, no_return_key(0x10), facts.No_Return_Info{true}, .User)
+	facts.read(&fs, &rs, no_return_key(0x20))
+	testing.expect(t, facts.is_stale(&fs, &rs))
+
+	// Reading the changed key again keeps the first answer seen, so it stays stale.
+	again: facts.Read_Set
+	facts.read_set_init(&again)
+	defer facts.read_set_destroy(&again)
+	k := entry_key(4)
+	facts.read(&fs, &again, k)
+	add_ok(t, &fs, k, ENTRY, .Heuristic)
+	f, ok := facts.read(&fs, &again, k)
+	testing.expect(t, ok)
+	testing.expect(t, f.id != 0)
+	testing.expect(t, facts.is_stale(&fs, &again))
+
+	// Same for an enumeration repeated after a change of its kind.
+	kinds: facts.Read_Set
+	facts.read_set_init(&kinds)
+	defer facts.read_set_destroy(&kinds)
+	enumerate(&fs, &kinds, .Function_Entry)
+	add_ok(t, &fs, entry_key(8), ENTRY, .Heuristic)
+	enumerate(&fs, &kinds, .Function_Entry)
+	testing.expect(t, facts.is_stale(&fs, &kinds))
+}
+
+@(test)
+derived_fact_cannot_depend_on_itself :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	p := facts.new_producer(&fs)
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	k := no_return_key(0x106)
+	facts.read(&fs, &rs, k) // read as absent
+	id, err := facts.add_derived(&fs, &rs, k, facts.No_Return_Info{true}, .Proven, p)
+	testing.expect_value(t, err, facts.Error.Self_Dependency)
+	testing.expect_value(t, id, 0)
+	testing.expect_value(t, len(fs.facts), 0)
+
+	// Another key is fine and carries the producer.
+	other := no_return_key(0x28)
+	id, err = facts.add_derived(&fs, &rs, other, facts.No_Return_Info{true}, .Proven, p, "calls only 0x106")
+	testing.expect_value(t, err, facts.Error.None)
+	f, _ := facts.get(&fs, id)
+	testing.expect_value(t, f.producer, p)
+	testing.expect_value(t, f.source, facts.Source.Proven)
+	testing.expect(t, !facts.is_stale(&fs, &rs)) // it did not touch what was read
+	n, _ := facts.retract_by_producer(&fs, p)
+	testing.expect_value(t, n, 1)
+}
+
+// A fact of a kind the producer enumerated would bump that kind's version and make the
+// producer stale by its own output, so it is refused too.
+@(test)
+derived_fact_cannot_be_of_enumerated_kind :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	add_ok(t, &fs, entry_key(0), ENTRY, .Binary_Metadata)
+	p := facts.new_producer(&fs)
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+
+	enumerate(&fs, &rs, .Function_Entry)
+	_, err := facts.add_derived(&fs, &rs, entry_key(0x28), ENTRY, .Proven, p)
+	testing.expect_value(t, err, facts.Error.Self_Dependency)
+	testing.expect_value(t, len(fs.facts), 1)
+	// Other kinds are not covered by the enumeration.
+	_, err = facts.add_derived(&fs, &rs, no_return_key(0x28), facts.No_Return_Info{false}, .Proven, p)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+}
+
+@(test)
+derived_fact_needs_a_producer :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	rs: facts.Read_Set
+	defer facts.read_set_destroy(&rs)
+	k := no_return_key(0x28)
+	nr :: facts.No_Return_Info{true}
+
+	_, err := facts.add_derived(&fs, &rs, k, nr, .Proven, 0)
+	testing.expect_value(t, err, facts.Error.Bad_Producer)
+	_, err = facts.add_derived(&fs, &rs, k, nr, .Proven, 1) // never handed out
+	testing.expect_value(t, err, facts.Error.Bad_Producer)
+	p := facts.new_producer(&fs)
+	_, err = facts.add_derived(&fs, &rs, k, nr, .User, p)
+	testing.expect_value(t, err, facts.Error.Bad_Producer)
+	// add checks the same for any caller.
+	_, err = facts.add(&fs, k, nr, .User, producer = p)
+	testing.expect_value(t, err, facts.Error.Bad_Producer)
+	_, err = facts.add_derived(&fs, &rs, entry_key(4), nr, .Proven, p)
+	testing.expect_value(t, err, facts.Error.Kind_Value_Mismatch)
+	testing.expect_value(t, len(fs.facts), 0)
+	testing.expect_value(t, fs.generation, 0)
+}
+
+@(test)
+facts_retract_by_unknown_producer_fails :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	_, err := facts.retract_by_producer(&fs, 1)
+	testing.expect_value(t, err, facts.Error.Bad_Producer)
+	p := facts.new_producer(&fs)
+	n: int
+	n, err = facts.retract_by_producer(&fs, p)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 0)
+	_, err = facts.retract_by_producer(&fs, p + 1)
+	testing.expect_value(t, err, facts.Error.Bad_Producer)
+}
