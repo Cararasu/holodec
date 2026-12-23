@@ -129,11 +129,35 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, d: ^blocks.Discov
 		}
 	}
 
+	// Symbols only label the output; they are not discovery entries (that comes as facts).
+	names := loader.symbol_names(bin, avr.PMEM)
+	defer delete(names)
+	if len(bin.symbols) > 0 {
+		n_functions, n_found := 0, 0
+		for sym in bin.symbols {
+			if sym.space != avr.PMEM || sym.kind != .Function do continue
+			n_functions += 1
+			if sym.addr in is_function do n_found += 1
+		}
+		fmt.printfln("; symbols: %d functions, %d found as entries", n_functions, n_found)
+	}
+	for pair in d.overlaps {
+		outer := blocks.instr(s, s.by_addr[pair[0]])
+		fmt.printfln("; overlapping instructions at 0x%04x (%d bytes) and 0x%04x", pair[0], outer.size, pair[1])
+	}
+
 	sb := strings.builder_make(context.temp_allocator)
 	for &blk in d.blocks {
 		fmt.println()
+		name, named := names[blk.start]
 		if src, ok := is_function[blk.start]; ok {
-			fmt.printfln("function_%04x:    ; entry (%v)", blk.start, src)
+			if named {
+				fmt.printfln("%s:    ; function entry 0x%04x (%v)", name, blk.start, src)
+			} else {
+				fmt.printfln("function_%04x:    ; entry (%v)", blk.start, src)
+			}
+		} else if named {
+			fmt.printfln("%s:", name)
 		}
 		fmt.printfln("block_%04x:", blk.start)
 		for idx in blk.instrs {
