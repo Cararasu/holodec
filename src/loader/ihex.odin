@@ -28,6 +28,7 @@ load_ihex :: proc(text: string, space: arch.Space_Id, perms: bit_set[Perm], allo
 		data: []u8,
 	}
 	chunks := make([dynamic]Chunk, context.temp_allocator)
+	bin.format = .Ihex
 	bin.memory.segments = make([dynamic]Segment, allocator)
 	bin.entry_points = make([dynamic]u64, allocator)
 	bin.symbols = make([dynamic]Symbol, allocator)

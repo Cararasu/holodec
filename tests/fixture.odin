@@ -38,6 +38,13 @@ fixture_init_hex :: proc(f: ^Fixture, hex: string, cfg := avr.DEFAULT_CONFIG) ->
 	return err.kind == .None
 }
 
+fixture_init_elf :: proc(f: ^Fixture, data: []u8, cfg := avr.DEFAULT_CONFIG) -> bool {
+	err: loader.Elf_Error
+	f.bin, err = loader.load_elf(data, avr.elf_config())
+	fixture_attach(f, cfg)
+	return err.kind == .None
+}
+
 @(private = "file")
 fixture_attach :: proc(f: ^Fixture, cfg: avr.Config) {
 	f.cfg = cfg
