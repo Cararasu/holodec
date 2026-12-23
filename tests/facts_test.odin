@@ -5,7 +5,9 @@ import "core:strings"
 import "core:testing"
 import "../src/arch"
 import "../src/avr"
+import "../src/blocks"
 import "../src/facts"
+import "../src/loader"
 
 @(private = "file")
 entry_key :: proc(addr: u64) -> facts.Key {
@@ -857,4 +859,197 @@ facts_retract_by_unknown_producer_fails :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 0)
 	_, err = facts.retract_by_producer(&fs, p + 1)
 	testing.expect_value(t, err, facts.Error.Bad_Producer)
+}
+
+// --- binary metadata and frontend entries -----------------------------------------------
+
+@(private = "file")
+expect_entry :: proc(t: ^testing.T, fs: ^facts.Store, addr: u64, source: facts.Source, note: string, name := "", loc := #caller_location) {
+	f, ok := facts.peek(fs, entry_key(addr))
+	if !testing.expectf(t, ok, "no winner at 0x%x", addr, loc = loc) do return
+	testing.expect_value(t, f.source, source, loc = loc)
+	testing.expect_value(t, f.note, note, loc = loc)
+	info := f.value.(facts.Entry_Info)
+	testing.expect_value(t, info.is_entry, true, loc = loc)
+	testing.expect_value(t, info.name, name, loc = loc)
+}
+
+@(test)
+binary_entry_points_become_metadata_facts :: proc(t: ^testing.T) {
+	bin: loader.Binary
+	defer loader.binary_destroy(&bin)
+	append(&bin.entry_points, 0x100, 0x200)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	n, err := facts.add_binary(&fs, &bin, avr.PMEM)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 2)
+	expect_entry(t, &fs, 0x100, .Binary_Metadata, "entry point")
+	expect_entry(t, &fs, 0x200, .Binary_Metadata, "entry point")
+	ks := facts.keys(&fs)
+	defer delete(ks)
+	testing.expect_value(t, len(ks), 2)
+
+	// Rule 3: they are binary metadata, so turning that source off removes them.
+	facts.set_source_enabled(&fs, .Binary_Metadata, false)
+	testing.expect_value(t, facts.winner(&fs, entry_key(0x100)), facts.Fact_Id(0))
+	testing.expect_value(t, facts.winner(&fs, entry_key(0x200)), facts.Fact_Id(0))
+}
+
+@(test)
+code_symbols_become_named_entries :: proc(t: ^testing.T) {
+	bin: loader.Binary
+	defer loader.binary_destroy(&bin)
+	// The store must copy names: overwrite and free them right after converting, so a
+	// stored name that still points at them reads "Xib" (or freed memory), not "fib".
+	fib := strings.clone("fib")
+	buf := strings.clone("buf")
+	append(&bin.symbols, loader.Symbol{name = fib, space = avr.PMEM, addr = 0x28})
+	append(&bin.symbols, loader.Symbol{name = buf, space = avr.DMEM, addr = 0x100})
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	n, err := facts.add_binary(&fs, &bin, avr.PMEM)
+	(transmute([]u8)fib)[0] = 'X'
+	(transmute([]u8)buf)[0] = 'X'
+	delete(fib)
+	delete(buf)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 1)
+	expect_entry(t, &fs, 0x28, .Binary_Metadata, "symbol", "fib")
+	// The data symbol gives no fact, not even under its address read as code.
+	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0x100))), 0)
+	ks := facts.keys(&fs)
+	defer delete(ks)
+	testing.expect_value(t, len(ks), 1)
+}
+
+// The recall eval leaves symbols out by not calling add_symbols and keeps the entry-point and
+// reset-vector seeds: then no entry carries a name, and a symbol-only address has no fact at
+// all.
+@(test)
+binary_entry_points_without_symbols_are_unnamed :: proc(t: ^testing.T) {
+	bin: loader.Binary
+	defer loader.binary_destroy(&bin)
+	append(&bin.symbols, loader.Symbol{name = "__vectors", space = avr.PMEM, addr = 0})
+	append(&bin.symbols, loader.Symbol{name = "main", space = avr.PMEM, addr = 0x100})
+	append(&bin.symbols, loader.Symbol{name = "fib", space = avr.PMEM, addr = 0x28})
+	append(&bin.entry_points, 0x100)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	n, err := facts.add_entry_points(&fs, &bin)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 1)
+	_, err = facts.add_reset_vector(&fs)
+	testing.expect_value(t, err, facts.Error.None)
+
+	expect_entry(t, &fs, 0, .Binary_Metadata, "reset vector")
+	expect_entry(t, &fs, 0x100, .Binary_Metadata, "entry point")
+	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0x28))), 0)
+	ks := facts.keys(&fs)
+	defer delete(ks)
+	testing.expect_value(t, len(ks), 2)
+	for f in fs.facts {
+		testing.expectf(t, f.value.(facts.Entry_Info).name == "", "fact %v has a name", f.id)
+		testing.expectf(t, f.note != "symbol", "fact %v is a symbol", f.id)
+	}
+}
+
+@(test)
+binary_reset_vector_entry :: proc(t: ^testing.T) {
+	{
+		fs: facts.Store
+		facts.store_init(&fs)
+		defer facts.store_destroy(&fs)
+		id, err := facts.add_reset_vector(&fs)
+		testing.expect_value(t, err, facts.Error.None)
+		testing.expect_value(t, facts.winner(&fs, entry_key(0)), id)
+		expect_entry(t, &fs, 0, .Binary_Metadata, "reset vector")
+	}
+
+	// Symbol, entry point and reset vector at one address: three facts, and the documented
+	// order (symbols, entry points, then the reset vector) makes the named one win.
+	bin: loader.Binary
+	defer loader.binary_destroy(&bin)
+	append(&bin.symbols, loader.Symbol{name = "__vectors", space = avr.PMEM, addr = 0})
+	append(&bin.entry_points, 0)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	n, err := facts.add_binary(&fs, &bin, avr.PMEM)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 2)
+	_, err = facts.add_reset_vector(&fs, 0)
+	testing.expect_value(t, err, facts.Error.None)
+
+	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0))), 3)
+	expect_entry(t, &fs, 0, .Binary_Metadata, "symbol", "__vectors")
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	facts.explain(&fs, entry_key(0), &sb)
+	testing.expect_value(t, strings.to_string(sb), "Function_Entry 0x0000: Binary_Metadata says entry __vectors (symbol); overrides Binary_Metadata entry (entry point); overrides Binary_Metadata entry (reset vector)")
+}
+
+@(test)
+entries_map_to_fact_sources :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	entries := []blocks.Entry{{0, .Binary_Entry}, {4, .Heuristic}, {0x28, .User}}
+	err := blocks.add_entry_facts(&fs, entries)
+	testing.expect_value(t, err, blocks.Entry_Error{})
+	expect_entry(t, &fs, 0, .Binary_Metadata, "binary entry")
+	expect_entry(t, &fs, 4, .Heuristic, "heuristic entry")
+	expect_entry(t, &fs, 0x28, .User, "user entry")
+	testing.expect_value(t, len(fs.facts), 3)
+
+	// Call_Target is a discovery result, not a source. The valid entry before it must not be
+	// added either: the store stays exactly as it was.
+	generation := fs.generation
+	bad := []blocks.Entry{{0x40, .User}, {0x50, .Call_Target}}
+	err = blocks.add_entry_facts(&fs, bad)
+	testing.expect_value(t, err.kind, blocks.Entry_Error_Kind.Call_Target)
+	testing.expect_value(t, err.index, 1)
+	testing.expect_value(t, len(fs.facts), 3)
+	testing.expect_value(t, fs.generation, generation)
+	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0x40))), 0)
+}
+
+@(test)
+entries_at_one_address :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	// Two User entries at 0x60: the second retracts the first (one user fact per key).
+	// Heuristic and User at 0x70 and 0x80, in both orders: User wins either way.
+	entries := []blocks.Entry{{0x60, .User}, {0x60, .User}, {0x70, .Heuristic}, {0x70, .User}, {0x80, .User}, {0x80, .Heuristic}}
+	err := blocks.add_entry_facts(&fs, entries)
+	testing.expect_value(t, err, blocks.Entry_Error{})
+	testing.expect_value(t, len(fs.facts), 6)
+
+	ids := facts.facts_of(&fs, entry_key(0x60))
+	if testing.expect_value(t, len(ids), 2) {
+		first, _ := facts.get(&fs, ids[0])
+		testing.expect_value(t, first.state, facts.Fact_State.Retracted)
+		testing.expect_value(t, facts.winner(&fs, entry_key(0x60)), ids[1])
+	}
+	expect_entry(t, &fs, 0x60, .User, "user entry")
+	expect_entry(t, &fs, 0x70, .User, "user entry")
+	expect_entry(t, &fs, 0x80, .User, "user entry")
+	// The heuristic losers stay visible and active.
+	for addr in ([]u64{0x70, 0x80}) {
+		ids = facts.facts_of(&fs, entry_key(addr))
+		testing.expect_value(t, len(ids), 2)
+		for id in ids {
+			f, _ := facts.get(&fs, id)
+			testing.expect_value(t, f.state, facts.Fact_State.Active)
+		}
+	}
 }
