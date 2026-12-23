@@ -50,3 +50,57 @@ ihex_skips_utf8_bom :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, slice.equal(bom.entry_points[:], plain.entry_points[:]), "entry points differ")
 }
+
+// load picks the reader from the content. On every error the Binary owns nothing, so the
+// deferred binary_destroy is a no-op, and an ELF error still carries the header fields.
+@(test)
+load_dispatches_by_content :: proc(t: ^testing.T) {
+	elf, elf_err := loader.load(FIBREC_ELF, avr.PMEM, {.Read, .Exec}, avr.elf_config())
+	defer loader.binary_destroy(&elf)
+	testing.expect_value(t, elf_err, nil)
+	testing.expect_value(t, elf.format, loader.Format.Elf)
+	testing.expect_value(t, elf.elf.machine, u16(avr.EM_AVR))
+	// Three PT_LOADs: .text, .data (in flash and in RAM) and .bss.
+	testing.expect_value(t, len(elf.memory.segments), 4)
+
+	hex_bytes := transmute([]u8)FIBREC_HEX
+	hex, hex_err := loader.load(hex_bytes, avr.PMEM, {.Read, .Exec}, avr.elf_config())
+	defer loader.binary_destroy(&hex)
+	testing.expect_value(t, hex_err, nil)
+	testing.expect_value(t, hex.format, loader.Format.Ihex)
+	direct, direct_err := loader.load_ihex(FIBREC_HEX, avr.PMEM, {.Read, .Exec})
+	defer loader.binary_destroy(&direct)
+	testing.expect_value(t, direct_err, loader.Ihex_Error{})
+	if testing.expect_value(t, len(hex.memory.segments), len(direct.memory.segments)) {
+		for s, i in hex.memory.segments {
+			d := direct.memory.segments[i]
+			testing.expect_value(t, s.space, d.space)
+			testing.expect_value(t, s.base, d.base)
+			testing.expect_value(t, s.perms, d.perms)
+			testing.expect(t, slice.equal(s.data, d.data), "segment data differs")
+		}
+	}
+	testing.expect(t, slice.equal(hex.entry_points[:], direct.entry_points[:]), "entry points differ")
+
+	raw, raw_err := loader.load(MEDIA_RAW, avr.PMEM, {.Read, .Exec}, avr.elf_config())
+	defer loader.binary_destroy(&raw)
+	testing.expect_value(t, raw_err, loader.Unknown_Format{})
+	testing.expect_value(t, raw.format, loader.Format.Unknown)
+	testing.expect_value(t, len(raw.memory.segments), 0)
+
+	i386, i386_err := loader.load(FIBREC_I386_ELF, avr.PMEM, {.Read, .Exec}, avr.elf_config())
+	defer loader.binary_destroy(&i386)
+	testing.expect_value(t, i386_err, loader.Elf_Error{.Wrong_Machine, -1})
+	testing.expect_value(t, i386.format, loader.Format.Elf)
+	testing.expect_value(t, i386.elf.machine, u16(3))
+
+	// 0x12 overlaps the record at 0x10. load_ihex fails after it made the segment at 0 and
+	// read the start record; load must free both (the leak check would catch it).
+	bad_hex := ":0400000001020304F2\n:0400100005060708D2\n:020012000909DA\n:0400000300000028D1\n:00000001FF\n"
+	bad, bad_err := loader.load(transmute([]u8)string(bad_hex), avr.PMEM, {.Read, .Exec}, avr.elf_config())
+	defer loader.binary_destroy(&bad)
+	testing.expect_value(t, bad_err, loader.Ihex_Error{.Overlapping_Data, 0})
+	testing.expect_value(t, bad.format, loader.Format.Ihex)
+	testing.expect_value(t, len(bad.memory.segments), 0)
+	testing.expect_value(t, len(bad.entry_points), 0)
+}

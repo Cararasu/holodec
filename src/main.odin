@@ -9,9 +9,10 @@ import "blocks"
 import "ir"
 import "loader"
 
-USAGE :: `usage: holodec <file.hex> [options]
+USAGE :: `usage: holodec <file> [options]
 
-Decodes an AVR Intel HEX image, lifts every reachable instruction and prints basic blocks.
+Decodes an AVR image (Intel HEX or AVR ELF, detected by content), lifts every reachable
+instruction and prints basic blocks.
 
 options:
   -ir           print the lifted IR under each instruction
@@ -19,6 +20,7 @@ options:
   -rampz        device has RAMPZ (I/O 0x3B)
   -eind         device has EIND (I/O 0x3C)
   -entry=ADDR   add a function entry (byte address, hex with 0x or decimal); repeatable
+  -no-default-entry  do not assume an entry at 0 when the file gives none
 `
 
 main :: proc() {
@@ -29,6 +31,7 @@ main :: proc() {
 
 	path := ""
 	show_ir := false
+	no_default_entry := false
 	cfg := avr.DEFAULT_CONFIG
 	extra_entries := make([dynamic]blocks.Entry)
 	defer delete(extra_entries)
@@ -39,6 +42,7 @@ main :: proc() {
 		case arg == "-pc3":   cfg.pc_bytes = 3
 		case arg == "-rampz": cfg.has_rampz = true
 		case arg == "-eind":  cfg.has_eind = true
+		case arg == "-no-default-entry": no_default_entry = true
 		case strings.has_prefix(arg, "-entry="):
 			v, ok := strconv.parse_u64_maybe_prefixed(arg[len("-entry="):])
 			if !ok {
@@ -62,10 +66,23 @@ main :: proc() {
 	}
 	defer delete(data)
 
-	bin, err := loader.load_ihex(string(data), avr.PMEM, {.Read, .Exec})
+	bin, load_err := loader.load(data, avr.PMEM, {.Read, .Exec}, avr.elf_config())
 	defer loader.binary_destroy(&bin)
-	if err.kind != .None {
-		fmt.eprintfln("%s:%d: %v", path, err.line, err.kind)
+	if load_err != nil {
+		switch e in load_err {
+		case loader.Ihex_Error:
+			fmt.eprintfln("%s:%d: %v", path, e.line, e.kind)
+		case loader.Elf_Error:
+			if e.kind == .Wrong_Machine {
+				fmt.eprintfln("%s: ELF: %v (e_machine %d)", path, e.kind, bin.elf.machine)
+			} else if e.index >= 0 {
+				fmt.eprintfln("%s: ELF: %v (index %d)", path, e.kind, e.index)
+			} else {
+				fmt.eprintfln("%s: ELF: %v", path, e.kind)
+			}
+		case loader.Unknown_Format:
+			fmt.eprintfln("%s: unknown format (neither Intel HEX nor ELF)", path)
+		}
 		os.exit(1)
 	}
 
@@ -74,28 +91,43 @@ main :: proc() {
 	blocks.store_init(&store, &fe)
 	defer blocks.store_destroy(&store)
 
-	entries := make([dynamic]blocks.Entry)
+	// 0 is the AVR reset vector; it is used only when the file gives no entry.
+	default_entry: Maybe(u64) = 0
+	if no_default_entry do default_entry = nil
+	entries := blocks.initial_entries(&bin, default_entry)
 	defer delete(entries)
-	append(&entries, blocks.Entry{0, .Binary_Entry})
-	for e in bin.entry_points do append(&entries, blocks.Entry{e, .Binary_Entry})
 	vectors := avr.vector_table_entries(&bin.memory)
 	defer delete(vectors)
 	append(&entries, ..vectors[:])
 	append(&entries, ..extra_entries[:])
+	if len(entries) == 0 {
+		fmt.eprintln("no entry points; give -entry=ADDR")
+		os.exit(2)
+	}
 
 	d := blocks.discover(&store, entries[:])
 	defer blocks.discovery_destroy(&d)
 
-	print_discovery(&store, &d, show_ir)
+	print_discovery(&bin, &store, &d, show_ir)
 }
 
-print_discovery :: proc(s: ^blocks.Store, d: ^blocks.Discovery, show_ir: bool) {
+print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, d: ^blocks.Discovery, show_ir: bool) {
 	a := s.fe.arch
 	is_function := make(map[u64]blocks.Entry_Source, context.temp_allocator)
 	for f in d.functions do is_function[f.addr] = f.source
 
 	fmt.printfln("; %d blocks, %d function entries, %d instructions lifted", len(d.blocks), len(d.functions), len(s.instrs))
 	for addr in d.failed do fmt.printfln("; could not lift 0x%04x: %s", addr, blocks.instr(s, s.by_addr[addr]).text)
+	if bin.format == .Elf {
+		fmt.printfln("; ELF e_machine %d, e_flags 0x%x", bin.elf.machine, bin.elf.flags)
+		for sk in bin.elf.skipped {
+			if sk.physical {
+				fmt.printfln("; skipped load copy at physical 0x%x (%d bytes): no memory space there", sk.addr, sk.size)
+			} else {
+				fmt.printfln("; skipped segment at 0x%x (%d bytes): no memory space there", sk.addr, sk.size)
+			}
+		}
+	}
 
 	sb := strings.builder_make(context.temp_allocator)
 	for &blk in d.blocks {
