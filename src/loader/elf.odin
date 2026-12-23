@@ -27,12 +27,25 @@ SHT_SYMTAB   :: 2
 SHT_STRTAB   :: 3
 SHT_NOBITS   :: 8
 
+STT_NOTYPE :: 0
+STT_OBJECT :: 1
+STT_FUNC   :: 2
+
+STB_GLOBAL :: 1
+STB_WEAK   :: 2
+
+// Section indices from SHN_LORESERVE up (SHN_ABS, SHN_COMMON, SHN_XINDEX, ...) are not sections.
+SHN_UNDEF     :: 0
+SHN_LORESERVE :: 0xff00
+
 @(private = "file")
 EHDR32_SIZE :: 52
 @(private = "file")
 PHDR32_SIZE :: 32
 @(private = "file")
 SHDR32_SIZE :: 40
+@(private = "file")
+SYM32_SIZE :: 16
 
 // An ELF address in [lo, hi) maps to (space, addr - bias).
 Elf_Region :: struct {
@@ -95,7 +108,7 @@ Elf_Error_Kind :: enum u8 {
 	Out_Of_Bounds, // a table, segment, section or name outside the file or its table
 	Bad_Segment, // filesz > memsz, or a segment that does not fit its region
 	Overlapping_Segments, // index: the first program header that overlaps an earlier one or itself
-	Bad_Symbol_Table,
+	Bad_Symbol_Table, // index: the .symtab section; bad entry size, string table link or entry
 }
 
 Elf_Error :: struct {
@@ -111,6 +124,8 @@ Elf_Error :: struct {
 // startup code copies to RAM. Segments whose virtual address maps nowhere are skipped and
 // listed in elf.skipped; their physical copy is skipped too. A physical copy that maps
 // nowhere is listed as well.
+//
+// Symbols come from the first SHT_SYMTAB section (see read_symbols).
 //
 // On error everything allocated is freed; the returned Binary holds only the header fields
 // read so far (so a caller can report e.g. the e_machine of a Wrong_Machine file). On success
@@ -358,6 +373,67 @@ parse_elf :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := contex
 			sec.name = name
 		}
 		append(&bin.elf.sections, sec)
+	}
+	return read_symbols(bin, data, cfg, allocator)
+}
+
+// Reads the first SHT_SYMTAB section into bin.symbols, in file order. Its string table (from
+// sh_link) is copied into bin.owned. Kept are named NOTYPE, OBJECT and FUNC symbols defined in
+// a section, whose value maps through a region. Dropped are SECTION and FILE symbols,
+// undefined, absolute (AVR I/O numbers like __SREG__ = 0x3f are no address in any space) and
+// common symbols, and values outside every region (__eeprom_end at 0x810000). Every entry is
+// checked, also a dropped one, so a bad table fails whatever it holds.
+@(private = "file")
+read_symbols :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := context.allocator) -> Elf_Error {
+	secs := bin.elf.sections[:]
+	symtab := -1
+	for s, i in secs {
+		if s.sh_type == SHT_SYMTAB {
+			symtab = i
+			break
+		}
+	}
+	if symtab < 0 do return {}
+	st := secs[symtab]
+	if st.entsize != SYM32_SIZE || st.size % SYM32_SIZE != 0 do return {.Bad_Symbol_Table, symtab}
+	if u64(st.link) >= u64(len(secs)) || secs[st.link].sh_type != SHT_STRTAB do return {.Bad_Symbol_Table, symtab}
+	// Both ranges were checked against the file when the section headers were read.
+	strs := secs[st.link]
+	names := slice.clone(data[strs.offset:][:strs.size], allocator)
+	append(&bin.owned, names)
+
+	table := data[st.offset:][:st.size]
+	count := int(st.size / SYM32_SIZE)
+	reserve(&bin.symbols, count)
+	for i in 0 ..< count {
+		e := table[i * SYM32_SIZE:][:SYM32_SIZE]
+		name, name_ok := string_at(names, u64(le32(e, 0)))
+		if !name_ok do return {.Bad_Symbol_Table, symtab}
+		value := u64(le32(e, 4))
+		info := e[12]
+		shndx := le16(e, 14)
+		defined := shndx != SHN_UNDEF && shndx < SHN_LORESERVE
+		if defined && int(shndx) >= len(secs) do return {.Bad_Symbol_Table, symtab}
+
+		kind: Symbol_Kind
+		switch info & 0xf {
+		case STT_NOTYPE: kind = .Other
+		case STT_OBJECT: kind = .Object
+		case STT_FUNC:   kind = .Function
+		case:            continue
+		}
+		if name == "" || !defined do continue
+		r, mapped := map_addr(cfg, value)
+		if !mapped do continue
+		bind := info >> 4
+		append(&bin.symbols, Symbol {
+			name   = name,
+			space  = r.space,
+			addr   = value - r.bias,
+			size   = u64(le32(e, 8)),
+			kind   = kind,
+			global = bind == STB_GLOBAL || bind == STB_WEAK,
+		})
 	}
 	return {}
 }

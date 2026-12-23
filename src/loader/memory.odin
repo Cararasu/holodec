@@ -23,10 +23,24 @@ Memory_Map :: struct {
 	segments: [dynamic]Segment,
 }
 
+// What a symbol names, from the ELF symbol type. Code labels without a type (avr-libc's asm
+// routines, linker markers like _etext) are Other, which is also the zero value.
+Symbol_Kind :: enum u8 {
+	Other, // STT_NOTYPE
+	Function, // STT_FUNC
+	Object, // STT_OBJECT
+}
+
+// size, kind and global come from the ELF symbol table. Their zero values (unsized, Other,
+// local) suit hand-built symbols that leave them out of a named literal.
 Symbol :: struct {
-	name:  string,
-	space: arch.Space_Id,
-	addr:  u64,
+	name:   string, // points into Binary.owned or is a literal; never freed by itself
+	space:  arch.Space_Id,
+	addr:   u64,
+	size:   u64, // 0 if unknown
+	kind:   Symbol_Kind,
+	// ELF binding GLOBAL or WEAK. Not visibility: __do_copy_data is GLOBAL HIDDEN, so global.
+	global: bool,
 }
 
 Binary :: struct {

@@ -115,7 +115,6 @@ expect_fibrec_image :: proc(t: ^testing.T, bin: ^loader.Binary, loc := #caller_l
 	if lma := loader.find_segment(&bin.memory, avr.PMEM, 0x680); lma != nil do testing.expect_value(t, lma.perms, bit_set[loader.Perm]{.Read}, loc = loc)
 	if data := loader.find_segment(&bin.memory, avr.DMEM, 0x60); data != nil do testing.expect_value(t, data.perms, bit_set[loader.Perm]{.Read, .Write}, loc = loc)
 	testing.expectf(t, slice.equal(bin.entry_points[:], []u64{0}), "entry points %v", bin.entry_points[:], loc = loc)
-	testing.expect_value(t, len(bin.symbols), 0, loc = loc)
 	testing.expect_value(t, len(bin.elf.skipped), 0, loc = loc)
 }
 
@@ -248,6 +247,8 @@ elf_without_section_headers_still_loads :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, err.kind, loader.Elf_Error_Kind.None) do return
 	expect_fibrec_image(t, &bin)
 	testing.expect_value(t, len(bin.elf.sections), 0)
+	testing.expect_value(t, len(bin.symbols), 0)
+	testing.expect_value(t, len(bin.owned), 0)
 }
 
 @(test)
@@ -259,6 +260,7 @@ elf_ignores_offsets_of_empty_tables_and_segments :: proc(t: ^testing.T) {
 	bin, err := load_avr(no_shdrs)
 	defer loader.binary_destroy(&bin)
 	if testing.expect_value(t, err.kind, loader.Elf_Error_Kind.None) do expect_fibrec_image(t, &bin)
+	testing.expect_value(t, len(bin.symbols), 0)
 
 	// e_phnum 0 with a stale e_phoff: nothing loaded.
 	no_phdrs := patched(E_PHNUM, 0, 2)
@@ -455,4 +457,300 @@ overlaps_helper_ignores_adjacent :: proc(t: ^testing.T) {
 	testing.expect(t, loader.overlaps(&mm, avr.PMEM, 0x1f, 1))
 	testing.expect(t, loader.overlaps(&mm, avr.PMEM, 0, 0x100))
 	testing.expect(t, loader.overlaps(&mm, avr.PMEM, 0x18, 0xFFFF_FFFF_FFFF_FFFF))
+}
+
+// Indices in fibrec.elf, checked with readelf -S and -s: .symtab is section 8 (link 9,
+// .strtab), with 74 entries; entry 9 is .do_clear_bss_loop and 60 is fibonacci.
+@(private = "file")
+SYMTAB_INDEX :: 8
+@(private = "file")
+STRTAB_INDEX :: 9
+@(private = "file")
+SYM_CLEAR_BSS_LOOP :: 9
+@(private = "file")
+SYM_FIBONACCI :: 60
+// Field offsets in a section header and a symbol entry.
+@(private = "file")
+SH_OFFSET :: 16
+@(private = "file")
+SH_SIZE :: 20
+@(private = "file")
+SH_LINK :: 24
+@(private = "file")
+SH_ENTSIZE :: 36
+@(private = "file")
+ST_NAME :: 0
+@(private = "file")
+ST_INFO :: 12
+@(private = "file")
+ST_SHNDX :: 14
+
+// File offset of section header `index` in fibrec.elf.
+@(private = "file")
+shdr_at :: proc(index: int) -> int {
+	file := FIBREC_ELF
+	return int(endian.unchecked_get_u32le(file[E_SHOFF:])) + index * 40
+}
+
+// File offset of a field of fibrec.elf's section `index`, and the field's value.
+@(private = "file")
+shdr_field :: proc(index, field: int) -> (at: int, value: u32) {
+	file := FIBREC_ELF
+	at = shdr_at(index) + field
+	return at, endian.unchecked_get_u32le(file[at:])
+}
+
+// File offset of symbol entry `index` in fibrec.elf.
+@(private = "file")
+sym_at :: proc(index: int) -> int {
+	_, off := shdr_field(SYMTAB_INDEX, SH_OFFSET)
+	return int(off) + index * 16
+}
+
+@(private = "file")
+find_symbol :: proc(bin: ^loader.Binary, name: string) -> (loader.Symbol, bool) {
+	for s in bin.symbols do if s.name == name do return s, true
+	return {}, false
+}
+
+@(test)
+elf_symbols_from_symtab :: proc(t: ^testing.T) {
+	bin, err := load_avr(FIBREC_ELF)
+	defer loader.binary_destroy(&bin)
+	if !testing.expect_value(t, err.kind, loader.Elf_Error_Kind.None) do return
+
+	Want :: struct {
+		name:   string,
+		space:  arch.Space_Id,
+		addr:   u64,
+		size:   u64,
+		kind:   loader.Symbol_Kind,
+		global: bool,
+	}
+	wants := []Want {
+		{"fibonacci", avr.PMEM, 0x28, 64, .Function, true},
+		{"main", avr.PMEM, 0x68, 34, .Function, true},
+		{"__iob", avr.DMEM, 0x6c, 6, .Object, true},
+		{"__do_copy_data", avr.PMEM, 0, 24, .Other, true}, // NOTYPE, hidden
+		{".do_clear_bss_loop", avr.PMEM, 0x20, 0, .Other, false},
+		// In .stab, but its value maps to DMEM like any other.
+		{"_end", avr.DMEM, 0x72, 0, .Other, true},
+	}
+	for w in wants {
+		s, found := find_symbol(&bin, w.name)
+		if !testing.expectf(t, found, "no symbol %s", w.name) do continue
+		got := Want{s.name, s.space, s.addr, s.size, s.kind, s.global}
+		testing.expect_value(t, got, w)
+	}
+
+	// Exactly the FUNC symbols readelf lists.
+	funcs: [dynamic]string
+	defer delete(funcs)
+	for s in bin.symbols do if s.kind == .Function do append(&funcs, s.name)
+	slice.sort(funcs[:])
+	want_funcs := []string{"__ultoa_invert", "fibonacci", "fputc", "main", "printf", "strnlen", "strnlen_P", "vfprintf"}
+	testing.expectf(t, slice.equal(funcs[:], want_funcs), "functions %v", funcs[:])
+
+	// Absolute (I/O numbers and __data_load_*), SECTION, FILE, the null entry and the unmapped
+	// __eeprom_end are dropped.
+	for name in ([]string{"__SREG__", "__tmp_reg__", "__data_load_start", "fibrec.c", "_clear_bss.o", ".text", "__eeprom_end", ""}) {
+		_, found := find_symbol(&bin, name)
+		testing.expectf(t, !found, "symbol %q kept", name)
+	}
+	// 74 entries: 4 local labels (8, 9, 41, 42) and 27 of the 30 globals 44..73.
+	testing.expect_value(t, len(bin.symbols), 31)
+	// File order.
+	if len(bin.symbols) > 0 {
+		testing.expect_value(t, bin.symbols[0].name, ".do_clear_bss_start")
+		testing.expect_value(t, bin.symbols[len(bin.symbols) - 1].name, "vfprintf")
+	}
+	// .shstrtab and .strtab.
+	testing.expect_value(t, len(bin.owned), 2)
+}
+
+@(test)
+elf_symbol_names_prefer_functions :: proc(t: ^testing.T) {
+	bin, err := load_avr(FIBREC_ELF)
+	defer loader.binary_destroy(&bin)
+	if !testing.expect_value(t, err.kind, loader.Elf_Error_Kind.None) do return
+
+	pmem := loader.symbol_names(&bin, avr.PMEM)
+	defer delete(pmem)
+	testing.expect_value(t, pmem[0x28], "fibonacci")
+	testing.expect_value(t, pmem[0x68], "main")
+	// Sized global NOTYPE over __trampolines_start, __ctors_start and the other markers at 0.
+	testing.expect_value(t, pmem[0], "__do_copy_data")
+	_, has_dmem_addr := pmem[0x6c]
+	testing.expect(t, !has_dmem_addr, "PMEM map holds the DMEM address 0x6c")
+
+	dmem := loader.symbol_names(&bin, avr.DMEM)
+	defer delete(dmem)
+	// The Object over __data_end, __bss_start and _edata.
+	testing.expect_value(t, dmem[0x6c], "__iob")
+	testing.expect_value(t, dmem[0x60], "__data_start")
+
+	// Each rule on its own, with literal names. Every symbol shares address 0x10 and each one
+	// added wins over all before it, except where noted.
+	hand: loader.Binary
+	defer loader.binary_destroy(&hand)
+	steps := []struct {
+		sym:  loader.Symbol,
+		want: string,
+	} {
+		{{"first", avr.PMEM, 0x10, 0, .Other, false}, "first"},
+		{{"later_tie", avr.PMEM, 0x10, 0, .Other, false}, "first"},
+		{{"", avr.PMEM, 0x10, 4, .Function, true}, "first"}, // no name
+		{{"in_dmem", avr.DMEM, 0x10, 4, .Function, true}, "first"},
+		{{"global", avr.PMEM, 0x10, 0, .Other, true}, "global"},
+		{{"sized_local", avr.PMEM, 0x10, 2, .Other, false}, "sized_local"},
+		{{"sized_global", avr.PMEM, 0x10, 2, .Other, true}, "sized_global"},
+		{{"object", avr.PMEM, 0x10, 0, .Object, false}, "object"},
+		{{"function", avr.PMEM, 0x10, 0, .Function, false}, "function"},
+		{{"sized_object", avr.PMEM, 0x10, 8, .Object, true}, "function"},
+	}
+	for step in steps {
+		append(&hand.symbols, step.sym)
+		names := loader.symbol_names(&hand, avr.PMEM)
+		testing.expectf(t, len(names) == 1 && names[0x10] == step.want, "after %q: %v, want %s", step.sym.name, names, step.want)
+		delete(names)
+	}
+	// Literals that leave out the newer fields give an unsized local Other.
+	old_style := loader.Symbol{name = "x", space = avr.PMEM, addr = 0x10}
+	testing.expect_value(t, old_style.kind, loader.Symbol_Kind.Other)
+}
+
+@(test)
+elf_bad_strtab_link_rejected :: proc(t: ^testing.T) {
+	at, _ := shdr_field(SYMTAB_INDEX, SH_LINK)
+	// 99 is past the 10 sections; 1 is .text (PROGBITS), 0 the null section.
+	for link in ([]u32{99, 1, 0, 10, 0xFFFF_FFFF}) {
+		data := patched(at, link)
+		defer delete(data)
+		bin, err := load_avr(data)
+		if err.kind == .None do loader.binary_destroy(&bin)
+		testing.expectf(t, err == loader.Elf_Error{.Bad_Symbol_Table, SYMTAB_INDEX}, "sh_link %d: %v", link, err)
+	}
+}
+
+@(test)
+elf_bad_symbol_entries_rejected :: proc(t: ^testing.T) {
+	entsize_at, _ := shdr_field(SYMTAB_INDEX, SH_ENTSIZE)
+	size_at, symtab_size := shdr_field(SYMTAB_INDEX, SH_SIZE)
+	_, strtab_off := shdr_field(STRTAB_INDEX, SH_OFFSET)
+	_, strtab_size := shdr_field(STRTAB_INDEX, SH_SIZE)
+	cases := []struct {
+		off, size: int,
+		value:     u32,
+		what:      string,
+	} {
+		{entsize_at, 4, 0, "sh_entsize 0"},
+		{entsize_at, 4, 24, "sh_entsize 24"},
+		{size_at, 4, symtab_size - 1, "size not a multiple of 16"},
+		{sym_at(SYM_FIBONACCI) + ST_NAME, 4, strtab_size, "st_name at the end of .strtab"},
+		{sym_at(SYM_FIBONACCI) + ST_NAME, 4, 0xFFFF_FFFF, "st_name far past .strtab"},
+		// A dropped symbol (FILE) is checked too.
+		{sym_at(10) + ST_NAME, 4, strtab_size, "st_name of a FILE symbol"},
+		{sym_at(SYM_FIBONACCI) + ST_SHNDX, 2, 10, "st_shndx past the sections"},
+		{sym_at(SYM_FIBONACCI) + ST_SHNDX, 2, 0xfeff, "st_shndx below SHN_LORESERVE"},
+		// The last name loses its NUL.
+		{int(strtab_off + strtab_size) - 1, 1, 'x', "unterminated last name"},
+	}
+	for c in cases {
+		data := patched(c.off, c.value, c.size)
+		defer delete(data)
+		bin, err := load_avr(data)
+		if err.kind == .None do loader.binary_destroy(&bin)
+		testing.expectf(t, err == loader.Elf_Error{.Bad_Symbol_Table, SYMTAB_INDEX}, "%s: %v", c.what, err)
+	}
+}
+
+@(test)
+elf_symbol_types_and_bindings :: proc(t: ^testing.T) {
+	Case :: struct {
+		off, size: int,
+		value:     u32,
+		name:      string,
+		kept:      bool,
+		global:    bool,
+	}
+	STB_LOCAL_NOTYPE :: 0x00
+	STB_WEAK_NOTYPE :: 0x20
+	STB_GLOBAL_TLS :: 0x16
+	STB_GLOBAL_SECTION :: 0x13
+	SHN_LORESERVE :: 0xff00
+	SHN_ABS :: 0xfff1
+	SHN_COMMON :: 0xfff2
+	cases := []Case {
+		{sym_at(SYM_CLEAR_BSS_LOOP) + ST_INFO, 1, STB_WEAK_NOTYPE, ".do_clear_bss_loop", true, true},
+		{sym_at(SYM_FIBONACCI) + ST_INFO, 1, STB_LOCAL_NOTYPE, "fibonacci", true, false},
+		{sym_at(SYM_FIBONACCI) + ST_INFO, 1, STB_GLOBAL_TLS, "fibonacci", false, false},
+		{sym_at(SYM_FIBONACCI) + ST_INFO, 1, STB_GLOBAL_SECTION, "fibonacci", false, false},
+		// SHN_LORESERVE itself is reserved (dropped), unlike 0xfeff (an error, see above).
+		{sym_at(SYM_FIBONACCI) + ST_SHNDX, 2, SHN_LORESERVE, "fibonacci", false, false},
+		{sym_at(SYM_FIBONACCI) + ST_SHNDX, 2, SHN_ABS, "fibonacci", false, false},
+		{sym_at(SYM_FIBONACCI) + ST_SHNDX, 2, SHN_COMMON, "fibonacci", false, false},
+		{sym_at(SYM_FIBONACCI) + ST_SHNDX, 2, 0, "fibonacci", false, false}, // undefined
+		{sym_at(SYM_FIBONACCI) + 4, 4, 0x810000, "fibonacci", false, false}, // EEPROM window
+	}
+	for c in cases {
+		data := patched(c.off, c.value, c.size)
+		defer delete(data)
+		bin, err := load_avr(data)
+		defer loader.binary_destroy(&bin)
+		if !testing.expectf(t, err.kind == .None, "patch at %d = 0x%x: %v", c.off, c.value, err) do continue
+		s, found := find_symbol(&bin, c.name)
+		testing.expectf(t, found == c.kept && s.global == c.global, "patch at %d = 0x%x: %s kept %v global %v", c.off, c.value, c.name, found, s.global)
+		testing.expect_value(t, len(bin.symbols), c.kept ? 31 : 30)
+	}
+}
+
+// The truncation sweep stops at the section headers, so .symtab and .strtab are shrunk
+// through their headers instead: every size is either rejected or gives a prefix of the full
+// list, and no load crashes or leaks.
+@(test)
+elf_shrunk_symbol_tables_never_crash :: proc(t: ^testing.T) {
+	full, full_err := load_avr(FIBREC_ELF)
+	defer loader.binary_destroy(&full)
+	if !testing.expect_value(t, full_err.kind, loader.Elf_Error_Kind.None) do return
+
+	symtab_at, symtab_size := shdr_field(SYMTAB_INDEX, SH_SIZE)
+	data := slice.clone(FIBREC_ELF)
+	defer delete(data)
+	for n in 0 ..= symtab_size {
+		endian.unchecked_put_u32le(data[symtab_at:], n)
+		bin, err := load_avr(data)
+		if n % 16 != 0 {
+			testing.expectf(t, err == loader.Elf_Error{.Bad_Symbol_Table, SYMTAB_INDEX}, "symtab size %d: %v", n, err)
+		} else if testing.expectf(t, err.kind == .None, "symtab size %d: %v", n, err) {
+			syms := bin.symbols[:]
+			testing.expectf(t, len(syms) <= len(full.symbols) && slice.equal(syms, full.symbols[:len(syms)]), "symtab size %d: not a prefix", n)
+		}
+		if err.kind == .None do loader.binary_destroy(&bin)
+	}
+	endian.unchecked_put_u32le(data[symtab_at:], symtab_size)
+
+	// Every name is used and the last one ends at the last byte, so any shorter .strtab cuts
+	// a name or leaves it outside.
+	strtab_at, strtab_size := shdr_field(STRTAB_INDEX, SH_SIZE)
+	for n in 0 ..= strtab_size {
+		endian.unchecked_put_u32le(data[strtab_at:], n)
+		bin, err := load_avr(data)
+		if n < strtab_size {
+			testing.expectf(t, err == loader.Elf_Error{.Bad_Symbol_Table, SYMTAB_INDEX}, "strtab size %d: %v", n, err)
+		} else {
+			testing.expectf(t, err.kind == .None && len(bin.symbols) == len(full.symbols), "full strtab: %v", err)
+		}
+		if err.kind == .None do loader.binary_destroy(&bin)
+	}
+}
+
+@(test)
+ihex_symbols_empty :: proc(t: ^testing.T) {
+	bin, err := loader.load_ihex(FIBREC_HEX, avr.PMEM, {.Read, .Exec})
+	defer loader.binary_destroy(&bin)
+	testing.expect_value(t, err, loader.Ihex_Error{})
+	testing.expect_value(t, len(bin.symbols), 0)
+	testing.expect_value(t, len(bin.owned), 0)
+	sym: loader.Symbol
+	testing.expect_value(t, sym.kind, loader.Symbol_Kind.Other)
 }
