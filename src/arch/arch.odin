@@ -24,6 +24,39 @@ Memory_Space :: struct {
 	big_endian: bool,
 }
 
+// What an address range holds. Arch-neutral, so the optimiser can use it without importing a
+// frontend.
+Region_Kind :: enum u8 {
+	// Accesses reach registers (AVR r0..r31 at data 0x00..0x1F). Not volatile, but not plain
+	// memory either.
+	Register_Alias,
+	Io,
+	Ext_Io,
+	Ram,
+}
+
+// An inclusive address range of one memory space.
+Memory_Region :: struct {
+	space:      Space_Id,
+	start, end: u64,
+	kind:       Region_Kind,
+}
+
+region_at :: proc(regions: []Memory_Region, space: Space_Id, addr: u64) -> (Memory_Region, bool) {
+	for r in regions {
+		if r.space == space && r.start <= addr && addr <= r.end do return r, true
+	}
+	return {}, false
+}
+
+// True for I/O, and for an address outside every region: with nothing known about it, its
+// accesses must not be merged or removed.
+is_volatile :: proc(regions: []Memory_Region, space: Space_Id, addr: u64) -> bool {
+	r, ok := region_at(regions, space, addr)
+	if !ok do return true
+	return r.kind == .Io || r.kind == .Ext_Io
+}
+
 Architecture :: struct {
 	name:       string,
 	registers:  []Register,
