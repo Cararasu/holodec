@@ -121,16 +121,22 @@ shift_right_flags :: proc(b: ^ir.Builder, x, r: ir.Operand) {
 	write_flags(b, f)
 }
 
+// True if `addr` is the data address of I/O register `io` and the profile has that register.
+@(private)
+is_io :: proc(cfg: ^Config, addr: u16, io: u8) -> bool {
+	return io != IO_NONE && addr == cfg.profile.io_base + u16(io)
+}
+
 // Reads the data-space byte at a constant address, mapping memory-mapped registers.
 @(private)
 data_read :: proc(b: ^ir.Builder, cfg: ^Config, addr: u16) -> ir.Operand {
 	switch {
-	case addr < 0x20:                  return R(u8(addr))
-	case addr == 0x5D:                 return ir.extract(b, SP_OP(), 0, 8)
-	case addr == 0x5E:                 return ir.extract(b, SP_OP(), 8, 8)
-	case addr == 0x5F:                 return sreg_read(b)
-	case addr == 0x5B && cfg.has_rampz: return ir.reg(RAMPZ, 8)
-	case addr == 0x5C && cfg.has_eind:  return ir.reg(EIND, 8)
+	case cfg.profile.regs_mapped && addr < 0x20: return R(u8(addr))
+	case is_io(cfg, addr, cfg.profile.io.spl):   return ir.extract(b, SP_OP(), 0, 8)
+	case is_io(cfg, addr, cfg.profile.io.sph):   return ir.extract(b, SP_OP(), 8, 8)
+	case is_io(cfg, addr, cfg.profile.io.sreg):  return sreg_read(b)
+	case is_io(cfg, addr, cfg.profile.io.rampz): return ir.reg(RAMPZ, 8)
+	case is_io(cfg, addr, cfg.profile.io.eind):  return ir.reg(EIND, 8)
 	}
 	return ir.load(b, DMEM, ir.imm(u64(addr), 16), 8)
 }
@@ -138,17 +144,17 @@ data_read :: proc(b: ^ir.Builder, cfg: ^Config, addr: u16) -> ir.Operand {
 @(private)
 data_write :: proc(b: ^ir.Builder, cfg: ^Config, addr: u16, v: ir.Operand) {
 	switch {
-	case addr < 0x20:
+	case cfg.profile.regs_mapped && addr < 0x20:
 		ir.write(b, R(u8(addr)), v)
-	case addr == 0x5D:
+	case is_io(cfg, addr, cfg.profile.io.spl):
 		ir.write(b, SP_OP(), ir.concat(b, v, ir.extract(b, SP_OP(), 8, 8)))
-	case addr == 0x5E:
+	case is_io(cfg, addr, cfg.profile.io.sph):
 		ir.write(b, SP_OP(), ir.concat(b, ir.extract(b, SP_OP(), 0, 8), v))
-	case addr == 0x5F:
+	case is_io(cfg, addr, cfg.profile.io.sreg):
 		for f in Flag do ir.write(b, F(f), ir.bit(b, v, u8(f)))
-	case addr == 0x5B && cfg.has_rampz:
+	case is_io(cfg, addr, cfg.profile.io.rampz):
 		ir.write(b, ir.reg(RAMPZ, 8), v)
-	case addr == 0x5C && cfg.has_eind:
+	case is_io(cfg, addr, cfg.profile.io.eind):
 		ir.write(b, ir.reg(EIND, 8), v)
 	case:
 		ir.store(b, DMEM, ir.imm(u64(addr), 16), v)
@@ -167,7 +173,7 @@ sreg_read :: proc(b: ^ir.Builder) -> ir.Operand {
 @(private)
 push_return :: proc(b: ^ir.Builder, cfg: ^Config, ret_bytes: u64) {
 	ret_words := ret_bytes / 2
-	n := u64(cfg.pc_bytes)
+	n := u64(cfg.profile.pc_bytes)
 	for i in 0 ..< n {
 		addr := i == 0 ? SP_OP() : ir.sub(b, SP_OP(), ir.imm(i, 16))
 		ir.store(b, DMEM, addr, ir.imm(ret_words >> (8 * i), 8))
@@ -178,7 +184,7 @@ push_return :: proc(b: ^ir.Builder, cfg: ^Config, ret_bytes: u64) {
 // Pops a return address and returns it as a byte address.
 @(private)
 pop_return :: proc(b: ^ir.Builder, cfg: ^Config) -> ir.Operand {
-	n := u8(cfg.pc_bytes)
+	n := u8(cfg.profile.pc_bytes)
 	// lowest byte is deepest: at SP + n
 	value := ir.load(b, DMEM, ir.add(b, SP_OP(), ir.imm(u64(n), 16)), 8)
 	for i in 1 ..< n {
@@ -303,9 +309,9 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 	case .Ldi:
 		ir.write(b, R(d), k8(inst.k))
 	case .In:
-		ir.write(b, R(d), data_read(b, cfg, u16(inst.io) + 0x20))
+		ir.write(b, R(d), data_read(b, cfg, cfg.profile.io_base + u16(inst.io)))
 	case .Out:
-		data_write(b, cfg, u16(inst.io) + 0x20, R(r))
+		data_write(b, cfg, cfg.profile.io_base + u16(inst.io), R(r))
 	case .Lds:
 		ir.write(b, R(d), data_read(b, cfg, u16(inst.k)))
 	case .Sts:
@@ -348,7 +354,7 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 		ir.write(b, SP_OP(), sp)
 		ir.write(b, R(d), ir.load(b, DMEM, sp, 8))
 	case .Cbi, .Sbi:
-		io := u16(inst.io) + 0x20
+		io := cfg.profile.io_base + u16(inst.io)
 		v := data_read(b, cfg, io)
 		m := u64(1) << inst.b
 		nv := inst.mnemonic == .Sbi ? ir.bor(b, v, ir.imm(m, 8)) : ir.band(b, v, ir.imm(~m, 8))
@@ -380,7 +386,7 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 		v := ir.bit(b, R(d), inst.b)
 		ir.branch(b, inst.mnemonic == .Sbrs ? v : ir.bnot(b, v), code_addr(skip_target))
 	case .Sbic, .Sbis:
-		v := ir.bit(b, data_read(b, cfg, u16(inst.io) + 0x20), inst.b)
+		v := ir.bit(b, data_read(b, cfg, cfg.profile.io_base + u16(inst.io)), inst.b)
 		ir.branch(b, inst.mnemonic == .Sbis ? v : ir.bnot(b, v), code_addr(skip_target))
 
 	// --- opaque ------------------------------------------------------------------------

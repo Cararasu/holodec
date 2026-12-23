@@ -1,12 +1,17 @@
-// Package avr is the frontend for classic (non-XMEGA) 8-bit AVR cores.
+// Package avr is the frontend for 8-bit AVR cores. The decoder covers the classic
+// instruction set; the data-space layout follows the device profile.
 //
 // Modelling decisions (each one is an assumption a later layer may want to see):
 //   * Code addresses are byte addresses in `pmem`; the hardware PC counts 16-bit words.
-//   * Flags are separate 1-bit registers. SREG reads/writes (I/O 0x3F) are composed from them.
-//   * SP is a 16-bit register; I/O 0x3D/0x3E (SPL/SPH) map onto it.
-//   * Data-memory accesses with a *constant* address below 0x20 map to r0..r31, and the
-//     SP/SREG I/O addresses map to their registers. Accesses through pointers do not.
-//   * RAMPZ (I/O 0x3B) and EIND (I/O 0x3C) only exist if the Config says so.
+//   * Flags are separate 1-bit registers. SREG reads/writes are composed from them.
+//   * SP is a 16-bit register; SPL/SPH map onto it.
+//   * The I/O map comes from the Config's device profile: I/O register n is at data
+//     address io_base + n (0x20 on classic cores, 0 on XMEGA/AVRxt).
+//   * Data-memory accesses with a *constant* address below 0x20 map to r0..r31 only if the
+//     profile maps the register file into data space (classic cores). The SPL/SPH/SREG,
+//     RAMPZ and EIND addresses map to their registers only if the profile has them.
+//     Accesses through pointers do not map.
+//   * RAMPD is not modelled: its address stays a plain data access.
 package avr
 
 import "../arch"
@@ -45,14 +50,31 @@ Intrinsic :: enum u8 {
 	Spm,
 }
 
+// A device profile plus session options. Build one with config_for, or start from
+// DEFAULT_CONFIG and change cfg.profile. The profile is a named field, not `using`, so a
+// literal like Config{pc_bytes = 3} (which would have an all-zero I/O map) fails to compile.
 Config :: struct {
-	// Bytes pushed for a return address: 2 for devices with up to 128 KiB flash, 3 above.
-	pc_bytes:  u8,
-	has_rampz: bool,
-	has_eind:  bool,
+	profile:   Profile,
+	// Reject instructions the profile's core lacks (the check itself is not written yet).
+	check_isa: bool,
 }
 
-DEFAULT_CONFIG :: Config{pc_bytes = 2}
+// No device data: classic layout, 2-byte return addresses, no RAMPZ/EIND.
+DEFAULT_CONFIG :: Config{profile = UNKNOWN_PROFILE}
+
+config_for :: proc(p: Profile, check_isa := false) -> Config {
+	return Config{profile = p, check_isa = check_isa}
+}
+
+// Give the config RAMPZ/EIND if its profile lacks them. 0x3B/0x3C is their I/O number on
+// every core that has them.
+config_add_rampz :: proc(cfg: ^Config) {
+	if !has_rampz(cfg.profile) do cfg.profile.io.rampz = 0x3B
+}
+
+config_add_eind :: proc(cfg: ^Config) {
+	if !has_eind(cfg.profile) do cfg.profile.io.eind = 0x3C
+}
 
 @(private)
 REG_NONE :: arch.REG_NONE

@@ -39,9 +39,9 @@ main :: proc() {
 	for arg in os.args[1:] {
 		switch {
 		case arg == "-ir":    show_ir = true
-		case arg == "-pc3":   cfg.pc_bytes = 3
-		case arg == "-rampz": cfg.has_rampz = true
-		case arg == "-eind":  cfg.has_eind = true
+		case arg == "-pc3":   cfg.profile.pc_bytes = 3
+		case arg == "-rampz": avr.config_add_rampz(&cfg)
+		case arg == "-eind":  avr.config_add_eind(&cfg)
 		case arg == "-no-default-entry": no_default_entry = true
 		case strings.has_prefix(arg, "-entry="):
 			v, ok := strconv.parse_u64_maybe_prefixed(arg[len("-entry="):])

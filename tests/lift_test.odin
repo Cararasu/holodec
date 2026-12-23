@@ -7,8 +7,11 @@ import "../src/ir"
 // Every possible first word: decode it, lift it, and check the IR is well-formed.
 @(test)
 every_opcode_lifts_to_valid_ir :: proc(t: ^testing.T) {
+	// avr6 has 3-byte return addresses, RAMPZ and EIND; DEFAULT has none of them.
+	avr6, found := avr.find_profile("avr6")
+	if !testing.expect(t, found, "no avr6 profile") do return
+	cfg3 := avr.config_for(avr6)
 	cfg := avr.DEFAULT_CONFIG
-	cfg3 := avr.Config{pc_bytes = 3, has_rampz = true, has_eind = true}
 	ops := make([dynamic]ir.Op)
 	defer delete(ops)
 	decoded, unsupported := 0, 0
@@ -210,7 +213,9 @@ call_and_return :: proc(t: ^testing.T) {
 	for pc_bytes in ([]u8{2, 3}) {
 		f: Fixture
 		// rcall .+10 ; 5 x nop ; ret
-		fixture_init(&f, {0xD005, 0, 0, 0, 0, 0, 0x9508}, avr.Config{pc_bytes = pc_bytes})
+		cfg := avr.DEFAULT_CONFIG
+		cfg.profile.pc_bytes = pc_bytes
+		fixture_init(&f, {0xD005, 0, 0, 0, 0, 0, 0x9508}, cfg)
 		defer fixture_destroy(&f)
 		set_sp(&f, 0x0400)
 		next := step(t, &f, BASE)

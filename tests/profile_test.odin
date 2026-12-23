@@ -64,8 +64,8 @@ device_values_match_datasheets :: proc(t: ^testing.T) {
 			"%s: RAM 0x%X-0x%X, want 0x%X-0x%X", row.name, p.ram_start, p.ram_end, row.ram_start, row.ram_end)
 		// Classic parts: everything below RAMSTART is registers and I/O.
 		testing.expectf(t, p.io_end == row.ram_start - 1, "%s: io_end 0x%X", row.name, p.io_end)
-		testing.expectf(t, p.has_rampz == row.rampz && p.has_eind == row.eind && !p.has_rampd,
-			"%s: rampz/eind/rampd %v/%v/%v", row.name, p.has_rampz, p.has_eind, p.has_rampd)
+		testing.expectf(t, avr.has_rampz(p) == row.rampz && avr.has_eind(p) == row.eind && !avr.has_rampd(p),
+			"%s: rampz/eind/rampd %v/%v/%v", row.name, avr.has_rampz(p), avr.has_eind(p), avr.has_rampd(p))
 		testing.expectf(t, int(p.vector_count) * int(p.vector_bytes) == row.vectors_size,
 			"%s: %d x %d vectors, want _VECTORS_SIZE %d", row.name, p.vector_count, p.vector_bytes, row.vectors_size)
 		testing.expectf(t, strings.contains(p.source, row.header), "%s: source does not cite %s", row.name, row.header)
@@ -134,8 +134,8 @@ generic_registers_are_intersection :: proc(t: ^testing.T) {
 		p, ok := avr.find_profile(avr.core_name(c))
 		if !testing.expectf(t, ok && p.generic, "%s: no generic profile", avr.core_name(c)) do continue
 		testing.expectf(t, p.io == want[c], "%s: io %v, want %v", p.name, p.io, want[c])
-		testing.expectf(t, p.has_rampz == (want[c].rampz != N) && p.has_eind == (want[c].eind != N) &&
-			p.has_rampd == (want[c].rampd != N), "%s: has_* flags do not match io", p.name)
+		testing.expectf(t, avr.has_rampz(p) == (want[c].rampz != N) && avr.has_eind(p) == (want[c].eind != N) &&
+			avr.has_rampd(p) == (want[c].rampd != N), "%s: has_* do not match io", p.name)
 	}
 }
 
@@ -211,7 +211,7 @@ profile_parser_accepts_minimal_entry :: proc(t: ^testing.T) {
 	p := table.profiles[0]
 	testing.expect_value(t, p.name, "dev")
 	testing.expect_value(t, p.ram_end, 0x08FF)
-	testing.expect(t, !p.generic && !p.has_rampz && !p.has_eind && !p.has_rampd)
+	testing.expect(t, !p.generic && !avr.has_rampz(p) && !avr.has_eind(p) && !avr.has_rampd(p))
 	testing.expect_value(t, p.io, avr.Io_Map{0x3D, 0x3E, 0x3F, avr.IO_NONE, avr.IO_NONE, avr.IO_NONE})
 }
 

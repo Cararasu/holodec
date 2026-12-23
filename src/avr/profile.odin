@@ -47,8 +47,7 @@ Profile :: struct {
 	generic:     bool, // per-core fallback, not a real device
 	flash_bytes: u32, // 0 = unknown
 	pc_bytes:    u8, // return address bytes: 2, or 3 above 128 KiB
-	// Derived from io.* != IO_NONE, so the lifter needs no lookups.
-	has_rampz, has_eind, has_rampd: bool,
+	// The single source for RAMPZ/EIND/RAMPD presence; see has_rampz and friends.
 	io:          Io_Map,
 	io_base:     u16, // data address of I/O 0: 0x20 classic, 0x0000 XMEGA/AVRxt
 	regs_mapped: bool, // r0..r31 visible at data 0x00..0x1F (classic only)
@@ -75,6 +74,11 @@ UNKNOWN_PROFILE :: Profile{
 	ram_end      = 0xFFFF,
 	source       = "no device data",
 }
+
+// Presence is derived from the I/O map, so it cannot disagree with it.
+has_rampz :: proc(p: Profile) -> bool { return p.io.rampz != IO_NONE }
+has_eind :: proc(p: Profile) -> bool { return p.io.eind != IO_NONE }
+has_rampd :: proc(p: Profile) -> bool { return p.io.rampd != IO_NONE }
 
 // Owns the name and source strings of its profiles, and the error text.
 Profile_Table :: struct {
@@ -251,14 +255,10 @@ read_profile :: proc(r: ^Reader, v: json.Value) -> (p: Profile, ok: bool) {
 	p.source = read_string(r, obj, "source") or_return
 	if p.source == "" do return p, fail(r, "source", "empty")
 
-	p.has_rampz = p.io.rampz != IO_NONE
-	p.has_eind = p.io.eind != IO_NONE
-	p.has_rampd = p.io.rampd != IO_NONE
-
 	switch {
 	case p.pc_bytes != 2 && p.pc_bytes != 3:
 		return p, fail(r, "pc_bytes", "%d is not 2 or 3", p.pc_bytes)
-	case p.pc_bytes == 3 && !p.has_eind:
+	case p.pc_bytes == 3 && !has_eind(p):
 		return p, fail(r, "pc_bytes", "3 needs io.eind")
 	case p.vector_bytes != 0 && p.vector_bytes != 2 && p.vector_bytes != 4:
 		return p, fail(r, "vector_bytes", "%d is not 0, 2 or 4", p.vector_bytes)
