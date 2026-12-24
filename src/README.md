@@ -344,9 +344,12 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
 * return addresses are 2 or 3 bytes as the profile says (`-pc3` forces 3);
 * relative jumps, calls and branches wrap at the flash size, rounded up to a power of two
   (`avr.code_wrap`), as on the hardware: avr-gcc relies on it on 8 KiB devices, where an
-  `rcall` near the start of `.text` reaches libgcc at the end of flash. Without a known
-  device they keep 24 bits. `jmp`/`call`, `ijmp`/`icall`, `eijmp`/`eicall` and `ret`/`reti`
-  targets do not wrap;
+  `rcall` near the start of `.text` reaches libgcc at the end of flash. A generic core (an
+  ELF without `-device`) wraps at the largest flash of its class: right for the largest
+  devices, and on a smaller one the wrapped target lies beyond the image either way. Without
+  a flash size (no device, avr6, xmega6/7) they keep 24 bits. `jmp`/`call`, `ijmp`/`icall`,
+  `eijmp`/`eicall` and `ret`/`reti` targets do not wrap, nor do the fall-through and skip
+  addresses and pushed return addresses after the last word of flash;
 * the I/O map comes from the profile. I/O register n is at data address `io_base + n`:
   0x20 on classic cores, where r0..r31 are also at data 0x00-0x1F, and 0 on XMEGA/AVRxt,
   which have no register window;

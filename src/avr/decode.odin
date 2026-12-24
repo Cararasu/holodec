@@ -249,13 +249,15 @@ decode :: proc(w0: u16, w1: u16) -> (inst: Instruction, ok: bool) {
 // The default wrap of code addresses: the 24-bit code space, for unknown devices.
 CODE_WRAP :: u64(1) << CODE_BITS
 
-// Where relative targets (rjmp, rcall, branches) wrap around: the PC of a known device
-// counts only up to its flash size (rounded up to a power of two, as the PC is a plain
-// counter), so `rjmp .-3150` near the start of an 8 KiB attiny85 lands near the end of its
-// flash. A generic core's flash size is only an upper bound over its devices, so it and an
-// unknown device keep the 24-bit code space.
+// Where relative targets (rjmp, rcall, branches) wrap around: the PC of a device counts
+// only up to its flash size (rounded up to a power of two, as the PC is a plain counter),
+// so `rjmp .-3150` near the start of an 8 KiB attiny85 lands near the end of its flash.
+// A generic core (an ELF without -device) wraps at the largest flash of its class: right
+// for the largest devices, and on a smaller one a wrapped target lies beyond the image
+// either way, so no target inside the image moves. A profile without a flash size (the
+// unknown device, avr6, xmega6/7) keeps the 24-bit code space.
 code_wrap :: proc(p: Profile) -> u64 {
-	if p.generic || p.flash_bytes == 0 do return CODE_WRAP
+	if p.flash_bytes == 0 do return CODE_WRAP
 	w := u64(2)
 	for w < u64(p.flash_bytes) do w <<= 1
 	return min(w, CODE_WRAP)
@@ -263,7 +265,7 @@ code_wrap :: proc(p: Profile) -> u64 {
 
 // Destination of a relative or absolute jump, as a byte address. Relative targets wrap
 // at `wrap`, which must be a power of two (code_wrap gives one); absolute ones do not.
-jump_target :: proc(inst: Instruction, addr: u64, wrap := CODE_WRAP) -> u64 {
+jump_target :: proc(inst: Instruction, addr: u64, wrap: u64) -> u64 {
 	#partial switch inst.mnemonic {
 	case .Jmp, .Call:
 		return u64(inst.k) * 2
@@ -283,7 +285,7 @@ bset_names := [8]string{"sec", "sez", "sen", "sev", "ses", "seh", "set", "sei"}
 bclr_names := [8]string{"clc", "clz", "cln", "clv", "cls", "clh", "clt", "cli"}
 
 // Writes objdump-style disassembly.
-format :: proc(sb: ^strings.Builder, inst: Instruction, addr: u64, wrap := CODE_WRAP) {
+format :: proc(sb: ^strings.Builder, inst: Instruction, addr: u64, wrap: u64) {
 	name := strings.to_lower(fmt.tprint(inst.mnemonic), context.temp_allocator)
 	ptr_text :: proc(inst: Instruction) -> string {
 		names := [Ptr]string{.None = "?", .X = "X", .Y = "Y", .Z = "Z"}

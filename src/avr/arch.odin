@@ -4,8 +4,10 @@
 // Modelling decisions (each one is an assumption a later layer may want to see):
 //   * Code addresses are byte addresses in `pmem`; the hardware PC counts 16-bit words.
 //   * Relative targets (`rjmp`, `rcall`, `brXX`) wrap at the device's flash size,
-//     rounded up to a power of two (`code_wrap`), as the hardware and avr-ld do; without
-//     a known device they keep CODE_BITS bits. Absolute and computed targets do not wrap.
+//     rounded up to a power of two (`code_wrap`), as the hardware and avr-ld do; a
+//     generic core at the largest flash of its class; without a flash size they keep
+//     CODE_BITS bits. Absolute and computed targets, the fall-through and skip
+//     addresses and pushed return addresses do not wrap.
 //   * Flags are separate 1-bit registers. SREG reads/writes are composed from them.
 //   * SP is a 16-bit register; SPL/SPH map onto it.
 //   * The I/O map comes from the Config's device profile: I/O register n is at data

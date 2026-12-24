@@ -204,7 +204,6 @@ Oracle_Call_Divergence :: struct {
 	oracle_pc:   int, // the PC after it, in simavr and in the IR
 	ir_pc:       int,
 	only_pc:     bool, // the PC is the only field that differs after it
-	flash_bytes: int,
 }
 
 // An expected failure of the call mode (oracle_corpus_functions_agree), as data. It

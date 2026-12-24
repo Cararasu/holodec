@@ -302,8 +302,9 @@ objdump_check_file :: proc(t: ^testing.T, stats: ^Lst_Stats, cfg: avr.Config, mc
 			continue
 		}
 		// Instructions the device lacks would mean the listing or the device mapping is
-		// wrong. This also runs on PROGMEM data that objdump disassembles (see
-		// OBJDUMP_WRAP_DATA_REASON), where such a word would be data, not a device error.
+		// wrong. This also runs on PROGMEM data that objdump disassembles (`squares` in
+		// globals-O0 shares its address with `__trampolines_end`, which objdump takes as a
+		// label), where such a word would be data, not a device error.
 		// No corpus listing has one; if one appears it fails here, it does not pass unseen.
 		mnemonic, _, _ := strings.partition(got, " ")
 		if ((mnemonic == "eijmp" || mnemonic == "eicall") && !avr.has_eind(cfg.profile)) || (mnemonic == "elpm" && !avr.has_rampz(cfg.profile)) {
@@ -412,7 +413,8 @@ objdump_normalise :: proc(l: Lst_Line, flash: u64, uses: ^[Objdump_Rule_Id]int) 
 		n, ok := strconv.parse_i64_of_base(rel[1:], 10)
 		if !ok do return "", fmt.tprintf("bad relative operand %q", rel)
 		uses[.Relative] += 1
-		// Not avr.jump_target's arithmetic (24 bits), which is what is being checked.
+		// From avr-ld's flash size, independent of avr.code_wrap, which is what is
+		// being checked.
 		target := u64((i64(l.addr) + 2 + n) %% i64(flash))
 		comment_target, _, _ := strings.partition(l.comment, " ")
 		c, c_ok := objdump_parse_hex(comment_target)

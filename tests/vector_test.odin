@@ -100,7 +100,7 @@ old_vector_table_entries :: proc(mem: ^loader.Memory_Map, allocator := context.a
 	entries := make([dynamic]blocks.Entry, allocator)
 	first, ok := avr.decode_at(mem, 0)
 	if !ok || (first.mnemonic != .Jmp && first.mnemonic != .Rjmp) do return entries
-	reset := avr.jump_target(first, 0)
+	reset := avr.jump_target(first, 0, avr.CODE_WRAP)
 	slot := u64(first.size)
 	for addr := slot; addr < reset; addr += slot {
 		inst, inst_ok := avr.decode_at(mem, addr)

@@ -429,7 +429,6 @@ oracle_call_bisect :: proc(b: ^strings.Builder, c: ^Oracle_Client, x: ^Oracle_Ca
 		hi, before.pc, blocks.instr(&x.store, idx).text)
 	d = {
 		found = true, step = hi, pc = before.pc, oracle_pc = o.pc, ir_pc = r.pc,
-		flash_bytes = x.flashend + 1,
 	}
 	d.inst, d.decoded = avr.decode_at(&x.bin.memory, u64(before.pc))
 	if o.error != "" || r.error != "" {

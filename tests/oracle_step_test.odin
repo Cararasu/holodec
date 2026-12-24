@@ -254,7 +254,7 @@ oracle_operand_regs :: proc(inst: avr.Instruction) -> (regs: bit_set[0 ..< 32; u
 // unexplained differences and the replay line, which can be piped into the harness.
 oracle_write_report :: proc(b: ^strings.Builder, g: ^Oracle_Gen, s: ^Oracle_State, req: Oracle_Step_Request, diffs: []Oracle_Diff) {
 	strings.write_string(b, "mismatch ")
-	avr.format(b, s.inst, u64(s.cpu.pc))
+	avr.format(b, s.inst, u64(s.cpu.pc), avr.code_wrap(g.cfg.profile))
 	if s.inst.size == 4 {
 		fmt.sbprintf(b, " (0x%04X 0x%04X)", s.w0, s.w1)
 	} else {
@@ -671,7 +671,7 @@ oracle_pointer_to_registers_diverges_as_documented :: proc(t: ^testing.T) {
 			res.resp.data = kept[:]
 
 			strings.builder_reset(&report)
-			avr.format(&report, s.inst, u64(s.cpu.pc))
+			avr.format(&report, s.inst, u64(s.cpu.pc), avr.code_wrap(g.cfg.profile))
 			fmt.sbprintf(&report, " at 0x%02x on %s", ea, mcu)
 			what := strings.to_string(report)
 			if problem := oracle_hard_problem(&s, o, &res); problem != "" {
