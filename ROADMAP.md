@@ -27,6 +27,9 @@ These apply to every phase. A feature that breaks one of them is not done.
    metric over a corpus, not by reading two outputs.
 5. **AVR first, all the way to readable output, before the second architecture.** One
    architecture end to end teaches more than two half-finished ones.
+6. **The library does the work; the CLI and the website are thin wrappers (from 2.3 on).**
+   Library code returns errors: it never prints and never ends the process. Whatever one
+   wrapper can do, the other can do through the same call.
 
 ---
 
@@ -120,7 +123,7 @@ discovered function entries reach ≥95% recall against ELF symbols for non-indi
 
 ---
 
-## Phase 2: Fact store and function composition (layer 2)
+## Phase 2: Fact store, function composition (layer 2) and session library
 
 ### 2.1 Fact store
 - [x] `facts` package. A fact has a subject (code address, function, call site, register or
@@ -156,8 +159,40 @@ G, G's `No_Return` depends on F) go through an explicit SCC fixed-point driver, 
 dirty marking. A reverse index from facts to their readers is built only if 2.2
 measures a need; until then `is_stale` scans each read set.
 
-**Exit:** function boundaries in the corpus match ELF symbols (report precision/recall);
-setting or removing a `No_Return` fact rebuilds only the affected functions (test).
+**Exit (2.2):** function boundaries in the corpus match ELF symbols (report
+precision/recall); setting or removing a `No_Return` fact rebuilds only the affected
+functions (test).
+
+### 2.3 Session library and state file
+Comes right after 2.2, so that every later phase builds on it.
+- [ ] Move `src/session.odin` out of the CLI into its own package: open a binary, query,
+      change a fact, update, save. Today it prints its errors and ends the process.
+- [ ] The CLI only parses arguments, calls the session and prints.
+- [ ] Extend the project file into the state file. New: the binary's path and hash, the
+      device and its overrides. Command-line flags win over the file; a binary with another
+      hash is reported, not silently accepted. Version 1 files still load.
+- [ ] The file holds decisions, never results: results are recomputed. If later phases get
+      too slow for that, add a separate cache file that is safe to delete.
+- [ ] A revision number in the file, checked before writing, so that the CLI and a running
+      server cannot overwrite each other's changes unnoticed.
+
+**Exit (2.3):** a test opens a binary, changes a fact, updates, saves and reopens through the
+library alone, with the same result; no `os.exit` and no printing outside the CLI; a save on
+top of a newer revision is refused (test).
+
+### 2.4 JSON export and read-only website
+- [ ] JSON export of blocks, functions and the call graph. Later layers are added in their
+      own phase.
+- [ ] A local HTTP server as a second program on the session library: function list,
+      disassembly, call graph, facts with their sources. It keeps one session in memory.
+- [ ] It listens on the local machine only and rejects requests that come from other
+      websites (check `Host` and `Origin`).
+- [ ] Decide: write a small HTTP server on `core:net` or use a third-party library. Odin has
+      no HTTP server of its own.
+
+**Exit (2.4):** the website shows the same functions and blocks as the CLI for a corpus
+binary (both compared with the JSON export in a test); a request with a foreign `Origin` is
+rejected (test).
 
 ---
 
@@ -263,13 +298,17 @@ AST interpreter agrees with the binary on the corpus, and the goto count is repo
       or highlight naming the assumption).
 - [ ] CLI commands: `list`, `show <function>`, `fact set/unset ...`; each re-runs only what is
       dirty.
-- [ ] JSON export of every layer (blocks, functions, contracts, SSA, AST) for external tools
-      and for diffing outputs between versions.
-- [ ] Later: interactive UI. Options: an HTML viewer fed by the JSON export, or a native Odin
-      UI (microui/raylib from `vendor:`). Decide after the CLI workflow has been used for a while.
+- [ ] Complete the JSON export started in 2.4 (contracts, SSA, AST), for external tools and
+      for diffing outputs between versions.
+- [ ] Editing in the website (2.4): facts first, then whatever each phase adds (signatures,
+      names). Every edit goes through the session library, is saved, and rebuilds only what
+      is dirty.
+- [ ] C interface to the library (shared library, opaque handles), so that programs in other
+      languages can link against it. Last, because it is hard to change once others use it.
 
-**Exit:** changing a call-site signature from the CLI rebuilds the affected callers and the
-printed code changes accordingly, with no full restart.
+**Exit:** changing a call-site signature, from the CLI or the website, rebuilds the affected
+callers and the printed code changes accordingly, with no full restart; a small C program
+opens a binary and lists its functions through the C interface (test).
 
 ---
 
@@ -317,7 +356,9 @@ Start only after phase 6 works for AVR.
 3. 1.4 ELF loader (gives ground truth early).
 4. 1.2 simavr harness: the biggest increase in confidence per effort.
 5. 2.1 fact store, then 2.2 function composition with the `No_Return` feedback loop.
-6. Phase 3, with the SSA interpreter written alongside the SSA builder, not after it.
+6. 2.3 session library and state file, then 2.4 JSON export and the read-only website.
+7. Phase 3, with the SSA interpreter written alongside the SSA builder, not after it.
+   Editing in the website grows along with the phases; the C interface comes last (phase 7).
 
 ## Open questions and risks
 
@@ -355,7 +396,8 @@ Start only after phase 6 works for AVR.
 - **XMEGA-only `des`:** decoded, but not lifted and not single-stepped, and its operand is
   spelled differently from objdump (src/README.md "Known bugs").
 - **Scope creep:** types, a GUI and the second architecture are the usual time sinks. Each
-  starts only after its prerequisite phase meets its exit criteria.
+  starts only after its prerequisite phase meets its exit criteria. The website (2.4) starts
+  read-only and small, and must not hold up phase 3.
 - **Perf bound in CI:** the 2000 ms timing test on `media_unit_fw.hex` only catches slowdowns
   above roughly 30-50x (cubic cost). Quadratic cost is caught by a synthetic input built in
   the test: ten relocated copies of the firmware (69020 instructions) must lift and discover
