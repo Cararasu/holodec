@@ -4,15 +4,19 @@
 // built in Linux/WSL; tests that need it skip when it is absent. Paths are
 // relative to the repository root, the current directory when tests run.
 //
-// This file only parses: the manifest, the avr-nm .sym files and the skip lines
-// of TOOLCHAIN.txt. Parsed strings are slices of the text they came from, so the
-// text must outlive the result.
+// This file parses the manifest, the avr-nm .sym files and the skip lines of
+// TOOLCHAIN.txt. Parsed strings are slices of the text they came from, so the
+// text must outlive the result. Its only file access is corpus_programs and
+// corpus_read, which report a failure through the test.
 package tests
 
 import "base:runtime"
 import "core:fmt"
+import "core:os"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:testing"
 
 CORPUS_SRC       :: "corpus/src"
 CORPUS_OUT       :: "corpus/out"
@@ -291,6 +295,24 @@ corpus_is_skipped :: proc(skips: []Corpus_Skip, dev: Corpus_Device, program: str
 		if s.device == dev && s.program == program do return true
 	}
 	return false
+}
+
+// Names of the corpus programs: corpus/src/*.c without the extension, sorted.
+corpus_programs :: proc(t: ^testing.T, allocator := context.allocator) -> (programs: []string, ok: bool) {
+	infos, err := os.read_all_directory_by_path(CORPUS_SRC, allocator)
+	if !testing.expectf(t, err == nil, "cannot list %s: %v", CORPUS_SRC, err) do return nil, false
+	out := make([dynamic]string, allocator)
+	for fi in infos {
+		if fi.type == .Regular && strings.has_suffix(fi.name, ".c") do append(&out, strings.trim_suffix(fi.name, ".c"))
+	}
+	slice.sort(out[:])
+	return out[:], true
+}
+
+corpus_read :: proc(t: ^testing.T, path: string, allocator := context.allocator) -> (text: string, ok: bool) {
+	data, err := os.read_entire_file(path, allocator)
+	if !testing.expectf(t, err == nil, "cannot read %s: %v", path, err) do return "", false
+	return string(data), true
 }
 
 // "corpus/out/<mcu>/<program>-<level>.<ext>".

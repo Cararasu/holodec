@@ -9,26 +9,6 @@ import "core:testing"
 import "../src/avr"
 import "../src/loader"
 
-// Names of the corpus programs: corpus/src/*.c without the extension, sorted.
-@(private = "file")
-corpus_programs :: proc(t: ^testing.T, allocator := context.allocator) -> (programs: []string, ok: bool) {
-	infos, err := os.read_all_directory_by_path(CORPUS_SRC, allocator)
-	if !testing.expectf(t, err == nil, "cannot list %s: %v", CORPUS_SRC, err) do return nil, false
-	out := make([dynamic]string, allocator)
-	for fi in infos {
-		if fi.type == .Regular && strings.has_suffix(fi.name, ".c") do append(&out, strings.trim_suffix(fi.name, ".c"))
-	}
-	slice.sort(out[:])
-	return out[:], true
-}
-
-@(private = "file")
-corpus_read :: proc(t: ^testing.T, path: string, allocator := context.allocator) -> (text: string, ok: bool) {
-	data, err := os.read_entire_file(path, allocator)
-	if !testing.expectf(t, err == nil, "cannot read %s: %v", path, err) do return "", false
-	return string(data), true
-}
-
 // The manifest parses and lists the programs of corpus/src, every one of them.
 // Needs only the sources, so it runs everywhere.
 @(test)
@@ -195,4 +175,67 @@ corpus_check_code :: proc(t: ^testing.T, syms: []Corpus_Symbol, bin: ^loader.Bin
 	testing.expectf(t, s.kind == 'T', "%s: %s has kind %c, not T", sym_path, name, s.kind)
 	_, in_hex := loader.read_u16le(&bin.memory, avr.PMEM, s.addr)
 	testing.expectf(t, in_hex, "%s: %s at %#x is outside %s", sym_path, name, s.addr, hex_path)
+}
+
+// The listing parser on the example line of every objdump rule, which is real
+// avr-objdump output, and on the other kinds of line. Runs without the corpus.
+@(test)
+lst_parse_line_examples :: proc(t: ^testing.T) {
+	Want :: struct {
+		addr:     u64,
+		bytes:    []u8,
+		mnemonic: string, // "" for a data dump
+		comment:  string,
+		ascii:    string,
+	}
+	wants := [Objdump_Rule_Id]Want {
+		.Whitespace   = {0x7e, {0x02, 0xc0}, "rjmp", "0x84 <__do_copy_data+0x10>", ""},
+		.Comment      = {0x6c, {0xcf, 0xef}, "ldi", "255", ""},
+		.Relative     = {0x88, {0xd9, 0xf7}, "brne", "0x80 <__do_copy_data+0xc>", ""},
+		.Hex_Case     = {0x6c, {0xcf, 0xef}, "ldi", "255", ""},
+		.Invalid_Word = {0x6e, {0x63, 0x00}, ".word", "????", ""},
+		.Zero_Target  = {0x126, {0x0c, 0x94, 0x00, 0x00}, "jmp", "0x0 <__vectors>", ""},
+		.Data_Dump    = {
+			0x70,
+			{0x02, 0x00, 0x03, 0x00, 0x05, 0x00, 0x07, 0x00, 0x0b, 0x00, 0x0d, 0x00, 0xfd, 0x03, 0xf1, 0xff},
+			"",
+			"",
+			"................",
+		},
+	}
+	for rule, id in objdump_rules {
+		w := wants[id]
+		if !testing.expectf(t, len(w.bytes) > 0, "rule %v: no expected parse of its example", id) do continue
+		l, kind := objdump_parse_line(rule.example, 7)
+		if !testing.expectf(t, kind == .Line, "rule %v: %q parses as %v", id, rule.example, kind) do continue
+		testing.expectf(t, l.line_no == 7, "rule %v: line %d", id, l.line_no)
+		testing.expectf(t, l.addr == w.addr, "rule %v: address 0x%x, want 0x%x", id, l.addr, w.addr)
+		testing.expectf(t, slice.equal(l.bytes[:l.n], w.bytes), "rule %v: bytes %x, want %x", id, l.bytes[:l.n], w.bytes)
+		testing.expectf(t, l.data == (w.mnemonic == ""), "rule %v: data %v", id, l.data)
+		mnemonic := ""
+		if fields := strings.fields(l.code, context.temp_allocator); len(fields) > 0 do mnemonic = fields[0]
+		testing.expectf(t, mnemonic == w.mnemonic, "rule %v: mnemonic %q, want %q", id, mnemonic, w.mnemonic)
+		testing.expectf(t, l.comment == w.comment, "rule %v: comment %q, want %q", id, l.comment, w.comment)
+		testing.expectf(t, l.ascii == w.ascii, "rule %v: ASCII column %q, want %q", id, l.ascii, w.ascii)
+	}
+
+	Kind_Case :: struct {
+		raw:  string,
+		kind: Lst_Kind,
+	}
+	kinds := [?]Kind_Case {
+		{"", .Skip},
+		{"atmega328p/fib-O0.elf:     file format elf32-avr", .Skip},
+		{"Disassembly of section .text:", .Skip},
+		{"00000068 <__ctors_end>:", .Label},
+		{"  6c:\tcf ef       \t", .Bad},          // no mnemonic
+		{"  6c:\tcf e       \tldi\tr28, 0xFF", .Bad}, // a one-digit byte
+		{"  zz:\tcf ef       \tldi\tr28, 0xFF", .Bad},
+		{"garbage", .Bad},
+	}
+	for c in kinds {
+		_, kind := objdump_parse_line(c.raw, 1)
+		testing.expectf(t, kind == c.kind, "%q parses as %v, want %v", c.raw, kind, c.kind)
+	}
+	free_all(context.temp_allocator)
 }
