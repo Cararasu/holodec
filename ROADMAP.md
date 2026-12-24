@@ -77,11 +77,13 @@ replaces that with an independent oracle and adds the inputs later phases need.
 matches `avr-objdump` for every corpus binary.
 
 ### 1.3 Device profiles
-- [ ] Replace `avr.Config` booleans with device profiles in a data file: flash size, return
+- [x] Replace `avr.Config` booleans with device profiles in a data file: flash size, return
       address bytes, RAM start/end, which of RAMPZ/EIND/RAMPD exist, the I/O map, and the
       interrupt vector count and size.
-- [ ] Mark I/O ranges as **volatile memory regions** (needed by the optimiser in phase 5).
+- [x] Mark I/O ranges as **volatile memory regions** (needed by the optimiser in phase 5).
 - [ ] `-device=atmega328p` on the CLI; infer a default from the ELF `e_flags` where possible.
+      (`-device` is done, and `avr.resolve_config` takes the `e_flags`; `main` passes them
+      once the ELF loader lands.)
 
 ### 1.4 ELF loader
 - [x] Small ELF32 reader: program headers to segments, section headers, `.symtab`.
@@ -93,7 +95,7 @@ matches `avr-objdump` for every corpus binary.
       for phase 4. Keep it test-only; the decompiler itself must not depend on it.
 
 ### 1.5 Robustness and performance
-- [ ] Vector table entries from the device profile instead of the "jumps before reset"
+- [x] Vector table entries from the device profile instead of the "jumps before reset"
       heuristic (keep the heuristic for unknown devices).
 - [x] Don't always add address 0 as an entry when the file format says otherwise; add
       `-no-default-entry`.
@@ -327,3 +329,13 @@ Start only after phase 6 works for AVR.
   timeout is the real backstop and is set only on the `lift-budget` job so far. That job
   checks the 50 ms `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms
   locally), so a much slower shared runner could fail it.
+- **AVR external memory (accepted):** generic profiles end RAM at 0xFFFF, and without a
+  device RAM is 0x200-0xFFFF. External memory (XMEM/EBI) and the flash that AVRxt maps into
+  data space therefore count as non-volatile RAM.
+- **Flash volatility (accepted):** `pmem` has no regions, so `is_volatile` is true for every
+  flash address until phase 5 adds a flash region kind.
+- **Vector slots (accepted):** with a device profile, any `rjmp`, `jmp` or `reti` in a slot
+  below the reset target becomes an entry. In an assembly image that puts code there, that
+  code is marked as an entry.
+- **Wrong `-device` (accepted):** the core check turns good code into lift failures. The
+  reason names the core and the device, and `-no-isa-check` is the escape.

@@ -7,7 +7,7 @@ L0  loader   file -> memory map, entry points, symbols                 (Intel HE
 L1  blocks   (addr) -> decoded instruction + flat lifted IR, cached;
              recursive discovery of basic blocks from that IR
     ir       the flat IR, its builder, validator, printer and interpreter
-    avr      AVR decoder, lifter and register file
+    avr      AVR decoder, lifter, register file and device profiles
 L2+          function composition, signatures, SSA, AST: not written yet
 ```
 
@@ -23,7 +23,7 @@ build/holodec.exe workingdir/fibrec.elf
 
 `holodec.exe <file> [options]`: the file is Intel HEX or AVR ELF, told apart by content, not by
 name (in `workingdir/`, `fibrec` is an i386 ELF and `media` a raw image). With no arguments it
-prints the options (`-ir`, `-pc3`, `-rampz`, `-eind`, `-entry=ADDR`, `-no-default-entry`).
+prints the options (see below).
 
 ## Layer 0: input files
 
@@ -62,6 +62,60 @@ prints the options (`-ir`, `-pc3`, `-rampz`, `-eind`, `-entry=ADDR`, `-no-defaul
   there (`notes.elf`, `prime.elf` start with the PROGMEM table `__c.2224`) decode that data as
   code and stop at "could not lift 0x000a". holodec follows `e_entry` as given; the functions
   are found once symbols seed discovery, or with `-entry=`.
+`holodec.exe` with no arguments prints the options: `-ir`, `-device=NAME`, `-no-isa-check`,
+`-pc3`, `-rampz`, `-eind`, `-entry=ADDR` and `-no-default-entry`. `-device` takes a device (`atmega328p`) or a
+generic core (`avr5`), case-insensitive; an unknown name exits 2 and lists the known ones
+(checked after the input file has loaded, so a missing file exits 1 first).
+`-pc3`, `-rampz` and `-eind` override the chosen profile. When a device is known, the second
+output line says which one: `; device atmega328p (avr5, from -device)`, plus any overrides.
+
+## AVR device profiles
+
+`avr/devices.json` (embedded at build time) holds 7 devices (atmega8, atmega16, atmega328p,
+atmega32u4, atmega128, atmega2560, attiny85) and one generic profile per core (avr1 ..
+avr6, xmega2 .. xmega7). Its `about` text and each entry's `source` say where the values
+come from:
+
+* device values were checked against the avr-libc 2.0.0 headers (`FLASHEND`, `RAMSTART`,
+  `RAMEND`, `_VECTORS_SIZE`, SFR addresses), the core against avr-libc's `lib/<core>/`
+  directories; xmega3 against avr-libc 2.2.1;
+* a generic profile covers every avr-libc device of its core: flash and `io_end` are an
+  upper bound, the special registers are the intersection, so a generic profile never turns
+  a peripheral access into a register access. Exceptions, because code built for the core
+  uses them: SPH on avr2/avr25, RAMPZ on avr31.
+
+The profile is chosen by `avr.resolve_config`: `-device` wins over the ELF `e_flags` core,
+and with neither there is no device data (`UNKNOWN_PROFILE`, the classic layout). An avrtiny
+ELF is fatal, even with `-device`; an unknown `e_flags` number warns and falls back to no
+device data. `main` does not pass the ELF `e_flags` yet.
+
+From the profile come:
+
+* the I/O map and return-address size (see the modelling assumptions below);
+* the memory regions (`avr.memory_regions`): register alias, I/O, extended I/O and RAM in
+  `dmem`. `arch.is_volatile` is true for I/O and for any address outside every region.
+  avr1 has no RAM region, and `pmem` has no regions;
+* the interrupt vectors (`avr.vector_table_entries`): the table is read only if address 0
+  holds `jmp` or `rjmp`. With a vector count, slots 1 .. count-1 that hold `jmp`, `rjmp` or
+  `reti` become `Binary_Entry` entries, up to the reset target. `jmp` counts only in 4-byte
+  slots (a `jmp` at 0 on a device with 2-byte slots means there is no table); `rjmp` counts
+  in either size, because linker relaxation shortens vectors. Without a vector count
+  (generic cores, unknown device) the old "jumps before the reset target" heuristic runs
+  and gives `Heuristic` entries. Vector tables moved to the boot section (IVSEL) are not
+  handled;
+* the core check (`avr/isa.odin`): when the device is known, `frontend_lift` rejects an
+  instruction the core lacks as unliftable, with the reason (`; not in core avr4
+  (atmega8)`). `elpm` also needs RAMPZ and `eijmp`/`eicall` need EIND in the profile. The
+  check is off without a device, and `-no-isa-check` turns it off.
+
+The core check accepts an instruction form if some real hardware of the class has it:
+avr-as accepts it for a real device of that core, or the profile's registers make it valid.
+That holds even where GCC never emits the form or avr-as rejects it for the specific device.
+This is a deliberate choice: the check is there to catch data decoded as code, not to
+reject code that other hardware runs. So `lpm Rd, Z` is allowed on avr1/2/3/31, `elpm Rd, Z`
+on avr31, every XMEGA class (xmega2 and xmega3 included) has every core feature, `des` is
+allowed on xmega3, and `elpm`/`eijmp`/`eicall` are allowed on atmega32u4 because its header
+defines RAMPZ and EIND.
 
 ## Rules for layer 1
 
@@ -82,7 +136,18 @@ prints the options (`-ir`, `-pc3`, `-rampz`, `-eind`, `-entry=ADDR`, `-no-defaul
 
 ## How the semantics are checked
 
-* `every_opcode_lifts_to_valid_ir`: all 65536 first words are decoded, lifted and validated.
+* `every_opcode_lifts_to_valid_ir`: all 65536 first words are decoded, lifted and validated,
+  under the `avr6` profile and under `DEFAULT_CONFIG`.
+* `every_opcode_allowed_on_full_profiles`: every decodable opcode passes the core check on
+  `avr6` (except `des`) and on `xmega7`, and with the check off `frontend_lift` rejects
+  nothing that `lift` accepts. `isa_gating_per_core` checks the per-core rows.
+* Classic regression: the per-instruction tests run under `DEFAULT_CONFIG`, the fixed classic
+  layout from before profiles. `classic_io_same_for_all_classic_profiles` gets the same
+  results on atmega8, atmega328p and atmega2560, and
+  `vectors_unknown_device_matches_old_heuristic` compares the vector entries with a copy of
+  the old heuristic.
+* `device_values_match_datasheets`: the device profiles against values copied from the
+  avr-libc headers (the headers are not needed at test time).
 * `decode_matches_thesis_*`: disassembly matches the listings from the thesis, which came from
   an independent disassembler.
 * Per-instruction tests with flag values from the AVR instruction set manual.
@@ -111,7 +176,13 @@ per-instruction expectations no longer depend on reading the manual by hand.
 Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip over:
 
 * code addresses are byte addresses; the hardware PC counts words;
-* return addresses are 2 bytes unless `-pc3`;
-* constant-address data accesses below 0x20 and to SPL/SPH/SREG map to registers;
-  pointer-based accesses do not;
+* return addresses are 2 or 3 bytes as the profile says (`-pc3` forces 3);
+* the I/O map comes from the profile. I/O register n is at data address `io_base + n`:
+  0x20 on classic cores, where r0..r31 are also at data 0x00-0x1F, and 0 on XMEGA/AVRxt,
+  which have no register window;
+* constant-address data accesses to the register window and to SPL/SPH/SREG/RAMPZ/EIND map
+  to registers, but only for registers the profile has; an absent one is plain memory.
+  Pointer-based accesses do not map. RAMPD is not modelled;
+* the core check is off without a known device (no `-device`, no ELF core), so then every
+  decodable instruction is lifted;
 * `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins".
