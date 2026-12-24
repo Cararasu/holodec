@@ -1,6 +1,7 @@
 package blocks
 
 import "core:slice"
+import "../facts"
 import "../ir"
 
 Edge_Kind :: enum u8 {
@@ -66,6 +67,10 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 	return
 }
 
+// Input type for function entries from a frontend or the CLI, converted to facts by
+// add_entry_facts. Discovery output uses Function_Start instead. Entry_Source mixes fact
+// sources with a discovery result (Call_Target); delete it, together with discover_entries,
+// once the profiles stream has merged and frontends return addresses with a fact source.
 Entry_Source :: enum u8 {
 	Binary_Entry, // from the file format (reset vector, ELF entry, ...)
 	Call_Target,  // target of a reachable call
@@ -88,11 +93,20 @@ Block :: struct {
 	lift_failed: bool, // runs into an address that could not be lifted
 }
 
+// A candidate function entry. Both can hold: a seed that is also called. `fact` is an id in
+// the store given to discover_facts.
+Function_Start :: struct {
+	addr:        u64,
+	fact:        facts.Fact_Id, // the Function_Entry fact that seeded it; 0 if only called
+	call_target: bool,          // target of a reachable constant call
+}
+
 Discovery :: struct {
 	blocks:    [dynamic]Block,
 	block_at:  map[u64]int,
-	functions: [dynamic]Entry, // candidate function entries; the first source seen is kept
-	failed:    [dynamic]u64,   // reachable addresses that could not be lifted
+	functions: [dynamic]Function_Start, // seeds in address order, then new call targets
+	failed:    [dynamic]u64,            // reachable addresses that could not be lifted
+	reads:     facts.Read_Set,          // what discovery read from the fact store
 	// Reached instructions whose bytes overlap: {outer start, inner start}, sorted. L1 keeps
 	// both; later layers that assume one instruction per byte must check this.
 	overlaps:  [dynamic][2]u64,
@@ -108,32 +122,42 @@ discovery_destroy :: proc(d: ^Discovery) {
 	delete(d.functions)
 	delete(d.failed)
 	delete(d.overlaps)
+	facts.read_set_destroy(&d.reads)
 }
 
-// Recursive traversal from `entries`, following the control flow found in the lifted IR.
-discover :: proc(s: ^Store, entries: []Entry, allocator := context.allocator) -> (d: Discovery) {
+discover :: proc {
+	discover_facts,
+	discover_entries,
+}
+
+// Recursive traversal from the Function_Entry facts that say "is an entry", following the
+// control flow found in the lifted IR. A call whose target has a winning No_Return fact
+// gets no Call_Return edge. Every fact consulted is recorded in d.reads (read/read_kind,
+// never peek), so facts.is_stale(fs, &d.reads) tells exactly when to rerun.
+discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocator) -> (d: Discovery) {
 	d.blocks = make([dynamic]Block, allocator)
 	d.block_at = make(map[u64]int, allocator)
-	d.functions = make([dynamic]Entry, allocator)
+	d.functions = make([dynamic]Function_Start, allocator)
 	d.failed = make([dynamic]u64, allocator)
 	d.overlaps = make([dynamic][2]u64, allocator)
+	facts.read_set_init(&d.reads, allocator)
 
 	leaders := make(map[u64]bool, context.temp_allocator)
 	visited := make(map[u64]bool, context.temp_allocator) // value: lifted ok
-	is_function := make(map[u64]bool, context.temp_allocator)
+	function_at := make(map[u64]int, context.temp_allocator) // index in d.functions
 	work := make([dynamic]u64, context.temp_allocator)
 	reached := make([dynamic]u32, context.temp_allocator)
 
-	add_function :: proc(d: ^Discovery, is_function: ^map[u64]bool, e: Entry) {
-		if e.addr in is_function do return
-		is_function[e.addr] = true
-		append(&d.functions, e)
-	}
-
-	for e in entries {
-		add_function(&d, &is_function, e)
-		leaders[e.addr] = true
-		append(&work, e.addr)
+	// read_kind sorts by key, so the seeds come in address order.
+	seeds := facts.read_kind(fs, &d.reads, .Function_Entry, context.temp_allocator)
+	for f in seeds {
+		info := f.value.(facts.Entry_Info)
+		if !info.is_entry do continue
+		addr := f.key.subject.addr
+		function_at[addr] = len(d.functions)
+		append(&d.functions, Function_Start{addr = addr, fact = f.id})
+		leaders[addr] = true
+		append(&work, addr)
 	}
 
 	for len(work) > 0 {
@@ -146,9 +170,14 @@ discover :: proc(s: ^Store, entries: []Entry, allocator := context.allocator) ->
 			continue
 		}
 		append(&reached, idx)
-		f := flow_of(s, idx)
+		f := flow_in(s, fs, &d.reads, idx)
 		if target, has := f.call.?; has {
-			add_function(&d, &is_function, Entry{target, .Call_Target})
+			if i, seen := function_at[target]; seen {
+				d.functions[i].call_target = true
+			} else {
+				function_at[target] = len(d.functions)
+				append(&d.functions, Function_Start{addr = target, call_target = true})
+			}
 			leaders[target] = true
 			append(&work, target)
 		}
@@ -177,7 +206,7 @@ discover :: proc(s: ^Store, entries: []Entry, allocator := context.allocator) ->
 				break
 			}
 			append(&blk.instrs, idx)
-			f := flow_of(s, idx)
+			f := flow_in(s, fs, &d.reads, idx)
 			if f.terminates {
 				for e in f.edges[:f.n_edges] do append(&blk.edges, e)
 				blk.call = f.call
@@ -208,7 +237,58 @@ discover :: proc(s: ^Store, entries: []Entry, allocator := context.allocator) ->
 	slice.sort_by(d.overlaps[:], proc(a, b: [2]u64) -> bool {
 		return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])
 	})
+	// The work list pops in reverse seed order, so the visit order depends on how the seeds
+	// were ordered; the printed list must not.
+	slice.sort(d.failed[:])
 	return
+}
+
+// Compatibility for callers in parallel streams that still pass a list of entries; remove
+// after the profiles stream merges, together with Entry_Source. Every entry is a seed, as
+// before, Call_Target entries too.
+// The fact store is temporary and destroyed before returning, so the result keeps only
+// addresses and call_target: every Function_Start.fact is 0 and d.reads is empty (an empty
+// read set is never stale). Callers that need sources or staleness use discover_facts.
+discover_entries :: proc(s: ^Store, entries: []Entry, allocator := context.allocator) -> (d: Discovery) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	seeds := make([]Entry, len(entries), context.temp_allocator)
+	for e, i in entries {
+		seeds[i] = e
+		// add_entry_facts refuses Call_Target; as a seed only the address matters here.
+		if e.source == .Call_Target do seeds[i].source = .Heuristic
+	}
+	err := add_entry_facts(&fs, seeds)
+	// Cannot fail: Call_Target, the only source add_entry_facts refuses, was replaced above,
+	// and a Code subject with an Entry_Info value always passes add's checks.
+	assert(err.kind == .None, "add_entry_facts refused an entry with a fact source; it only refuses Call_Target")
+
+	d = discover_facts(s, &fs, allocator)
+	facts.read_set_destroy(&d.reads)
+	for &f in d.functions do f.fact = 0
+	return
+}
+
+// flow_of plus what the facts say about it: a constant call to a function with a winning
+// No_Return fact loses its Call_Return edge. The No_Return read is recorded in `rs`, also
+// when there is no such fact, so adding one later makes the reader stale. flow_of itself
+// stays a pure function of the lifted IR (layer 1).
+@(private)
+flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> Flow {
+	f := flow_of(s, idx)
+	target, has := f.call.?
+	if !has do return f
+	nr, found := facts.read(fs, rs, facts.make_key(.No_Return, facts.function(target)))
+	if !found || !nr.value.(facts.No_Return_Info).no_return do return f
+	n := 0
+	for e in f.edges[:f.n_edges] {
+		if e.kind == .Call_Return do continue
+		f.edges[n] = e
+		n += 1
+	}
+	f.n_edges = n
+	return f
 }
 
 Run_Result :: enum u8 {

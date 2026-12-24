@@ -107,7 +107,7 @@ discovery_finds_fibonacci_blocks :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.failed), 0)
 	// the recursive call is found and marked as a function entry
 	found := false
-	for e in d.functions do if e.addr == FIB_ENTRY && e.source == .Call_Target do found = true
+	for e in d.functions do if e.addr == FIB_ENTRY && e.call_target do found = true
 	testing.expect(t, found)
 	// blocks start at every branch target and after every call
 	for start in ([]u64{0x28, 0x42, 0x4c, 0x5e, 0x78, 0x82, 0x8c, 0x94}) {

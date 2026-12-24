@@ -6,6 +6,7 @@ import "core:strconv"
 import "core:strings"
 import "avr"
 import "blocks"
+import "facts"
 import "ir"
 import "loader"
 
@@ -111,24 +112,40 @@ main :: proc() {
 	blocks.store_init(&store, &fe)
 	defer blocks.store_destroy(&store)
 
-	// 0 is the AVR reset vector; it is used only when the file gives no entry.
-	default_entry: Maybe(u64) = 0
-	if no_default_entry do default_entry = nil
-	entries := blocks.initial_entries(&bin, default_entry)
+	// Function entries are facts: binary metadata (symbols, the file's entry points), the
+	// reset vector 0 when the file gives no entry, then the vector table and -entry (User).
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	if _, ferr := facts.add_binary(&fs, &bin, avr.PMEM); ferr != .None {
+		fmt.eprintfln("%s: cannot convert binary metadata to facts: %v", path, ferr)
+		os.exit(1)
+	}
+	if len(bin.entry_points) == 0 && !no_default_entry {
+		if _, ferr := facts.add_reset_vector(&fs, 0); ferr != .None {
+			fmt.eprintfln("%s: cannot add the reset vector fact: %v", path, ferr)
+			os.exit(1)
+		}
+	}
+	entries := make([dynamic]blocks.Entry)
 	defer delete(entries)
 	vectors := avr.vector_table_entries(&bin.memory, &cfg)
 	defer delete(vectors)
 	append(&entries, ..vectors[:])
 	append(&entries, ..extra_entries[:])
-	if len(entries) == 0 {
+	if eerr := blocks.add_entry_facts(&fs, entries[:]); eerr.kind != .None {
+		fmt.eprintfln("cannot add entry 0x%04x as a fact: %v %v", entries[eerr.index].addr, eerr.kind, eerr.fact)
+		os.exit(1)
+	}
+
+	d := blocks.discover(&store, &fs)
+	defer blocks.discovery_destroy(&d)
+	if len(d.functions) == 0 {
 		fmt.eprintln("no entry points; give -entry=ADDR")
 		os.exit(2)
 	}
 
-	d := blocks.discover(&store, entries[:])
-	defer blocks.discovery_destroy(&d)
-
-	print_discovery(&bin, &store, &d, show_ir, device_line)
+	print_discovery(&bin, &store, &fs, &d, show_ir, device_line)
 }
 
 // "; device NAME (CORE, from -device; overrides -pc3 ...)", or "" without device data, so
@@ -150,10 +167,24 @@ format_device_line :: proc(device: string, cfg: avr.Config, o: avr.Overrides) ->
 	return strings.to_string(sb)
 }
 
-print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, d: ^blocks.Discovery, show_ir: bool, device_line: string) {
+// The label printed after "; entry". Integration decision: these are the Entry_Source
+// names the output used before facts existed, kept so existing output stays unchanged;
+// whether to print facts.Source names instead is decided at the merge.
+entry_label :: proc(fs: ^facts.Store, f: blocks.Function_Start) -> string {
+	fact, ok := facts.get(fs, f.fact)
+	if !ok do return "Call_Target"
+	#partial switch fact.source {
+	case .Binary_Metadata: return "Binary_Entry"
+	case .Heuristic:       return "Heuristic"
+	case .User:            return "User"
+	}
+	return fmt.tprint(fact.source)
+}
+
+print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store, d: ^blocks.Discovery, show_ir: bool, device_line: string) {
 	a := s.fe.arch
-	is_function := make(map[u64]blocks.Entry_Source, context.temp_allocator)
-	for f in d.functions do is_function[f.addr] = f.source
+	is_function := make(map[u64]string, context.temp_allocator)
+	for f in d.functions do is_function[f.addr] = entry_label(fs, f)
 
 	fmt.printfln("; %d blocks, %d function entries, %d instructions lifted", len(d.blocks), len(d.functions), len(s.instrs))
 	if device_line != "" do fmt.println(device_line)
@@ -192,9 +223,9 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, d: ^blocks.Discov
 		name, named := names[blk.start]
 		if src, ok := is_function[blk.start]; ok {
 			if named {
-				fmt.printfln("%s:    ; function entry 0x%04x (%v)", name, blk.start, src)
+				fmt.printfln("%s:    ; function entry 0x%04x (%s)", name, blk.start, src)
 			} else {
-				fmt.printfln("function_%04x:    ; entry (%v)", blk.start, src)
+				fmt.printfln("function_%04x:    ; entry (%s)", blk.start, src)
 			}
 		} else if named {
 			fmt.printfln("%s:", name)
