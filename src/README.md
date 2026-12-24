@@ -1,13 +1,16 @@
 # holodec (Odin rewrite)
 
-Layered decompiler. Only layers 0 and 1 exist so far, for classic AVR.
+Layered decompiler. Layers 0 and 1 exist for classic AVR, plus the fact store that layer 2
+builds on.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
 L1  blocks   (addr) -> decoded instruction + flat lifted IR, cached;
-             recursive discovery of basic blocks from that IR
+             recursive discovery of basic blocks from that IR and the facts
     ir       the flat IR, its builder, validator, printer and interpreter
     avr      AVR decoder, lifter, register file and device profiles
+L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
+             rule, read sets, project file
 L2+          function composition, signatures, SSA, AST: not written yet
 ```
 
@@ -123,8 +126,10 @@ defines RAMPZ and EIND.
 The output says why each function is one, e.g.
 `function_0000:    ; entry (Binary_Metadata: reset vector) (Call_Target)`: the source and note
 of the winning `Function_Entry` fact, then `(Call_Target)` if a reachable call reaches the
-address. Either part can be missing. A block whose computed call has targets from a
-`Call_Target` fact lists them on its edge line as `call 0x....`.
+address. The fact part is printed only when the winning fact says the address is an entry:
+a winning "not an entry" (`-noentry`) removes the seed, so an address that is still called
+shows only `(Call_Target)`. A block whose computed call has targets from a `Call_Target`
+fact lists them on its edge line as `call 0x....`.
 
 ## Rules for layer 1
 
@@ -134,7 +139,15 @@ address. Either part can be missing. A block whose computed call has targets fro
   instruction. Flags are separate 1-bit registers.
 * Control flow (block boundaries, call targets) is read from the lifted IR, not from the decoder.
   `Flow_Hint.Call` is only a hint; "a call returns to the next instruction" is recorded as an
-  assumed edge (`Call_Return`).
+  assumed edge (`Call_Return`). `flow_of` is a pure function of the lifted IR.
+* Discovery is a function of the lifted IR plus facts read through a recorded read set
+  (`Discovery.reads`): `Function_Entry` facts give the seeds, a `No_Return` fact on the
+  callee drops a call's `Call_Return` edge, and `Jump_Targets` / `Call_Target` facts add
+  jump edges and call targets to computed jumps and calls. `flow_in` applies the
+  `No_Return`, `Jump_Targets` and `Call_Target` facts on top of `flow_of` (the seeds come
+  from `Function_Entry` facts in `discover_facts`). The `Store` of lifted instructions is
+  never modified, so a changed fact means rerunning discovery over the cached lifted
+  instructions; only newly reached addresses are lifted.
 * Overlapping instructions (a jump into the second word of a two-word instruction) are both
   kept, since the store is keyed by address. `Discovery.overlaps` lists each pair (outer start,
   inner start) and the output prints one line per pair. Blocks are not split for it, so when
@@ -142,6 +155,82 @@ address. Either part can be missing. A block whose computed call has targets fro
   is in two blocks. Later layers that assume one instruction per byte must check the list.
 * Every lifted instruction passes `ir.validate`. A frontend bug shows up as an unliftable
   instruction with the reason, not as wrong IR.
+
+## Facts
+
+Package `facts` holds statements about the program that analyses read instead of hard-coding
+assumptions (ROADMAP guiding rules 2 and 3). It imports only `arch` and `loader`; discovery in
+`blocks` imports it, never the other way. A fact is a key (kind plus subject: global, code
+address, function or call site, plus a register or memory location for `Location_Value`), a
+value, a source, a note saying where it came from, and an id. Kinds: `Function_Entry`,
+`No_Return`, `Jump_Targets`, `Call_Target`, `Location_Value`, `Stack_Delta`; `Call_Contract`
+is reserved for phase 4 and refused. Values can be negative ("not an entry", "returns"), so
+a user can contradict a heuristic, not only switch it off. A fact never changes except for
+its state; a new value is a new fact with a new id.
+
+**Sources and conflicts.** Priority, lowest first: `Heuristic`, `Calling_Convention`,
+`Binary_Metadata`, `Proven`, `User`. Among the active facts of enabled sources on one key the
+highest source wins; within one source the first added wins (loaders add in file order, so
+the result is deterministic). There is at most one active `User` fact per key: a new one
+retracts the old. Losing, disabled and retracted facts stay in the store, so `-facts` can say
+`Function_Entry 0x0004: User says not an entry (command line); overrides Heuristic entry
+(vector table)`.
+
+**Turning facts off.** `disable`/`enable` switch one user fact. For any other source they act
+on the pair (key, source), as a suppression: heuristics and metadata are recomputed with new
+ids on every run, so the pair is what can be saved and applied to facts added later.
+`set_source_enabled` hides a whole source (`-no-heuristic`). `retract` is permanent, for
+replaced user facts and producer output.
+
+**Read sets and staleness.** Analyses read facts only through `read` and `read_kind`, which
+record what they saw in a `Read_Set`; `is_stale` then says whether a rerun could change the
+result. A point read records the winner id, 0 for "no fact" (adding the first `No_Return`
+for a callee must dirty its caller). Ids name immutable values, so a losing fact added under
+the winner does not dirty the reader. An enumeration (`read_kind`, how discovery gets every
+entry) records a per-kind version, so any change to that kind dirties it: coarse, but only
+whole-program artifacts enumerate. If the store's generation has not moved since the last
+clean check, `is_stale` answers without looking at the reads. `peek`, `peek_kind`, `winner`,
+`get` and `facts_of` record nothing and are only for output, saving and the UI.
+
+**Derived facts.** `add_derived` adds a fact tagged with its producer and refuses
+(`.Self_Dependency`) a key the producer read or a kind it enumerated, because the producer
+would be stale the moment it finished. `retract_by_producer` clears a producer's old output
+before a rerun. Both are built and tested, but nothing produces facts until roadmap 2.2
+(proven `No_Return`).
+
+**Binary metadata.** `add_symbols` turns each code-space symbol into a named `Function_Entry`
+(`Binary_Metadata`, note "symbol"), `add_entry_points` the file's entry points (note "entry
+point"), and `add_reset_vector` address 0 (note "reset vector"). `add_binary` calls the first
+two, symbols first, so the named fact wins a tie. Symbols seed discovery by default. The
+discovery-recall evaluation measures discovery against the symbols, so it must not call
+`add_symbols`; it keeps the other two instead of disabling all of `Binary_Metadata`. Entry
+lists from a frontend become facts through `blocks.add_entry_facts` (the vector-table guess
+is `Heuristic`).
+
+**Project file.** `<file.hex>.holodec.json`, or `-project=FILE`, holds the user facts
+(disabled ones marked `"disabled": true`), the suppressions and the disabled sources.
+Everything else is recomputed from the binary. It is JSON with a version
+(`"holodec_project": 1`) and one flat object per fact (`kind`, `subject`, `addr`, the value's
+fields, an optional `note`), not Odin's union encoding, which drops the variant tag.
+A `Location_Value` names its location with `reg` (by name), or with `space` (by name),
+`loc_addr` and `loc_size`. Addresses and other 64-bit values are strings, written in hex and
+read as hex or decimal as on the command line, so other JSON tools cannot round them. Output
+is sorted by key: saving twice gives the same bytes. Loading is strict: an unknown name or
+field, a missing field, a duplicate key, an integer out of range or a bad escape is an
+error, naming the entry where there is one, and the store stays unchanged,
+because a silent default would quietly change the analysis. `project_save` writes
+`<path>.tmp` and renames it over the file, so a failed write keeps the old file.
+
+**Command line.** `src/session.odin` builds the store in this order: project file, binary
+metadata, reset vector, vector-table heuristic, command-line flags. So saved suppressions
+apply to the recomputed facts, and flags replace saved user facts on the same key.
+`-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
+and `-noreturn=ADDR` add `User` facts with note "command line"; `-no-heuristic` disables the
+`Heuristic` source; `-facts` prints every key with its winner and the other facts;
+`-project=FILE` names the project file (it must exist unless `-save` is given); `-save`
+writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
+is worse than retyping a flag. A saved `-noentry` or `-no-heuristic` is undone only by
+editing or deleting the file.
 
 ## How the semantics are checked
 

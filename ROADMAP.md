@@ -117,16 +117,19 @@ discovered function entries reach ≥95% recall against ELF symbols for non-indi
 ## Phase 2: Fact store and function composition (layer 2)
 
 ### 2.1 Fact store
-- [ ] `facts` package. A fact has a subject (code address, function, call site, register or
+- [x] `facts` package. A fact has a subject (code address, function, call site, register or
       memory location), a kind, a value, a source, and an id.
       First kinds: `Function_Entry`, `No_Return`, `Jump_Targets`, `Call_Target`,
       `Call_Contract` (phase 4), `Location_Value` (e.g. avr-gcc's `r1 == 0`), `Stack_Delta`.
-- [ ] Conflict rule: `User` > `Proven` > `Binary_Metadata` > `Calling_Convention` > `Heuristic`.
+- [x] Conflict rule: `User` > `Proven` > `Binary_Metadata` > `Calling_Convention` > `Heuristic`.
       Keep losing facts too, so the UI can show "the heuristic said X, you overrode it".
 - [ ] Dependency tracking: every derived artifact (function CFG, SSA, AST) records the fact
       ids it read. Changing a fact marks exactly those artifacts dirty. Start simple: a
       generation counter per function plus a read set.
-- [ ] Serialization: user facts are saved in a project file next to the binary, so
+      (Read sets with winner ids, per-kind versions and a generation fast path exist, and
+      discovery records one. Not ticked: the function, SSA and AST artifacts that should
+      record them come with 2.2 and later.)
+- [x] Serialization: user facts are saved in a project file next to the binary, so
       decisions survive restarts.
 
 ### 2.2 Function composition
@@ -139,6 +142,13 @@ discovered function entries reach ≥95% recall against ELF symbols for non-indi
       call sites, which can remove blocks. This is the first real feedback loop: test it.
 - [ ] Call graph plus strongly connected components (needed for recursion in phase 4).
 - [ ] Re-run discovery from new facts without lifting again (L1 cache).
+
+Decided in 2.1: the fact store also holds derived facts, tagged with their producer, so one
+conflict rule and one explanation cover them (a user can override a proven `No_Return`).
+`add_derived` refuses keys the producer read and kinds it enumerated. Mutual cases (F calls
+G, G's `No_Return` depends on F) go through an explicit SCC fixed-point driver, not through
+dirty marking. A reverse index from facts to their readers is built only if 2.2
+measures a need; until then `is_stale` scans each read set.
 
 **Exit:** function boundaries in the corpus match ELF symbols (report precision/recall);
 setting or removing a `No_Return` fact rebuilds only the affected functions (test).
@@ -338,3 +348,18 @@ Start only after phase 6 works for AVR.
   code is marked as an entry.
 - **Wrong `-device` (accepted):** the core check turns good code into lift failures. The
   reason names the core and the device, and `-no-isa-check` is the escape.
+- **Project file save:** `project_save` always writes `<path>.tmp`, so two concurrent `-save`
+  runs on one project can clash. On POSIX the final rename replaces a read-only project file
+  and drops its mode, and a symlinked project file becomes a regular file.
+- **Notes are printed verbatim** in the entry labels and in `-facts`, and so are entry names
+  in `-facts`. In a note from a project file a `)` makes the label ambiguous, and a newline
+  breaks the line it is printed on.
+- **Coarse enumeration versions:** any change to a fact of one kind dirties every reader that
+  enumerated that kind (today: all of discovery). Fine for whole-program artifacts; 2.2
+  per-function artifacts should use point reads.
+- **ELF symbol filter pending:** `facts.add_symbols` converts every code-space symbol, because
+  `loader.Symbol` has no kind yet. Until the elf stream's `kind == .Function` filter is
+  integrated, PROGMEM data symbols become function entries.
+- **Odin `core:encoding/json` quirks:** the project parser works around an unchecked integer
+  parse (wraps on overflow), the missing nesting depth limit and lax `\u` escape handling.
+  Recheck these workarounds whenever the Odin version changes.
