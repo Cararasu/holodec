@@ -325,7 +325,6 @@ oracle_readme := string(#load("../src/README.md"))
 
 // The text of the `## <title>` section of src/README.md, "" if it is missing. Line
 // ends are normalised: a Windows checkout may have CRLF.
-@(private="file")
 oracle_readme_section :: proc(title: string) -> string {
 	text, _ := strings.replace_all(oracle_readme, "\r\n", "\n", context.temp_allocator)
 	head := strings.concatenate({"\n## ", title, "\n"}, context.temp_allocator)

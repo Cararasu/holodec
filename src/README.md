@@ -307,5 +307,8 @@ The differential test against simavr (`tests/oracle_step_test.odin`) lists these
   `corpus/out/attiny85/arith64-O0`, `rcall .-3980` at 0x2be reaches `__ashldi3` at 0x1334,
   while the IR jumps to 0xfff334. Found by the call mode (`tests/oracle_call_test.odin`):
   the 60 calls of `a64_add_sub`, `a64_mul` and `a64_mul_const` there are `Known_Bug`
-  entries of `oracle_call_allow_list` in `tests/oracle_allow.odin`. The fix needs the flash
-  size in `avr.Config` (device profiles).
+  entries of `oracle_call_allow_list` in `tests/oracle_allow.odin`. The objdump cross-check
+  (`tests/objdump_test.odin`) lists the same bug as expected mismatches in
+  `objdump_expected_mismatches`: the 11 relative jumps and calls whose target wraps, in
+  attiny85 arith64-O0 and in the PROGMEM data that objdump disassembles in each device's
+  globals-O0. The fix needs the flash size in `avr.Config` (device profiles).
