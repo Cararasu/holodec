@@ -342,6 +342,11 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
 
 * code addresses are byte addresses; the hardware PC counts words;
 * return addresses are 2 or 3 bytes as the profile says (`-pc3` forces 3);
+* relative jumps, calls and branches wrap at the flash size, rounded up to a power of two
+  (`avr.code_wrap`), as on the hardware: avr-gcc relies on it on 8 KiB devices, where an
+  `rcall` near the start of `.text` reaches libgcc at the end of flash. Without a known
+  device they keep 24 bits. `jmp`/`call`, `ijmp`/`icall`, `eijmp`/`eicall` and `ret`/`reti`
+  targets do not wrap;
 * the I/O map comes from the profile. I/O register n is at data address `io_base + n`:
   0x20 on classic cores, where r0..r31 are also at data 0x00-0x1F, and 0 on XMEGA/AVRxt,
   which have no register window;
@@ -362,17 +367,6 @@ cases have no entry, by design: simavr also lets the loaded value win, so the tw
 
 ## Known bugs
 
-* Relative jumps and calls (`rjmp`, `rcall`, `brXX`) do not wrap at the end of flash. The
-  lifter keeps 24 bits of the target (`avr/decode.odin` `jump_target`); the hardware and
-  simavr wrap modulo the flash size, and avr-gcc relies on that on 8 KiB devices: in
-  `corpus/out/attiny85/arith64-O0`, `rcall .-3980` at 0x2be reaches `__ashldi3` at 0x1334,
-  while the IR jumps to 0xfff334. Found by the call mode (`tests/oracle_call_test.odin`):
-  the 60 calls of `a64_add_sub`, `a64_mul` and `a64_mul_const` there are `Known_Bug`
-  entries of `oracle_call_allow_list` in `tests/oracle_allow.odin`. The objdump cross-check
-  (`tests/objdump_test.odin`) lists the same bug as expected mismatches in
-  `objdump_expected_mismatches`: the 11 relative jumps and calls whose target wraps, in
-  attiny85 arith64-O0 and in the PROGMEM data that objdump disassembles in each device's
-  globals-O0. The fix needs the flash size in `avr.Config` (device profiles).
 * `des` (XMEGA only) prints its operand in hex, `des 0x09`, where avr-objdump prints it in
   decimal, `des 9` (`avr/decode.odin` `format`). The corpus has no `des`, so
   `disassembly_matches_objdump` never reaches it. Not fixed.

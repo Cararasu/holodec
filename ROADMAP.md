@@ -5,8 +5,8 @@ assumptions must be explicit and revocable, and later layers must be able to fee
 earlier ones.
 
 Status as of 2026-12-24: phase 0 done; phase 1 partly (ELF loader, device profiles, perf
-budget) and most of 2.1 (fact store) done; layers 0 and 1 work for classic AVR (`src/`, 154 tests
-passing).
+budget, simavr oracle and objdump cross-check) and most of 2.1 (fact store) done; layers 0
+and 1 work for classic AVR (`src/`, 179 tests passing).
 
 ---
 
@@ -72,16 +72,15 @@ replaces that with an independent oracle and adds the inputs later phases need.
       0x7F, 0x80, 0xFF, carry in/out) and compare simavr's result with `ir.execute`.
 - [x] Run it over every decodable opcode word (except the exclusions listed in src/README.md),
       not just a hand-picked list.
-- [ ] Fix every mismatch, or record it as a documented modelling choice (e.g. the undefined
-      `ld r26, X+` cases). (Single steps: done. Open: the relative-jump wrap found by the call
-      mode, a known bug until the fix at integration; tick then.)
+- [x] Fix every mismatch, or record it as a documented modelling choice (e.g. the undefined
+      `ld r26, X+` cases). (The relative-jump wrap found by the call mode is fixed: relative
+      targets wrap at the device's flash size, `avr.code_wrap`.)
 - [x] Cross-check the decoder text against `avr-objdump` for the whole corpus.
 
 **Exit:** 0 unexplained mismatches over N≥1000 random states per opcode class; disassembly
 matches `avr-objdump` for every corpus binary. (Single-step part met: 0 unexplained mismatches
-with N = 1000 per class on atmega328p and atmega2560. The objdump part still has 11 expected
-mismatches from the relative-jump wrap; it is met, and this exit done, after the fix at
-integration.)
+with N = 1000 per class on atmega328p and atmega2560; the corpus disassembles with 0
+mismatches and no expected ones. Met.)
 
 ### 1.3 Device profiles
 - [x] Replace `avr.Config` booleans with device profiles in a data file: flash size, return
@@ -340,17 +339,17 @@ Start only after phase 6 works for AVR.
 - **Code targets beyond the flash size:** absolute targets at or beyond the end of flash
   (`jmp`/`call`, `ijmp`/`icall`, `eijmp`/`eicall`, `ret`/`reti`) are compared, but the lifter and
   simavr both leave them unwrapped, while the hardware wraps at the flash size. So they are not
-  checked against hardware. Revisit with device profiles (1.3).
+  checked against hardware. Profiles now give the flash size; wrapping them is still open.
 - **Relative-jump wrap is not single-stepped:** single steps keep the PC 4 KiB from the ends of
   flash, so the wrap of `rjmp`/`rcall`/`brXX` at the end of flash is covered only by the call
-  mode and the objdump check. Add an explicit wrap probe once profiles give the flash size
-  (1.3). The current wrap bug is in src/README.md "Known bugs".
+  mode, the objdump check and `tests/wrap_test.odin`. An explicit single-step wrap probe is
+  still to add.
 - **Peripheral I/O is not checked:** I/O instructions on addresses simavr hooks are not
   single-stepped, and `lds`/`sts` never use them. Pointer and stack accesses to them are
   refused by the harness and never single-stepped either. The lifter treats them as plain
   memory. Revisit when profiles mark volatile regions (1.3, phase 5).
 - **Odin version:** the code is developed on `dev-2026-10-nightly`, while CI pins release
-  `dev-2026-03` (to move to `dev-2026-10` at integration). The oracle client uses `core:os`
+  `dev-2026-10`. The oracle client uses `core:os`
   process and pipe calls, which may differ between releases; CI on the pinned release is the
   check.
 - **XMEGA-only `des`:** decoded, but not lifted and not single-stepped, and its operand is
@@ -394,3 +393,6 @@ Start only after phase 6 works for AVR.
 - **Odin `core:encoding/json` quirks:** the project parser works around an unchecked integer
   parse (wraps on overflow), the missing nesting depth limit and lax `\u` escape handling.
   Recheck these workarounds whenever the Odin version changes.
+- **Odin empty global arrays:** a global `[?]T{}` with no elements fails to link once code
+  refers to it ("relocating against symbol that is in a removed section"), so the empty
+  allow-lists in `tests/` are nil slices. Recheck when the Odin version changes.

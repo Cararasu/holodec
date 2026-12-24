@@ -362,12 +362,12 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 
 	// --- control flow ------------------------------------------------------------------
 	case .Rjmp, .Jmp:
-		ir.jump(b, code_addr(jump_target(inst, addr)))
+		ir.jump(b, code_addr(jump_target(inst, addr, code_wrap(cfg.profile))))
 	case .Ijmp, .Eijmp:
 		ir.jump(b, indirect_target(b, inst.mnemonic == .Eijmp))
 	case .Rcall, .Call:
 		push_return(b, cfg, next)
-		ir.jump(b, code_addr(jump_target(inst, addr)), .Call)
+		ir.jump(b, code_addr(jump_target(inst, addr, code_wrap(cfg.profile))), .Call)
 	case .Icall, .Eicall:
 		target := indirect_target(b, inst.mnemonic == .Eicall)
 		push_return(b, cfg, next)
@@ -377,9 +377,9 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 		if inst.mnemonic == .Reti do ir.write(b, F(.I), ir.imm(1, 1))
 		ir.jump(b, target, .Return)
 	case .Brbs:
-		ir.branch(b, F(Flag(inst.b)), code_addr(jump_target(inst, addr)))
+		ir.branch(b, F(Flag(inst.b)), code_addr(jump_target(inst, addr, code_wrap(cfg.profile))))
 	case .Brbc:
-		ir.branch(b, ir.bnot(b, F(Flag(inst.b))), code_addr(jump_target(inst, addr)))
+		ir.branch(b, ir.bnot(b, F(Flag(inst.b))), code_addr(jump_target(inst, addr, code_wrap(cfg.profile))))
 	case .Cpse:
 		ir.branch(b, ir.eq(b, R(d), R(r)), code_addr(skip_target))
 	case .Sbrc, .Sbrs:

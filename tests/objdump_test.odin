@@ -89,25 +89,10 @@ Objdump_Expected_Mismatch :: struct {
 	reason:  string,
 }
 
-OBJDUMP_WRAP_REASON :: "avr.jump_target keeps 24 bits of a relative target; avr-ld wraps rjmp/rcall at " +
-	"the flash size. Needs the flash size in avr.Config (device profiles)."
-OBJDUMP_WRAP_DATA_REASON :: "PROGMEM data: `squares` shares its address with `__trampolines_end`, which " +
-	"objdump takes as the label and disassembles; a word of it decodes as rcall, whose target wraps. " +
-	OBJDUMP_WRAP_REASON
-
-objdump_expected_mismatches := [?]Objdump_Expected_Mismatch {
-	{file = "attiny85/arith64-O0", addr = 0x52, objdump = "rjmp .-3150", ours = "rjmp 0xfff406", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // _exit at 0x1406
-	{file = "attiny85/arith64-O0", addr = 0xca, objdump = "rcall .-3372", ours = "rcall 0xfff3a0", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // __adddi3 at 0x13a0
-	{file = "attiny85/arith64-O0", addr = 0xfc, objdump = "rcall .-3380", ours = "rcall 0xfff3ca", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // __subdi3 at 0x13ca
-	{file = "attiny85/arith64-O0", addr = 0x1e4, objdump = "rcall .-3854", ours = "rcall 0xfff2d8", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // __muldi3 at 0x12d8
-	{file = "attiny85/arith64-O0", addr = 0x2be, objdump = "rcall .-3980", ours = "rcall 0xfff334", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // __ashldi3 at 0x1334
-	{file = "attiny85/arith64-O0", addr = 0x300, objdump = "rcall .-3938", ours = "rcall 0xfff3a0", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // __adddi3 at 0x13a0
-	{file = "attiny85/arith64-O0", addr = 0x324, objdump = "rcall .-4082", ours = "rcall 0xfff334", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // __ashldi3 at 0x1334
-	{file = "attiny85/arith64-O0", addr = 0x368, objdump = "rcall .-4024", ours = "rcall 0xfff3b2", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_REASON}, // __adddi3_s8 at 0x13b2
-	{file = "atmega328p/globals-O0", addr = 0x82, objdump = "rcall .-3256", ours = "rcall 0xfff3cc", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_DATA_REASON}, // in squares, wraps to 0x73cc
-	{file = "atmega2560/globals-O0", addr = 0xfe, objdump = "rcall .-3256", ours = "rcall 0xfff448", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_DATA_REASON}, // in squares, wraps to 0x3f448
-	{file = "attiny85/globals-O0", addr = 0x38, objdump = "rcall .-3256", ours = "rcall 0xfff382", readme = ORACLE_CALL_WRAP_README, reason = OBJDUMP_WRAP_DATA_REASON}, // in squares, wraps to 0x1382
-}
+// Empty: the relative-jump wrap at the end of flash, its only entries so far, is
+// fixed (avr.code_wrap). A slice, because the Odin linker rejects a reference to an
+// empty global array (its section is removed).
+objdump_expected_mismatches: []Objdump_Expected_Mismatch
 
 @(private = "file")
 Lst_Line :: struct {
@@ -136,7 +121,7 @@ Lst_Stats :: struct {
 disassembly_matches_objdump :: proc(t: ^testing.T) {
 	// The expected mismatches are checked without the corpus too.
 	known := oracle_readme_section("Known bugs")
-	testing.expect(t, strings.contains(known, "objdump_expected_mismatches"),
+	testing.expect(t, len(objdump_expected_mismatches) == 0 || strings.contains(known, "objdump_expected_mismatches"),
 		"src/README.md \"Known bugs\" does not mention objdump_expected_mismatches")
 	for e, i in objdump_expected_mismatches {
 		testing.expectf(t, e.file != "" && e.objdump != "" && e.ours != "" && e.reason != "", "expected mismatch %d is incomplete", i)
@@ -305,7 +290,7 @@ objdump_check_file :: proc(t: ^testing.T, stats: ^Lst_Stats, cfg: avr.Config, mc
 			report(&mismatches, &first, lst_path, l, why)
 			continue
 		}
-		got, size := objdump_ours(&bin.memory, l.addr)
+		got, size := objdump_ours(&bin.memory, l.addr, avr.code_wrap(cfg.profile))
 		if got != want || size != l.n {
 			code := strings.join(strings.fields(l.code, context.temp_allocator), " ", context.temp_allocator)
 			if i, ok := objdump_expected_lookup(file, l.addr, code, got); ok && size == l.n {
@@ -462,13 +447,14 @@ objdump_lower_hex :: proc(s: string) -> string {
 	return string(out)
 }
 
-// Our disassembly at addr, as avr.format prints it (or "(invalid)", as the CLI).
+// Our disassembly at addr, as avr.format prints it for the device (or "(invalid)",
+// as the CLI).
 @(private = "file")
-objdump_ours :: proc(mem: ^loader.Memory_Map, addr: u64) -> (text: string, size: int) {
+objdump_ours :: proc(mem: ^loader.Memory_Map, addr: u64, wrap: u64) -> (text: string, size: int) {
 	inst, ok := avr.decode_at(mem, addr)
 	if !ok do return "(invalid)", 2
 	sb := strings.builder_make(context.temp_allocator)
-	avr.format(&sb, inst, addr)
+	avr.format(&sb, inst, addr, wrap)
 	return strings.to_string(sb), int(inst.size)
 }
 

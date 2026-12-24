@@ -31,7 +31,7 @@ frontend_lift :: proc(fe: ^blocks.Frontend, addr: u64, b: ^ir.Builder, text: ^st
 		strings.write_string(text, "(invalid)")
 		return 2, false
 	}
-	format(text, inst, addr)
+	format(text, inst, addr, code_wrap(cfg.profile))
 	if cfg.check_isa {
 		if reason := isa_check(cfg, inst); reason != "" {
 			strings.write_string(text, "    ; ")
@@ -72,7 +72,7 @@ vector_table_entries :: proc(mem: ^loader.Memory_Map, cfg: ^Config, allocator :=
 	p := &cfg.profile
 	first, ok := decode_at(mem, 0)
 	if !ok || (first.mnemonic != .Jmp && first.mnemonic != .Rjmp) do return entries
-	reset := jump_target(first, 0)
+	reset := jump_target(first, 0, code_wrap(p^))
 
 	if p.vector_count > 0 {
 		slot := u64(p.vector_bytes)

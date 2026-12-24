@@ -224,45 +224,10 @@ Oracle_Call_Allow_Entry :: struct {
 	reason:   string,
 }
 
-ORACLE_CALL_WRAP_README :: "do not wrap at the end of flash"
-ORACLE_CALL_WRAP_REASON :: "avr/decode.odin jump_target keeps 24 bits of a relative target " +
-	"instead of wrapping at the flash size; avr-gcc relies on the wrap on the 8 KiB attiny85 " +
-	"(rcall from the start of .text to libgcc at its end). Needs the flash size in avr.Config " +
-	"(device profiles)."
-
-oracle_call_allow_list := [?]Oracle_Call_Allow_Entry {
-	{
-		name = "relative wrap: arith64-O0 a64_add_sub on attiny85",
-		mcu = "attiny85", program = "arith64", level = "O0", function = "a64_add_sub",
-		check = oracle_call_allow_relative_wrap, kind = .Known_Bug,
-		readme = ORACLE_CALL_WRAP_README, reason = ORACLE_CALL_WRAP_REASON,
-	},
-	{
-		name = "relative wrap: arith64-O0 a64_mul on attiny85",
-		mcu = "attiny85", program = "arith64", level = "O0", function = "a64_mul",
-		check = oracle_call_allow_relative_wrap, kind = .Known_Bug,
-		readme = ORACLE_CALL_WRAP_README, reason = ORACLE_CALL_WRAP_REASON,
-	},
-	{
-		name = "relative wrap: arith64-O0 a64_mul_const on attiny85",
-		mcu = "attiny85", program = "arith64", level = "O0", function = "a64_mul_const",
-		check = oracle_call_allow_relative_wrap, kind = .Known_Bug,
-		readme = ORACLE_CALL_WRAP_README, reason = ORACLE_CALL_WRAP_REASON,
-	},
-}
-
-// The first divergence is a relative jump, call or branch whose target in the IR is
-// the lifter's 24-bit target at or beyond the end of flash, simavr's the same target
-// wrapped at the flash size (IR = simavr + 2^24 - flash size), and nothing but the PC
-// differs after it.
-oracle_call_allow_relative_wrap :: proc(d: Oracle_Call_Divergence) -> bool {
-	if !d.found || !d.decoded || !d.only_pc || d.flash_bytes <= 0 do return false
-	RELATIVE :: Oracle_Mnemonics{.Rjmp, .Rcall, .Brbs, .Brbc}
-	if d.inst.mnemonic not_in RELATIVE do return false
-	target := int(avr.jump_target(d.inst, u64(d.pc)))
-	return d.ir_pc == target && d.ir_pc >= d.flash_bytes &&
-		d.oracle_pc == d.ir_pc - (1 << avr.CODE_BITS) + d.flash_bytes
-}
+// Empty: the relative-jump wrap at the end of flash, its only entries so far, is
+// fixed (avr.code_wrap). A slice, because the Odin linker rejects a reference to an
+// empty global array (its section is removed).
+oracle_call_allow_list: []Oracle_Call_Allow_Entry
 
 // How often a call-mode entry applied to a call, and how many failed calls it
 // explained.
@@ -382,28 +347,6 @@ oracle_call_allow_list_is_documented :: proc(t: ^testing.T) {
 		}
 	}
 
-	// The check accepts exactly the wrap: rcall .-3980 at 0x2be on 8 KiB of flash.
-	inst, ok := avr.decode(0xD83A, 0)
-	if !testing.expect(t, ok && inst.mnemonic == .Rcall, "rcall decodes") do return
-	d := Oracle_Call_Divergence {
-		found = true, step = 60, pc = 0x2BE, inst = inst, decoded = true,
-		oracle_pc = 0x1334, ir_pc = 0xFFF334, only_pc = true, flash_bytes = 8192,
-	}
-	testing.expect(t, oracle_call_allow_relative_wrap(d), "the wrap is explained")
-	bad := d
-	bad.only_pc = false
-	testing.expect(t, !oracle_call_allow_relative_wrap(bad),
-		"a wrap with another difference is explained")
-	bad = d
-	bad.oracle_pc = 0x1336
-	testing.expect(t, !oracle_call_allow_relative_wrap(bad), "a wrong simavr target is explained")
-	bad = d
-	bad.flash_bytes = 0x8000
-	testing.expect(t, !oracle_call_allow_relative_wrap(bad),
-		"a wrap on another flash size is explained")
-	bad = d
-	bad.inst, _ = avr.decode(0x0C00, 0) // add r0, r0
-	testing.expect(t, !oracle_call_allow_relative_wrap(bad), "a non-jump is explained")
 }
 
 @(private="file")

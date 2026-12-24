@@ -246,13 +246,29 @@ decode :: proc(w0: u16, w1: u16) -> (inst: Instruction, ok: bool) {
 	return inst, false
 }
 
-// Destination of a relative or absolute jump, as a byte address.
-jump_target :: proc(inst: Instruction, addr: u64) -> u64 {
+// The default wrap of code addresses: the 24-bit code space, for unknown devices.
+CODE_WRAP :: u64(1) << CODE_BITS
+
+// Where relative targets (rjmp, rcall, branches) wrap around: the PC of a known device
+// counts only up to its flash size (rounded up to a power of two, as the PC is a plain
+// counter), so `rjmp .-3150` near the start of an 8 KiB attiny85 lands near the end of its
+// flash. A generic core's flash size is only an upper bound over its devices, so it and an
+// unknown device keep the 24-bit code space.
+code_wrap :: proc(p: Profile) -> u64 {
+	if p.generic || p.flash_bytes == 0 do return CODE_WRAP
+	w := u64(2)
+	for w < u64(p.flash_bytes) do w <<= 1
+	return min(w, CODE_WRAP)
+}
+
+// Destination of a relative or absolute jump, as a byte address. Relative targets wrap
+// at `wrap`, which must be a power of two (code_wrap gives one); absolute ones do not.
+jump_target :: proc(inst: Instruction, addr: u64, wrap := CODE_WRAP) -> u64 {
 	#partial switch inst.mnemonic {
 	case .Jmp, .Call:
 		return u64(inst.k) * 2
 	case .Rjmp, .Rcall, .Brbs, .Brbc:
-		return u64(i64(addr) + 2 + i64(inst.k) * 2) & ((1 << CODE_BITS) - 1)
+		return u64(i64(addr) + 2 + i64(inst.k) * 2) & (wrap - 1)
 	}
 	return 0
 }
@@ -267,7 +283,7 @@ bset_names := [8]string{"sec", "sez", "sen", "sev", "ses", "seh", "set", "sei"}
 bclr_names := [8]string{"clc", "clz", "cln", "clv", "cls", "clh", "clt", "cli"}
 
 // Writes objdump-style disassembly.
-format :: proc(sb: ^strings.Builder, inst: Instruction, addr: u64) {
+format :: proc(sb: ^strings.Builder, inst: Instruction, addr: u64, wrap := CODE_WRAP) {
 	name := strings.to_lower(fmt.tprint(inst.mnemonic), context.temp_allocator)
 	ptr_text :: proc(inst: Instruction) -> string {
 		names := [Ptr]string{.None = "?", .X = "X", .Y = "Y", .Z = "Z"}
@@ -304,10 +320,10 @@ format :: proc(sb: ^strings.Builder, inst: Instruction, addr: u64) {
 		fmt.sbprintf(sb, "push r%d", inst.r)
 	case .Bset: strings.write_string(sb, bset_names[inst.b])
 	case .Bclr: strings.write_string(sb, bclr_names[inst.b])
-	case .Brbs: fmt.sbprintf(sb, "%s 0x%x", brbs_names[inst.b], jump_target(inst, addr))
-	case .Brbc: fmt.sbprintf(sb, "%s 0x%x", brbc_names[inst.b], jump_target(inst, addr))
+	case .Brbs: fmt.sbprintf(sb, "%s 0x%x", brbs_names[inst.b], jump_target(inst, addr, wrap))
+	case .Brbc: fmt.sbprintf(sb, "%s 0x%x", brbc_names[inst.b], jump_target(inst, addr, wrap))
 	case .Jmp, .Call, .Rjmp, .Rcall:
-		fmt.sbprintf(sb, "%s 0x%x", name, jump_target(inst, addr))
+		fmt.sbprintf(sb, "%s 0x%x", name, jump_target(inst, addr, wrap))
 	case .Cbi, .Sbic, .Sbi, .Sbis:
 		fmt.sbprintf(sb, "%s 0x%02x, %d", name, inst.io, inst.b)
 	case .In:
