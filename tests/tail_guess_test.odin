@@ -25,13 +25,13 @@ Prog :: struct {
 
 // `x` must not move afterwards: the fixture's store points into it.
 @(private = "file")
-prog_init :: proc(t: ^testing.T, x: ^Prog, words: []u16, seeds: []u64, base := BASE, loc := #caller_location) {
+prog_init :: proc(t: ^testing.T, x: ^Prog, words: []u16, seeds: []u64, base := BASE, cfg := avr.DEFAULT_CONFIG, loc := #caller_location) {
 	data := make([]u8, len(words) * 2)
 	for w, i in words {
 		data[2 * i] = u8(w)
 		data[2 * i + 1] = u8(w >> 8)
 	}
-	fixture_init_bytes(&x.f, data, base)
+	fixture_init_bytes(&x.f, data, base, cfg)
 	facts.store_init(&x.fs)
 	x.d = discover_from(t, &x.f, &x.fs, seeds, loc)
 	prog_compose(x)
@@ -115,7 +115,7 @@ expect_no_guesses :: proc(t: ^testing.T, x: ^Prog, entry: u64, jumps: []u64, loc
 @(private = "file")
 expect_none_in :: proc(t: ^testing.T, words: []u16, jumps: []u64, base := BASE, loc := #caller_location) {
 	x: Prog
-	prog_init(t, &x, words, {base}, base, loc)
+	prog_init(t, &x, words, {base}, base, loc = loc)
 	defer prog_destroy(&x)
 	expect_no_guesses(t, &x, base, jumps, loc)
 }
@@ -648,6 +648,41 @@ tail_guess_stack :: proc(t: ^testing.T) {
 	prog_init(t, &x, {NOP, 0xC001, 0xFFFF, PUSH_R28, 0xC001, 0xFFFF, POP_R28, RET}, {0x100})
 	defer prog_destroy(&x)
 	expect_guesses(t, &x, 0x100, {{0x102, 0x106}})
+}
+
+// Two `rcall .+0` push two return addresses that nothing uses, and pops release them.
+@(test)
+tail_guess_counts_stack_reserved_with_calls :: proc(t: ^testing.T) {
+	for pc_bytes in ([]u8{2, 3}) {
+		cfg := avr.DEFAULT_CONFIG
+		cfg.profile.pc_bytes = pc_bytes
+		reserved := 2 * int(pc_bytes)
+		for pops in reserved - 1 ..= reserved + 1 {
+			// 0x100  nop
+			// 0x102  rjmp 0x106
+			// 0x106  rcall 0x108
+			// 0x108  rcall 0x10a
+			// 0x10a  pop r0, `pops` times
+			//        ret
+			words := make([dynamic]u16)
+			defer delete(words)
+			append(&words, 0x0000, 0xC001, 0xFFFF, 0xD000, 0xD000)
+			for _ in 0 ..< pops do append(&words, 0x900F)
+			append(&words, 0x9508)
+			x: Prog
+			prog_init(t, &x, words[:], {0x100}, cfg = cfg)
+			defer prog_destroy(&x)
+			want: []functions.Guess = {{0x102, 0x106}}
+			expect_guesses(t, &x, 0x100, pops <= reserved ? want : {})
+			expect_guess_jumps(t, &x, 0x100, {0x106, 0x108, 0x10a})
+
+			// With a function at 0x10a, the second one is a call, and the callee pops its own
+			// return address.
+			x.entries[0x10a] = true
+			expect_guesses(t, &x, 0x100, pops <= int(pc_bytes) ? want : {})
+			expect_guess_jumps(t, &x, 0x100, {0x106, 0x108, 0x10a})
+		}
+	}
 }
 
 @(test)

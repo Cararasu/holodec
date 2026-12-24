@@ -37,11 +37,13 @@ expect_blocks_form_again :: proc(t: ^testing.T, s: ^blocks.Store, fs: ^facts.Sto
 	for start in leaders do append(&starts, start)
 	slice.sort(starts[:])
 
+	entries := make(map[u64]bool, context.temp_allocator)
+	for f in d.functions do entries[f.addr] = true
 	rs: facts.Read_Set
 	defer facts.read_set_destroy(&rs)
 	formed := 0
 	for start in starts {
-		b, ok := blocks.form_block(s, fs, &rs, start, &leaders)
+		b, ok := blocks.form_block(s, fs, &rs, start, &leaders, entries)
 		defer blocks.block_destroy(&b)
 		i, found := d.block_at[start]
 		testing.expectf(t, ok == found, "form_block(0x%x) gave a block: %v, discovery has one: %v", start, ok, found, loc = loc)
@@ -127,7 +129,7 @@ block_lists_a_repeated_call_target_once :: proc(t: ^testing.T) {
 	rs: facts.Read_Set
 	defer facts.read_set_destroy(&rs)
 	leaders: map[u64]bool
-	b, ok := blocks.form_block(&f.store, &fs, &rs, BASE, &leaders)
+	b, ok := blocks.form_block(&f.store, &fs, &rs, BASE, &leaders, nil)
 	defer blocks.block_destroy(&b)
 	testing.expect(t, ok, "no block")
 	testing.expectf(t, slice.equal(b.call_targets[:], []u64{0x108, 0x102}), "call targets %v", b.call_targets)
@@ -173,7 +175,7 @@ block_unresolved_tells_jump_from_call :: proc(t: ^testing.T) {
 		rs: facts.Read_Set
 		defer facts.read_set_destroy(&rs)
 		leaders: map[u64]bool
-		b, ok := blocks.form_block(&f.store, &fs, &rs, BASE, &leaders)
+		b, ok := blocks.form_block(&f.store, &fs, &rs, BASE, &leaders, nil)
 		defer blocks.block_destroy(&b)
 		testing.expectf(t, ok, "case %d: no block", i)
 		testing.expectf(t, b.unresolved == c.want, "case %d: unresolved %v, want %v", i, b.unresolved, c.want)
@@ -263,7 +265,7 @@ flow_in_assumed_no_return_wins_without_reading :: proc(t: ^testing.T) {
 		if !testing.expectf(t, lifted, "%s: could not lift the call", c.name) do continue
 		rs: facts.Read_Set
 		defer facts.read_set_destroy(&rs)
-		flow, _, _ := blocks.flow_in(&f.store, &fs, &rs, idx, assumed)
+		flow, _, _ := blocks.flow_in(&f.store, &fs, &rs, idx, nil, assumed)
 		edges := []blocks.Edge{{.Call_Return, 0x102}}
 		if !c.returns do edges = {}
 		testing.expectf(t, slice.equal(flow.edges[:flow.n_edges], edges), "%s: flow_in edges %v, want %v", c.name, flow.edges[:flow.n_edges], edges)
@@ -272,7 +274,7 @@ flow_in_assumed_no_return_wins_without_reading :: proc(t: ^testing.T) {
 		block_rs: facts.Read_Set
 		defer facts.read_set_destroy(&block_rs)
 		leaders: map[u64]bool
-		b, ok := blocks.form_block(&f.store, &fs, &block_rs, BASE, &leaders, assumed)
+		b, ok := blocks.form_block(&f.store, &fs, &block_rs, BASE, &leaders, nil, assumed)
 		defer blocks.block_destroy(&b)
 		testing.expectf(t, ok, "%s: no block", c.name)
 		testing.expectf(t, slice.equal(b.edges[:], edges), "%s: form_block edges %v, want %v", c.name, b.edges, edges)

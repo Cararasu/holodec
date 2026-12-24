@@ -598,3 +598,87 @@ function_assumed_no_return_is_never_read :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// `rcall .+0` is a call only while the next address is an entry for another reason. The entry
+// set is no fact read, so the address has to be in `jumps` in both cases.
+@(test)
+function_call_to_next_instruction :: proc(t: ^testing.T) {
+	expect_n_edges :: proc(t: ^testing.T, g: ^Prog, want: int, loc := #caller_location) {
+		graph := functions.graph_build(&g.p)
+		defer functions.graph_destroy(&graph)
+		testing.expect_value(t, len(graph.edges), want, loc = loc)
+	}
+	{
+		// 0x100  rcall 0x102
+		// 0x102  nop
+		// 0x104  ret
+		g: Prog
+		prog_init(t, &g, {0xD000, 0x0000, 0x9508}, {0x100})
+		defer prog_destroy(&g)
+		recompose(&g)
+		expect_functions(t, &g, {0x100})
+		a := expect_function(t, &g, 0x100, {0x100, 0x102, 0x104})
+		expect_calls(t, a, {})
+		expect_jumps(t, a, {0x102})
+		expect_starts(t, a, {0x100})
+		testing.expect_value(t, len(a.reads.points), 0)
+		expect_n_edges(t, &g, 0)
+
+		add_entry(t, &g, 0x102, .Heuristic, true)
+		recompose(&g)
+		expect_functions(t, &g, {0x100, 0x102})
+		a = expect_function(t, &g, 0x100, {0x100, 0x102, 0x104})
+		expect_calls(t, a, {{0x100, 0x102, false}})
+		expect_jumps(t, a, {0x102})
+		expect_starts(t, a, {0x100, 0x102})
+		expect_n_edges(t, &g, 1)
+
+		add_no_return(t, &g, 0x102)
+		testing.expect(t, facts.is_stale(&g.fs, &a.reads))
+		recompose(&g)
+		a = expect_function(t, &g, 0x100, {0x100})
+		expect_calls(t, a, {{0x100, 0x102, false}})
+		expect_jumps(t, a, {0x102})
+		testing.expect(t, !a.returns)
+	}
+	{
+		// The next instruction is a branch target, so a block starts there, but no function.
+		// 0x100  brne 0x104
+		// 0x102  rcall 0x104
+		// 0x104  ret
+		g: Prog
+		prog_init(t, &g, {0xF409, 0xD000, 0x9508}, {0x100})
+		defer prog_destroy(&g)
+		recompose(&g)
+		a := expect_function(t, &g, 0x100, {0x100, 0x102, 0x104})
+		expect_calls(t, a, {})
+		expect_starts(t, a, {0x100, 0x102, 0x104})
+		b := a.blocks[a.block_at[0x102]]
+		testing.expect_value(t, b.call, nil)
+		testing.expectf(t, slice.equal(b.edges[:], []blocks.Edge{{.Fallthrough, 0x104}}), "edges %v", b.edges)
+	}
+	{
+		// The next instruction is the function's own entry: that is recursion.
+		// 0x100  rcall 0x102
+		// 0x102  rjmp 0x100   (the entry)
+		g: Prog
+		prog_init(t, &g, {0xD000, 0xCFFE}, {0x102})
+		defer prog_destroy(&g)
+		recompose(&g)
+		a := expect_function(t, &g, 0x102, {0x100, 0x102})
+		expect_calls(t, a, {{0x100, 0x102, false}})
+		expect_jumps(t, a, {0x100, 0x102})
+	}
+	{
+		// Nothing is behind it.
+		g: Prog
+		prog_init(t, &g, {0xD000}, {0x100})
+		defer prog_destroy(&g)
+		recompose(&g)
+		expect_functions(t, &g, {0x100})
+		a := expect_function(t, &g, 0x100, {0x100})
+		expect_calls(t, a, {})
+		testing.expect(t, a.unknown_exit)
+		testing.expect(t, a.blocks[0].lift_failed)
+	}
+}

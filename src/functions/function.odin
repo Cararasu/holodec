@@ -25,10 +25,10 @@ Function :: struct {
 	block_at:     map[u64]int,
 	instrs:       [dynamic]u32,  // member instructions (store indices), sorted by address
 	calls:        [dynamic]Call, // sorted by (site, target, tail), unique
-	// Every Jump target seen, sorted and unique: constant ones and those from Jump_Targets
-	// facts, followed or not. Whether a jump is a tail call depends on its target being an
-	// entry, for both kinds alike, so the function is out of date when that changes for any
-	// address in here. The read set cannot tell: `entries` is not a fact.
+	// Every address whose being an entry decides something, sorted and unique: all Jump targets,
+	// constant or from Jump_Targets facts, followed or not (is the jump a tail call?), and the
+	// targets of constant calls to the next instruction (is it a call?). The function is out of
+	// date when that changes for any of them. The read set cannot tell: `entries` is not a fact.
 	jumps:        [dynamic]u64,
 	returns:      bool,           // a member instruction returns (ret, reti)
 	// Control can go somewhere unknown: a computed jump or branch that facts do not fully
@@ -54,7 +54,9 @@ function_destroy :: proc(f: ^Function) {
 // The function at `entry`. The keys of `entries` are the known function entries. The result
 // depends only on the lifted instructions, on the facts recorded in `rs`, on `assumed`, and
 // on which of f.jumps are in `entries`.
-// - Calls are recorded in f.calls and not followed.
+// - Calls are recorded in f.calls and not followed. A constant call to the next instruction is
+//   one only if that is a known entry, also if it is `entry`; else it is straight-line code (see
+//   blocks.flow_in).
 // - A jump to a known entry other than `entry` is a tail call: recorded, not followed. A jump
 //   to `entry` itself is a loop.
 // - Everything else is followed, also a branch, skip or fall-through into another entry.
@@ -83,7 +85,7 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 	for addr in leaders do append(&starts, addr)
 	slice.sort(starts[:])
 	for start in starts {
-		b, ok := blocks.form_block(s, fs, rs, start, &leaders, assumed, allocator)
+		b, ok := blocks.form_block(s, fs, rs, start, &leaders, entries, assumed, allocator)
 		if !ok do continue
 		f.block_at[start] = len(f.blocks)
 		append(&f.blocks, b)
@@ -120,7 +122,8 @@ walk :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bo
 			continue
 		}
 		append(&f.instrs, idx)
-		flow, jumps, calls := blocks.flow_in(s, fs, rs, idx, assumed)
+		flow, jumps, calls := blocks.flow_in(s, fs, rs, idx, entries, assumed)
+		if flow.calls_next do append(&f.jumps, addr + u64(s.instrs[idx].size))
 		if flow.is_return do f.returns = true
 		if flow.unresolved & {.Jump, .Branch} != {} do f.unknown_exit = true
 		// An empty list, even a complete one, says nothing about where the jump goes.

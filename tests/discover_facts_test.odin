@@ -1,5 +1,6 @@
 package tests
 
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "../src/avr"
@@ -664,4 +665,213 @@ discovery_records_no_return_reads_of_call_targets :: proc(t: ^testing.T) {
 	d = blocks.discover_facts(&s.f.store, &s.fs)
 	testing.expect(t, !has_edge(d.blocks[d.block_at[0x100]], .Call_Return))
 	expect_blocks(t, &d, {0x100, 0x104, 0x106}, {0x102})
+}
+
+// --- a constant call to the next instruction ---------------------------------------------
+
+@(private = "file")
+RCALL_NEXT :: 0xD000 // rcall .+0
+
+@(private = "file")
+expect_call :: proc(t: ^testing.T, d: ^blocks.Discovery, start: u64, call: Maybe(u64), edges: []blocks.Edge, loc := #caller_location) {
+	i, ok := d.block_at[start]
+	if !testing.expectf(t, ok, "no block at 0x%x", start, loc = loc) do return
+	b := &d.blocks[i]
+	testing.expect_value(t, b.call, call, loc = loc)
+	testing.expectf(t, slice.equal(b.edges[:], edges), "block 0x%x: edges %v, want %v", start, b.edges, edges, loc = loc)
+}
+
+// a16_add_sub of the corpus (arith16-O0, atmega328p) without its body: avr-gcc reserves four
+// bytes of stack with two calls to the next instruction.
+@(test)
+discovery_call_to_next_instruction_is_straight_line_code :: proc(t: ^testing.T) {
+	words := [?]u16{
+		0x93CF, 0x93DF,                 // 0xa6  push r28; push r29
+		RCALL_NEXT, RCALL_NEXT,         // 0xaa
+		0xB7CD, 0xB7DE,                 // 0xae  in r28, SPL; in r29, SPH
+		0x900F, 0x900F, 0x900F, 0x900F, // 0xb2  pop r0, four times
+		0x91DF, 0x91CF, 0x9508,         // 0xba  pop r29; pop r28; ret
+	}
+	data := make([]u8, len(words) * 2)
+	for w, i in words {
+		data[2 * i] = u8(w)
+		data[2 * i + 1] = u8(w >> 8)
+	}
+	s: Setup
+	fixture_init_bytes(&s.f, data, 0xa6)
+	facts.store_init(&s.fs)
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0xa6, .Binary_Metadata)
+	// Nothing asks whether 0xac returns, as it is no function.
+	facts.add(&s.fs, facts.make_key(.No_Return, facts.function(0xac)), facts.No_Return_Info{no_return = true}, .Proven, producer = facts.new_producer(&s.fs))
+	d := blocks.discover_facts(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+
+	testing.expect_value(t, len(d.functions), 1)
+	testing.expect_value(t, len(d.reads.points), 0)
+	if !testing.expect_value(t, len(d.blocks), 1) do return
+	expect_call(t, &d, 0xa6, nil, {})
+	testing.expect_value(t, len(d.blocks[0].instrs), len(words))
+	testing.expect(t, d.blocks[0].is_return)
+}
+
+// The target is also called from elsewhere, so both calls are calls, whichever is seen first.
+@(test)
+discovery_call_to_next_instruction_that_is_called_elsewhere :: proc(t: ^testing.T) {
+	Case :: struct {
+		words: []u16,
+		seeds: []u64,
+		next:  u64, // the call to the next instruction
+		other: u64, // the other call to the same target
+	}
+	for c in ([]Case{
+		// Discovery starts at the highest seed: here with the other call ...
+		//   0x100  rcall 0x102; 0x102  ret; 0x104  rcall 0x102; 0x106  ret
+		{{RCALL_NEXT, 0x9508, 0xDFFE, 0x9508}, {0x100, 0x104}, 0x100, 0x104},
+		// ... and here with the call to the next instruction.
+		//   0x100  rcall 0x106; 0x102  ret; 0x104  rcall 0x106; 0x106  ret
+		{{0xD002, 0x9508, RCALL_NEXT, 0x9508}, {0x100, 0x104}, 0x104, 0x100},
+		// The other call is only reached through the target.
+		//   0x100  rcall 0x102; 0x102  nop; 0x104  rcall 0x102; 0x106  ret
+		{{RCALL_NEXT, 0x0000, 0xDFFE, 0x9508}, {0x100}, 0x100, 0x104},
+	}) {
+		s: Setup
+		setup_words(&s, c.words)
+		defer teardown(&s)
+		for addr in c.seeds do add_entry(t, &s.fs, addr, .Binary_Metadata)
+		target := c.next + 2
+		{
+			d := blocks.discover_facts(&s.f.store, &s.fs)
+			defer blocks.discovery_destroy(&d)
+			start, ok := function_at(&d, target)
+			testing.expect(t, ok)
+			testing.expect_value(t, start, blocks.Function_Start{addr = target, call_target = true})
+			testing.expect_value(t, len(d.functions), len(c.seeds) + 1)
+			expect_call(t, &d, c.next, target, {{.Call_Return, target}})
+		}
+
+		// As for any call: the No_Return fact was looked up, and it cuts the edge.
+		before := blocks.discover_facts(&s.f.store, &s.fs)
+		defer blocks.discovery_destroy(&before)
+		facts.add(&s.fs, facts.make_key(.No_Return, facts.function(target)), facts.No_Return_Info{no_return = true}, .Proven, producer = facts.new_producer(&s.fs))
+		testing.expect(t, facts.is_stale(&s.fs, &before.reads))
+		d := blocks.discover_facts(&s.f.store, &s.fs)
+		defer blocks.discovery_destroy(&d)
+		expect_call(t, &d, c.next, target, {})
+		testing.expect(t, target in d.block_at)
+	}
+}
+
+// Which facts make a call to the next instruction a call. The call itself is never listed as a
+// reason: if it were, a guessed entry would seem to be known without the guess.
+@(test)
+discovery_call_to_next_instruction_that_is_a_seed :: proc(t: ^testing.T) {
+	// 0x100  rcall 0x102
+	// 0x102  ret
+	Case :: struct {
+		name:      string,
+		entry:     Maybe(facts.Source), // says that 0x102 is an entry
+		no_return: bool,                // User No_Return fact on 0x102
+		denied:    bool,                // User "not an entry" on 0x102
+		is_call:   bool,
+	}
+	for c in ([]Case{
+		{"nothing", nil, false, false, false},
+		{"symbol", .Binary_Metadata, false, false, true},
+		{"guess", .Heuristic, false, false, true},
+		{"denied guess", .Heuristic, false, true, false},
+		{"No_Return", nil, true, false, true},
+		{"denied No_Return", nil, true, true, false},
+	}) {
+		s: Setup
+		setup_words(&s, {RCALL_NEXT, 0x9508})
+		defer teardown(&s)
+		add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+		want := blocks.Function_Start{addr = 0x102}
+		if source, ok := c.entry.?; ok do want.fact = add_entry(t, &s.fs, 0x102, source)
+		if c.no_return do want.no_return_fact = add_no_return(t, &s.fs, 0x102)
+		if c.denied do add_entry(t, &s.fs, 0x102, .User, is_entry = false)
+		d := blocks.discover_facts(&s.f.store, &s.fs)
+		defer blocks.discovery_destroy(&d)
+
+		start, ok := function_at(&d, 0x102)
+		testing.expectf(t, ok == c.is_call, "%s: 0x102 is a function: %v", c.name, ok)
+		if !c.is_call {
+			testing.expectf(t, len(d.blocks) == 1, "%s: %d blocks", c.name, len(d.blocks))
+			expect_call(t, &d, 0x100, nil, {})
+			continue
+		}
+		testing.expectf(t, start == want, "%s: %v, want %v", c.name, start, want)
+		edges: []blocks.Edge = {{.Call_Return, 0x102}}
+		expect_call(t, &d, 0x100, 0x102, c.no_return ? {} : edges)
+	}
+}
+
+// Only a constant call can be meant to reserve stack. A listed target of a computed one was
+// named as a function by somebody.
+@(test)
+discovery_computed_call_to_next_instruction_stays_a_call :: proc(t: ^testing.T) {
+	s: Setup
+	setup_words(&s, {0x9509, 0x9508}) // icall; ret
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	set_targets(t, &s.fs, .Call_Target, 0x100, {0x102}, complete = true)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+	start, ok := function_at(&d, 0x102)
+	testing.expect(t, ok && start.call_target)
+	expect_call(t, &d, 0x100, nil, {{.Call_Return, 0x102}})
+	testing.expect(t, slice.equal(d.blocks[d.block_at[0x100]].call_targets[:], []u64{0x102}))
+}
+
+// The next instruction starts a block of its own because of the branch, but it is no function.
+@(test)
+discovery_call_to_next_instruction_that_is_a_leader :: proc(t: ^testing.T) {
+	// 0x100  brne 0x104
+	// 0x102  rcall 0x104
+	// 0x104  ret
+	s: Setup
+	setup_words(&s, {0xF409, RCALL_NEXT, 0x9508})
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+	testing.expect_value(t, len(d.functions), 1)
+	testing.expect_value(t, len(d.blocks), 3)
+	expect_call(t, &d, 0x102, nil, {{.Fallthrough, 0x104}})
+}
+
+@(test)
+discovery_call_to_next_instruction_at_the_end :: proc(t: ^testing.T) {
+	{
+		// 0x100  nop
+		// 0x102  rcall 0x104   (nothing is there)
+		s: Setup
+		setup_words(&s, {0x0000, RCALL_NEXT})
+		defer teardown(&s)
+		add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+		d := blocks.discover_facts(&s.f.store, &s.fs)
+		defer blocks.discovery_destroy(&d)
+		testing.expect_value(t, len(d.functions), 1)
+		testing.expectf(t, slice.equal(d.failed[:], []u64{0x104}), "failed %x", d.failed)
+		if !testing.expect_value(t, len(d.blocks), 1) do return
+		expect_call(t, &d, 0x100, nil, {})
+		testing.expect(t, d.blocks[0].lift_failed)
+	}
+	// In the last word of flash the target wraps to 0 and the return address does not (see
+	// avr.code_wrap), so this is a call to 0.
+	p, ok := avr.find_profile("attiny85")
+	if !testing.expect(t, ok, "attiny85 profile missing") do return
+	data := make([]u8, 2)
+	data[1] = u8(RCALL_NEXT >> 8)
+	s: Setup
+	fixture_init_bytes(&s.f, data, 0x1FFE, avr.config_for(p))
+	facts.store_init(&s.fs)
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x1FFE, .Binary_Metadata)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+	expect_call(t, &d, 0x1FFE, 0, {{.Call_Return, 0x2000}})
+	start, found := function_at(&d, 0)
+	testing.expect(t, found && start.call_target)
 }

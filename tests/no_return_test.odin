@@ -1123,6 +1123,11 @@ walk :: proc(p: ^Random_Prog, fn: int, entries, returning: Fn_Set) -> (returns: 
 		case .Ret, .Unknown:
 			returns = true
 		case .Call:
+			// A call to the next instruction is one only if that is an entry for another reason.
+			if op.a * FN_SIZE == i + 1 && op.a not_in entries {
+				append(&work, i + 1)
+				break
+			}
 			called += {op.a}
 			if op.a in returning do append(&work, i + 1)
 		case .Call_Any:

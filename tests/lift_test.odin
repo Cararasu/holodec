@@ -2,6 +2,7 @@ package tests
 
 import "core:testing"
 import "../src/avr"
+import "../src/blocks"
 import "../src/ir"
 
 // Every possible first word: decode it, lift it, and check the IR is well-formed.
@@ -238,6 +239,27 @@ call_and_return :: proc(t: ^testing.T) {
 	poke(&g, 0x0402, 0x34)
 	testing.expect_value(t, step(t, &g), 0x2468)
 	testing.expect_value(t, get_sp(&g), 0x0402)
+}
+
+// `rcall .+0` is straight-line code for discovery, but it still pushes its return address.
+@(test)
+call_to_next_instruction_reserves_stack :: proc(t: ^testing.T) {
+	for pc_bytes in ([]u8{2, 3}) {
+		f: Fixture
+		cfg := avr.DEFAULT_CONFIG
+		cfg.profile.pc_bytes = pc_bytes
+		fixture_init(&f, {0xD000, 0xD000, 0x9508}, cfg)
+		defer fixture_destroy(&f)
+		set_sp(&f, 0x0400)
+		testing.expect_value(t, step(t, &f, BASE), 0x102)
+		testing.expect_value(t, get_sp(&f), 0x0400 - u64(pc_bytes))
+		testing.expect_value(t, peek(&f, 0x0400), 0x81) // 0x102 as a word address, low byte first
+		end, steps, result := blocks.run(&f.store, &f.m, 0x102, 0x104, 10)
+		testing.expect_value(t, result, blocks.Run_Result.Reached_Stop)
+		testing.expect_value(t, end, 0x104)
+		testing.expect_value(t, steps, 1)
+		testing.expect_value(t, get_sp(&f), 0x0400 - 2 * u64(pc_bytes))
+	}
 }
 
 @(test)

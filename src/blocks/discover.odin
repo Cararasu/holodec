@@ -34,6 +34,7 @@ Flow :: struct {
 	computed:   bit_set[Computed], // ops whose target is computed
 	unresolved: bit_set[Computed], // flow_of: computed; flow_in: minus those the facts fully resolve
 	is_return:  bool,
+	calls_next: bool,              // a constant call to the instruction after it, see flow_in
 	terminates: bool,              // ends a basic block
 }
 
@@ -74,6 +75,7 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 		}
 	}
 	f.unresolved = f.computed
+	if target, has := f.call.?; has && !has_branch do f.calls_next = target == next
 	if !unconditional do add(&f, has_branch ? .Not_Taken : .Fallthrough, next)
 	return
 }
@@ -103,7 +105,10 @@ Function_Start :: struct {
 	addr:           u64,
 	fact:           facts.Fact_Id, // the winning Function_Entry fact, if it says "is an entry"; else 0
 	no_return_fact: facts.Fact_Id, // the User No_Return fact that names it, or 0
-	call_target:    bool,          // target of a reachable call: constant, or from a Call_Target fact
+	// Target of a reachable call: constant, or from a Call_Target fact. Not set by a constant call
+	// to the instruction after it: that is a call only if there is another reason here. If it
+	// counted, it would keep the entry alive when that reason goes.
+	call_target:    bool,
 }
 
 // Writes why `f` is a function, each reason as " (...)": the source of its Function_Entry
@@ -145,14 +150,17 @@ discovery_destroy :: proc(d: ^Discovery) {
 // Recursive traversal from the Function_Entry facts that say "is an entry" and the User
 // No_Return facts, following the control flow found in the lifted IR and the targets that
 // Jump_Targets and Call_Target facts give for computed jumps and calls (see flow_in). A call
-// that cannot return by the No_Return facts gets no Call_Return edge. Every fact consulted is
-// recorded in d.reads (never peeked at), so facts.is_stale(fs, &d.reads) tells exactly when to
-// rerun.
+// that cannot return by the No_Return facts gets no Call_Return edge. A constant call to the
+// next instruction makes no function, and is a call at all only if something else makes its
+// target one (see flow_in). Every fact consulted is recorded in d.reads (never peeked at), so
+// facts.is_stale(fs, &d.reads) tells exactly when to rerun.
 //
 // A User No_Return fact, whatever it says, names its address a function, unless the user also
 // says that it is not an entry. Otherwise the fact would count only while something else makes
 // the address an entry, and that can depend on No_Return facts again. Facts derived by an
 // analysis do not name entries: they are about functions that are already known.
+//
+// Scratch goes to context.temp_allocator and is not freed here: the caller frees it.
 discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocator) -> (d: Discovery) {
 	d.blocks = make([dynamic]Block, allocator)
 	d.block_at = make(map[u64]int, allocator)
@@ -200,7 +208,9 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 			continue
 		}
 		append(&reached, idx)
-		f, jumps, calls := flow_in(s, fs, &d.reads, idx)
+		// Not all entries are known yet, so no call to the next instruction is a call here (nil).
+		// What is reached is the same either way: the next instruction, also if it never returns.
+		f, jumps, calls := flow_in(s, fs, &d.reads, idx, nil)
 		if target, has := f.call.?; has {
 			add_call_target(&d, &function_at, target)
 			leaders[target] = true
@@ -223,12 +233,17 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 		}
 	}
 
+	// Now all entries are known, each for a reason other than a call to the next instruction, so
+	// the order of seeds and traversal does not matter for those calls either.
+	entries := make(map[u64]bool, context.temp_allocator)
+	for f in d.functions do entries[f.addr] = true
+
 	starts := make([dynamic]u64, context.temp_allocator)
 	for addr in leaders do append(&starts, addr)
 	slice.sort(starts[:])
 
 	for start in starts {
-		blk, ok := form_block(s, fs, &d.reads, start, &leaders, allocator = allocator)
+		blk, ok := form_block(s, fs, &d.reads, start, &leaders, entries, allocator = allocator)
 		if !ok do continue
 		d.block_at[start] = len(d.blocks)
 		append(&d.blocks, blk)
@@ -267,8 +282,8 @@ add_call_target :: proc(d: ^Discovery, function_at: ^map[u64]int, target: u64) {
 // lifted. ok == false, with nothing allocated, if `start` itself cannot be lifted.
 // The caller decides what a leader is: discovery uses one set for the whole program. The set
 // must hold the targets of every control-flow edge the caller followed, or blocks overlap.
-// Facts are read through flow_in, with `assumed`, and recorded in `rs`.
-form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64, leaders: ^map[u64]bool, assumed: map[u64]bool = nil, allocator := context.allocator) -> (blk: Block, ok: bool) {
+// Facts are read through flow_in, with `entries` and `assumed`, and recorded in `rs`.
+form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64, leaders: ^map[u64]bool, entries: map[u64]bool, assumed: map[u64]bool = nil, allocator := context.allocator) -> (blk: Block, ok: bool) {
 	idx := get(s, start) or_return
 	blk = Block{
 		start        = start,
@@ -278,7 +293,7 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 	}
 	for {
 		append(&blk.instrs, idx)
-		f, jumps, calls := flow_in(s, fs, rs, idx, assumed)
+		f, jumps, calls := flow_in(s, fs, rs, idx, entries, assumed)
 		if f.terminates {
 			for e in f.edges[:f.n_edges] do append(&blk.edges, e)
 			// A fact may list a target twice; the block gets it once.
@@ -323,12 +338,23 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 //   has a winning No_Return fact, or a computed call with a complete, non-empty target list
 //   whose every target has one. The No_Return reads for such a list stop at the first
 //   target that returns, as the answer does not depend on the targets after it.
+// - A constant call to the instruction after it (f.calls_next) is a call only if that is in
+//   `entries`, the known function entries. Else it is straight-line code: no call, a
+//   Fallthrough edge, no end of a block, and no No_Return read. avr-gcc reserves stack with
+//   `rcall .+0`, where the pushed return address is never used. Such a call must not be a reason
+//   for its target to be in `entries`.
 // Facts on instructions without a computed jump or call are not read, as they cannot
 // change the result. Computed conditional branches take no targets (AVR has none).
 // `assumed` answers No_Return for the entries in it, see callee_no_return.
 // The returned slices belong to the fact store and live until store_destroy.
-flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32, assumed: map[u64]bool = nil) -> (f: Flow, jumps: []u64, calls: []u64) {
+flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32, entries: map[u64]bool, assumed: map[u64]bool = nil) -> (f: Flow, jumps: []u64, calls: []u64) {
 	f = flow_of(s, idx)
+	if f.calls_next && f.edges[0].target not_in entries {
+		f.call = nil
+		f.edges[0].kind = .Fallthrough
+		f.terminates = false
+		return
+	}
 	addr := s.instrs[idx].addr
 	if .Jump in f.computed {
 		if jt, found := facts.read(fs, rs, facts.make_key(.Jump_Targets, facts.code(addr))); found {

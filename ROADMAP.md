@@ -378,6 +378,10 @@ Start only after phase 6 works for AVR.
   bytecode.
 - **Closed-world analysis:** top-down return-value pruning is wrong whenever an indirect caller
   is missed. Keeping it as a `Heuristic` fact (shown, revocable) is the mitigation.
+- **Calls to the next instruction:** `rcall .+0` is how avr-gcc reserves stack, so such a call
+  makes no function entry. A real function that is called only from directly before it is then
+  part of its caller unless a symbol or `-entry` names it. None in the corpus (268 such calls
+  reached in 240 builds).
 - **Self-modifying code / `spm`:** out of scope; `spm` is an opaque intrinsic and the output
   should say so.
 - **simavr 1.6 as the oracle:** old (2018), but it is what Ubuntu 24.04 ships; not built from

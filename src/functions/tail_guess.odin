@@ -46,8 +46,9 @@ Guess :: struct {
 //   facts derived from `rs`.
 // - whether `entry` is in `entries`.
 // - for each address in `jumps`, whether it is in `entries` and what `open` says about it.
-//   These are the targets of all jumps in W, sorted and unique. The caller must compare them,
-//   as neither parameter is a fact read. Function.jumps is not enough: the function ends at a
+//   These are Function.jumps of W: the targets of all its jumps and of its constant calls to
+//   the next instruction, sorted and unique. The caller must compare them, as neither
+//   parameter is a fact read. The function's own list is not enough: the function ends at a
 //   guessed entry, W goes on. `jumps` is also complete if there are no guesses, as a new entry
 //   can cut off what prevents them. It is empty if the answer depends on none of them: for an
 //   `entry` that is not in `entries`, cannot be lifted, or is a stub.
@@ -214,7 +215,7 @@ releases_stack :: proc(c: ^Code, reached: ^Part, depth: []i64, work: ^[dynamic]u
 		for n in code_next(c, node) {
 			if n.kind == .Jump && n.to == 0 do continue // as in is_tail_call
 			// The callee pops the return address that the call pushed. A call to the next
-			// instruction may only reserve stack instead; missing that can only prevent a guess.
+			// instruction that is no call (blocks.flow_in) has a Fallthrough edge: its push counts.
 			d := n.kind == .Call_Return ? before : after
 			if d >= depth[n.to] do continue
 			depth[n.to] = d
@@ -320,7 +321,7 @@ code_make :: proc(s: ^blocks.Store, fs: ^facts.Store, instrs: []u32, entries: ma
 	for idx, node in instrs do c.at[s.instrs[idx].addr] = u32(node)
 	entry := s.instrs[instrs[0]].addr
 	for idx, node in instrs {
-		flow, jumps, _ := blocks.flow_in(s, fs, rs, idx)
+		flow, jumps, _ := blocks.flow_in(s, fs, rs, idx, entries)
 		for e in flow.edges[:flow.n_edges] {
 			if e.kind == .Jump && e.target != entry && e.target in entries do continue // a tail call
 			append(&c.next, Next{to = c.at[e.target], kind = e.kind})

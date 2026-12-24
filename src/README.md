@@ -135,10 +135,11 @@ The output says why each function is one, e.g.
 `function_0000:    ; entry (Binary_Metadata: reset vector) (Call_Target)`: the source and note
 of the winning `Function_Entry` fact, then `(User: No_Return fact)` if the user named the
 address with one (`-noreturn`), then `(Call_Target)` if a reachable call reaches the
-address. The first part is printed only when the winning fact says the address is an entry:
-a winning "not an entry" (`-noentry`) removes the seed, also that of a `-noreturn`, so an
-address that is still called shows only `(Call_Target)`. A block whose computed call has
-targets from a `Call_Target` fact lists them on its edge line as `call 0x....`.
+address (a constant call to its own next instruction does not count, see "Rules for layer 1").
+The first part is printed only when the winning fact says the address is an entry: a winning
+"not an entry" (`-noentry`) removes the seed, also that of a `-noreturn`, so an address that is
+still called shows only `(Call_Target)`. A block whose computed call has targets from a
+`Call_Target` fact lists them on its edge line as `call 0x....`.
 
 ## Rules for layer 1
 
@@ -159,6 +160,20 @@ targets from a `Call_Target` fact lists them on its edge line as `call 0x....`.
   is read or recorded for them. Discovery passes none. The `Store` of lifted instructions is
   never modified, so a changed fact means rerunning discovery over the cached lifted
   instructions; only newly reached addresses are lifted.
+* A **call to the next instruction** (a constant call whose target is its own address plus its
+  size; avr-gcc reserves 2 or 3 bytes of stack with `rcall .+0`) is straight-line code: no
+  function, no call, no `Call_Return` edge, no end of a block, and its target's `No_Return` is not
+  read. The lifted IR and execution stay as they are, the return address is still pushed. It is
+  an ordinary call only if the target is a function entry for another reason: a
+  `Function_Entry` fact (guesses included), a `User` `No_Return` fact, or a call from elsewhere.
+  `Function_Start.call_target` is not set by the call itself, so it never counts as a reason.
+  Discovery decides after its traversal, since the same code is reached either way; the order
+  does not matter. `flow_in` holds the rule and gets the known entries as a parameter
+  (`flow_of` only sets `calls_next`). A computed call with such a target in a `Call_Target` fact
+  stays a call. So does `rcall .+0` in the last word of flash, whose target wraps to 0.
+  **Accepted risk:** a real function that is reached only this way (`rcall f` directly before
+  `f`, and nothing else calls it) is not found without a symbol or `-entry`; its code is then
+  part of the caller.
 * An active `User` `No_Return` fact, "returns" or "does not return", names its address a function
   entry: the user calls it a function, and otherwise the fact would count only while something
   else makes the address an entry. A `User` "not an entry" fact on the address wins over that.
@@ -280,11 +295,15 @@ imports it, and it never changes a lifted instruction.
   also a branch, skip or fall-through into another entry, so **shared code** belongs to every
   function that reaches it. `owners` gives the functions of an instruction, `ranges` the byte
   ranges of a function.
+* A constant call to the next instruction is a call, with a row in `calls` and an edge in the call
+  graph, only if that instruction is a known entry; else the function goes on there (see "Rules
+  for layer 1").
 * Each function has its own blocks, formed by `blocks.form_block` from its own leaders. With
   discovery's leaders, a jump from another function into the middle of this one would change
   its blocks although nothing it read changed. Discovery's blocks are the same or smaller.
 * A function depends only on the lifted instructions, the facts in `Function.reads` (read by
-  key, never enumerated) and which of `Function.jumps` are entries. The entry set is a
+  key, never enumerated) and which of `Function.jumps` are entries: all jump targets, and the
+  targets of constant calls to the next instruction, entry or not. The entry set is a
   parameter, not a fact read, so `is_stale` does not notice a changed entry; the caller has to
   compare `jumps` with the entries. `recompose` does both and brings a `Program` up to date: it
   builds only the functions that are new or out of date and keeps the others as they are. `update`
@@ -364,15 +383,17 @@ imports it, and it never changes a lifted instruction.
 * `propose` takes the known entries without the guessed ones, so a guess cannot remove its own
   reason. It records every fact it reads, but the entries and the open functions are
   parameters, which the caller has to compare itself: for the function's entry and for every
-  jump target `propose` returns. `Function.jumps` is not enough, as the function ends at a
-  guessed entry but the search for guesses goes on in the code behind it.
+  address in the `jumps` that `propose` returns. `Function.jumps` is not enough, as the function
+  ends at a guessed entry but the search for guesses goes on in the code behind it.
 * The stack rule tells an epilogue (behind an endless loop with a single `return` in it, say)
   from a function: at some point it pops a register that the code before the jump pushed. The
   effect of an instruction is read from its lifted ops and `Architecture.stack_pointer`
-  (`stack_effect`). If the stack pointer gets any value but itself plus a constant, there is no
-  guess. So a tail-called function that sets up a frame through SP (`out SPL, r28`) is missed;
-  finding it needs the stack analysis of a later phase. An epilogue that restores nothing
-  (only `ret`) still looks like a function.
+  (`stack_effect`). A call counts as 0, because the callee pops the return address, but a call to
+  the next instruction that is straight-line code counts as the 2 or 3 bytes it pushes. If the
+  stack pointer gets any value but itself plus a constant, there is no guess. So a tail-called
+  function that sets up a frame through SP (`out SPL, r28`) is missed; finding it needs the stack
+  analysis of a later phase. An epilogue that restores nothing (only `ret`) still looks like a
+  function.
 
 ## How the semantics are checked
 
@@ -396,7 +417,7 @@ imports it, and it never changes a lifted instruction.
   `fibonacci_recursive_runs_from_elf` does the same for the 16-bit one in `fibrec.elf`.
 * `media_unit_fw_*` (`tests/perf_test.odin`): every reached address is lifted exactly once and
   a second discovery lifts nothing. Lift plus discovery of `media_unit_fw.hex` (6902
-  instructions, 906 blocks, 211 function entries) has a budget of 50 ms in an `-o:speed` build
+  instructions, 893 blocks, 198 function entries) has a budget of 50 ms in an `-o:speed` build
   (measured ~13-14 ms median; in the default build ~40 ms alone, up to ~65 ms within the
   parallel test run). In the default test run this test fails only above 2000 ms, about 30x
   that, so it does not flake on shared CI runners; the CI job `lift-budget` builds the test
