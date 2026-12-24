@@ -404,8 +404,10 @@ Start only after phase 6 works for AVR.
   fresh analysis.
 - **Contradicting facts in a long session:** while a `User` fact contradicts another
   (`-noreturn` plus `-noentry` on one address) or a no-return claim is suppressed, every update
-  after a fact change retracts all derived facts and adds them again. Retracted facts stay in
-  the store, so it keeps growing; this matters for a GUI that runs for hours.
+  after a fact change retracts all derived facts, adds them again and builds most functions
+  again. On `media_unit_fw.hex` that is 2 to 14 ms per change, depending on the function, instead
+  of 0.3 ms; at most the cost of a first analysis. The store does not keep growing:
+  `session.update` replaces it now and then.
 - **Wrong tail-call guesses:** code outside the function that only one jump reaches and that
   restores nothing (an epilogue that is only `ret`) looks like a function. All 17 guesses in the
   240 corpus builds are symbols; hand-written assembly is untested.

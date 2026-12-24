@@ -237,6 +237,65 @@ time_one_change :: proc(t: ^testing.T, x: ^Claim_Prog) {
 	}
 }
 
+// Logs what one change costs in a long session while the user contradicts himself, so that each
+// update adds all claims and guesses again: with a new fact store now and then (see session.update),
+// and with one store that only grows. Only the number of facts is checked, the times are not.
+@(test)
+media_unit_fw_long_contradiction_time :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, HANG_LIMIT)
+	// A change takes 5 times as long in the default build. The store that only grows is there for
+	// the log alone, so it gets fewer changes then.
+	EDITS :: 300 when LIFT_BUDGET_MS > 0 else 30
+	EDITS_GROWING :: 300 when LIFT_BUDGET_MS > 0 else 5
+	for grows in ([?]bool{false, true}) {
+		edits := grows ? EDITS_GROWING : EDITS
+		s, open_err := session.open({binary = transmute([]u8)string(MEDIA_UNIT_FW)})
+		defer session.error_destroy(&open_err)
+		if !testing.expect(t, s != nil, open_err.text) do return
+		defer session.close(s)
+		// The default needs more than 30 changes for a rebuild.
+		s.growth_limit = grows ? max(int) : 1000
+		CALLED :: u64(0x3270) // and it returns
+		says :: proc(t: ^testing.T, s: ^session.Session, key: facts.Key, value: facts.Value) {
+			testing.expect_value(t, session.set_fact(s, key, value, "wrong"), facts.Error.None)
+		}
+		says(t, s, no_return_key(CALLED), facts.No_Return_Info{no_return = true})
+		says(t, s, facts.make_key(.Function_Entry, facts.code(CALLED)), facts.Entry_Info{is_entry = false})
+		testing.expect_value(t, session.update(s), functions.Update_Error{})
+		fresh, instrs := len(s.fs.facts), len(s.code.instrs)
+
+		first, last, total, rebuild: time.Duration
+		rebuilds, most, per_edit, built, discoveries := 0, 0, 0, 0, 0
+		for i in 0 ..< edits {
+			says(t, s, facts.make_key(.Stack_Delta, facts.function(0)), facts.Stack_Delta_Info{delta = i64(i)}) // nobody reads it
+			before, runs_before := len(s.fs.facts), s.analysis.discoveries
+			start := time.tick_now()
+			err := session.update(s)
+			took := time.tick_since(start)
+			testing.expect_value(t, err, functions.Update_Error{})
+			total += took
+			most = max(most, len(s.fs.facts))
+			if len(s.fs.facts) < before {
+				rebuilds += 1
+				rebuild = max(rebuild, took)
+				continue
+			}
+			per_edit = max(per_edit, len(s.fs.facts) - before + 1)
+			built = max(built, len(s.analysis.built))
+			discoveries = max(discoveries, s.analysis.discoveries - runs_before)
+			if first == 0 do first = took
+			last = took
+		}
+		log.infof("media_unit_fw.hex, %d changes with contradicting facts, %s: %d facts at first, up to %d per change, at most %d; %.2f ms per change (first %.2f ms, last %.2f ms; %d functions built, %d discovery runs), %d rebuilds of up to %.2f ms",
+			edits, grows ? "one store" : "with rebuilds", fresh, per_edit, most, time.duration_milliseconds(total) / f64(edits),
+			time.duration_milliseconds(first), time.duration_milliseconds(last), built, discoveries, rebuilds, time.duration_milliseconds(rebuild))
+		testing.expect_value(t, len(s.code.instrs), instrs)
+		if grows do testing.expect_value(t, rebuilds, 0)
+		// A store over the limit is replaced by the next update, so it is over by one change at most.
+		else do testing.expectf(t, rebuilds > 0 && most <= 2 * fresh + s.growth_limit + 2 * per_edit, "%d facts after %d rebuilds", most, rebuilds)
+	}
+}
+
 // The synthetic large input: SYNTH_TILES copies of media_unit_fw's flash, built in memory.
 // Ten copies give about 69000 instructions, so a cost that grows with n^2 is 100x slower than
 // on media_unit_fw instead of 10x, which TIME_LIMIT alone cannot see.

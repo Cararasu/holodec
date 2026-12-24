@@ -110,7 +110,7 @@ Value :: union {
 	Contract_Placeholder,
 }
 
-// index + 1 in Store.facts; 0 means "no fact". Never reused within a session, not saved.
+// index + 1 in Store.facts; 0 means "no fact". Never reused within a store, not saved.
 Fact_Id :: distinct u32
 
 // What derived a fact; 0 = an input fact (loader, frontend, user).

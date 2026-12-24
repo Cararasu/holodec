@@ -17,7 +17,7 @@ import "../loader"
 
 // The listing: summary lines that start with ';', then every block after an empty line, with the
 // function it starts, its instructions and where it goes. With `show_ir` the lifted operations
-// follow each instruction.
+// follow each instruction. The "; project:" line says what open read, also after a save.
 write_listing :: proc(sb: ^strings.Builder, s: ^Session, show_ir := false) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)

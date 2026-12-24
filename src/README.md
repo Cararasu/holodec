@@ -219,7 +219,8 @@ its state; a new value is a new fact with a new id.
 `Binary_Metadata`, `Proven`, `User`. Among the active facts of enabled sources on one key the
 highest source wins; within one source the first added wins (loaders add in file order, so
 the result is deterministic). There is at most one active `User` fact per key: a new one
-retracts the old. Losing, disabled and retracted facts stay in the store, so `-facts` can say
+retracts the old. Losing, disabled and retracted facts stay in the store (a long session replaces the
+whole store now and then, see "Session library"), so `-facts` can say
 `Function_Entry 0x0004: User says not an entry (command line); overrides Heuristic entry
 (vector table)`.
 
@@ -512,6 +513,16 @@ save_err := session.save(s)  // to fw.hex.holodec.json
 * `write_listing` and `write_facts` append what the command line prints (the listing, and `-facts` with
   its empty line in front) to a `strings.Builder` of the caller. Call `update` first, also after a
   change of the facts: they print the results as they are.
+* **Long sessions.** Facts that were taken back stay in the store, and while facts contradict each
+  other every `update` adds all claims and guesses anew (see "Functions"). So when the store has
+  grown by more than `growth_limit` (4096 facts) and to more than twice its size after its first
+  update, the next `update` that has something to do starts a new one: it copies the decisions
+  (`facts.copy_decisions`), adds the entry seeds and starts a new `Analysis`, as a save and reopen
+  would. Results and errors are the same, and nothing is lifted again. One exception: if two
+  functions guess the same entry, the reason in the listing can change to the one a reopen gives
+  (the fact added first wins, see "Functions"). And the user facts that were replaced or taken back
+  are gone from `-facts`, all ids and pointers into the store are invalid, `analysis.built` has
+  every function, and the counters of the analysis start from zero.
 * Ownership: `open` returns a pointer, as a session holds pointers into itself. Everything in it
   belongs to it and uses the allocator given to `open`, except for the texts and lists inside facts:
   they are in the fact store's own arena, with pages from the system. `close` frees both. The caller

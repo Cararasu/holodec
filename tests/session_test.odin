@@ -543,6 +543,225 @@ session_save_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, err.text, "build/session_no_such_folder/state.json: facts[0]: cannot encode JSON (field note)")
 }
 
+// The i-th change of a long session with INETSEC. Changes that reach far and ones that nobody reads,
+// and all kinds of decisions. A later one often takes an earlier one back.
+@(private = "file")
+long_session_edit :: proc(s: ^session.Session, i: int) -> facts.Error {
+	round := i / 8
+	note := fmt.tprintf("edit %d", i)
+	called := [?]u64{0x754, 0x2c8, 0x288, 0x5be, 0xc34}
+	callee := no_return_key(called[round % len(called)])
+	vector := entry_key(0x54 + 4 * u64(round % 5))
+	unread := facts.make_key(.Stack_Delta, facts.function(0x144))
+	switch i % 8 {
+	case 0: return session.set_fact(s, callee, facts.No_Return_Info{no_return = round % 2 == 0}, note)
+	case 1: return session.set_fact(s, unread, facts.Stack_Delta_Info{delta = i64(i)}, note)
+	case 2: return session.set_fact_enabled(s, vector, .Heuristic, round % 3 == 0)
+	case 3: return session.set_fact(s, entry_key(0xd0 + 2 * u64(round % 4)), facts.Entry_Info{is_entry = true, name = note}, note)
+	case 4: return session.set_fact_enabled(s, callee, .User, false)
+	case 5: session.set_source_enabled(s, .Heuristic, round % 4 != 1)
+	case 6: return session.set_fact_enabled(s, no_return_key(0x10), .Proven, round % 5 != 2)
+	case 7: if round % 3 != 0 do return session.remove_fact(s, callee)
+	}
+	return .None
+}
+
+// With facts that contradict each other, every update adds all claims and guesses anew. The store
+// must not keep them all, and nobody may notice when it is replaced: the session is always what a
+// save and reopen would give.
+@(test)
+session_long_contradiction_stays_small :: proc(t: ^testing.T) {
+	Case :: struct {
+		name:         string,
+		binary:       []u8,
+		contradicted: u64, // called, returns, "is no entry and does not return"
+		edits:        int,
+		edit:         proc(s: ^session.Session, i: int) -> facts.Error,
+		growth_limit: int,
+		max_facts:    int, // reached are 142 and 21, without rebuilds 2710 and 363; a fresh store has 57 and 9
+		outcome:      functions.Update_Error_Kind,
+	}
+	// 0x00  main: rcall X
+	// 0x02        rcall T
+	// 0x04        ret
+	// 0x06  X:    rjmp A
+	// 0x08  A:    rjmp T
+	// 0x0a  T:    ret
+	// No set of claims agrees with the facts about T, see rebuild_after_a_contradiction.
+	no_answer := make_hex({0xD002, 0xD003, 0x9508, 0xC000, 0xC000, 0x9508})
+	cases := [?]Case{
+		{"inetsec", INETSEC, 0x144, 200, long_session_edit, 64, 180, .None},
+		{"no answer", no_answer, 0xa, 60, proc(s: ^session.Session, i: int) -> facts.Error {
+			return session.set_fact(s, entry_key(0x8), ENTRY, fmt.tprintf("edit %d", i))
+		}, 8, 30, .Not_Converged},
+	}
+	for c in cases {
+		state := "build/session_long_contradiction.json"
+		os.remove(state)
+		defer os.remove(state)
+		s := open_ok(t, {binary = c.binary, state_path = state})
+		if s == nil do return
+		defer session.close(s)
+		s.growth_limit = c.growth_limit
+		testing.expect_value(t, session.set_fact(s, no_return_key(c.contradicted), NO_RETURN, "wrong"), facts.Error.None)
+		testing.expect_value(t, session.set_fact(s, entry_key(c.contradicted), NOT_AN_ENTRY, "wrong"), facts.Error.None)
+
+		rebuilds, most := 0, 0
+		for i in 0 ..< c.edits {
+			testing.expectf(t, c.edit(s, i) == .None, "%s: edit %d is refused", c.name, i)
+			no_error(t, session.save(s)) // before update, which could lose a decision
+			before := len(s.fs.facts)
+			err := session.update(s)
+			rebuilt := len(s.fs.facts) < before
+			if rebuilt do rebuilds += 1
+			most = max(most, len(s.fs.facts))
+
+			// Without a change update does nothing, also when the store is large enough for a rebuild.
+			n, generation := len(s.fs.facts), s.fs.generation
+			blocks_before := raw_data(s.analysis.discovery.blocks)
+			testing.expect_value(t, session.update(s), err)
+			testing.expect_value(t, len(s.analysis.built), 0)
+			testing.expect(t, len(s.fs.facts) == n && s.fs.generation == generation, "an update without a change has changed facts")
+			testing.expect(t, raw_data(s.analysis.discovery.blocks) == blocks_before, "an update without a change has made new results")
+
+			if i % 20 != 19 && !rebuilt do continue
+			fresh := open_ok(t, {binary = c.binary, state_path = state, state_must_exist = true})
+			if fresh == nil do return
+			defer session.close(fresh)
+			testing.expect_value(t, session.update(fresh), err)
+			testing.expect_value(t, err.kind, c.outcome)
+			what := fmt.tprintf("%s, edit %d: ", c.name, i)
+			expect_same_text(t, results_text(s), results_text(fresh), fmt.tprint(what, "results", sep = ""))
+			expect_same_text(t, winners_text(s), winners_text(fresh), fmt.tprint(what, "winning facts", sep = ""))
+			// Right after a rebuild there is no history either.
+			if rebuilt do expect_same_text(t, facts_text(s), facts_text(fresh), fmt.tprint(what, "facts", sep = ""))
+		}
+		testing.expectf(t, most <= c.max_facts, "%s: up to %d facts, want at most %d", c.name, most, c.max_facts)
+		testing.expectf(t, rebuilds >= 5, "%s: only %d rebuilds, so this tests little", c.name, rebuilds)
+	}
+}
+
+// Replaces a fact that nobody reads until update has to start a new store. Returns whether it did.
+@(private = "file")
+force_rebuild :: proc(t: ^testing.T, s: ^session.Session, loc := #caller_location) -> bool {
+	s.growth_limit = 0
+	fresh, counted := s.fresh_facts.?
+	testing.expect(t, counted, "no update yet", loc = loc)
+	key := facts.make_key(.Stack_Delta, facts.function(0))
+	for len(s.fs.facts) <= 2 * fresh {
+		testing.expect_value(t, session.set_fact(s, key, facts.Stack_Delta_Info{}, "unread"), facts.Error.None, loc = loc)
+	}
+	before := len(s.fs.facts)
+	update_ok(t, s, loc)
+	return testing.expect(t, len(s.fs.facts) < before, "the store was not replaced", loc = loc)
+}
+
+@(test)
+session_rebuild_lifts_nothing :: proc(t: ^testing.T) {
+	UNREACHED :: u64(0x1cc) // code that is found only with an entry there
+	for options in ([?]session.Options{{}, {.No_Default_Entry}}) {
+		s := open_ok(t, {binary = INETSEC, options = options})
+		if s == nil do return
+		defer session.close(s)
+		update_ok(t, s)
+		// An entry for a while, so that the block store has more than the results need. A new block
+		// store would not.
+		needed := len(s.code.instrs)
+		testing.expect_value(t, session.set_fact(s, entry_key(UNREACHED), ENTRY), facts.Error.None)
+		update_ok(t, s)
+		testing.expect_value(t, session.remove_fact(s, entry_key(UNREACHED)), facts.Error.None)
+		update_ok(t, s)
+		testing.expect(t, len(s.code.instrs) > needed, "the extra entry lifted nothing")
+		results := results_text(s)
+		has_reset :: proc(s: ^session.Session) -> bool {
+			for f in s.fs.facts do if f.note == "reset vector" do return true
+			return false
+		}
+		instrs, ops := len(s.code.instrs), len(s.code.ops)
+		if !force_rebuild(t, s) do return
+
+		testing.expect_value(t, len(s.code.instrs), instrs)
+		testing.expect_value(t, len(s.code.ops), ops)
+		expect_same_text(t, results_text(s), results, "results")
+		// The analysis is a new one, and the options of the session still hold.
+		testing.expect_value(t, len(s.analysis.built), len(s.analysis.fns.list))
+		testing.expect_value(t, s.options, options)
+		testing.expect_value(t, has_reset(s), .No_Default_Entry not_in options)
+	}
+}
+
+// If the new store cannot be made, the session goes on with the old one. No proc can bring that
+// about, so this puts a fact into the store that the store itself would refuse. The fact before it
+// is copied first, so there is a half-built store to free: if it is not, the test runner reports a
+// leak.
+@(test)
+session_failed_rebuild_keeps_the_session :: proc(t: ^testing.T) {
+	s := open_ok(t, {binary = INETSEC})
+	if s == nil do return
+	defer session.close(s)
+	unread := facts.make_key(.Stack_Delta, facts.function(0)) // sorts before the refused key
+	testing.expect_value(t, session.set_fact(s, unread, facts.Stack_Delta_Info{}, "unread"), facts.Error.None)
+	update_ok(t, s)
+	results := results_text(s)
+	key := facts.make_key(.Call_Contract, facts.function(0))
+	append(&s.fs.facts, facts.Fact{id = facts.Fact_Id(len(s.fs.facts) + 1), key = key, source = .User})
+	s.growth_limit = 0
+	more := 2 * len(s.fs.facts) // the loop evaluates its bound again each time
+	for _ in 0 ..= more {
+		testing.expect_value(t, session.set_fact(s, no_return_key(0x144), NO_RETURN, "for a while"), facts.Error.None)
+	}
+	testing.expect_value(t, session.remove_fact(s, no_return_key(0x144)), facts.Error.None)
+	n := len(s.fs.facts)
+	update_ok(t, s)
+	testing.expect(t, len(s.fs.facts) >= n, "the store was replaced")
+	expect_same_text(t, results_text(s), results, "results")
+}
+
+// A rebuild costs about as much as a first analysis. A program with more facts than the limit must
+// not pay that for every few small changes.
+@(test)
+session_large_fresh_store_is_not_rebuilt_all_the_time :: proc(t: ^testing.T) {
+	s := open_ok(t, {binary = INETSEC})
+	if s == nil do return
+	defer session.close(s)
+	s.growth_limit = 1
+	update_ok(t, s)
+	fresh := len(s.fs.facts)
+	key := facts.make_key(.Stack_Delta, facts.function(0))
+	rebuilds := 0
+	for i in 0 ..< 4 * fresh {
+		testing.expect_value(t, session.set_fact(s, key, facts.Stack_Delta_Info{delta = i64(i)}, "unread"), facts.Error.None)
+		before := len(s.fs.facts)
+		update_ok(t, s)
+		if len(s.fs.facts) < before do rebuilds += 1
+	}
+	testing.expectf(t, rebuilds == 3, "%d rebuilds in %d small changes to %d facts, want 3", rebuilds, 4 * fresh, fresh)
+}
+
+// What the command line does: any number of flags, then one update. The second update shows that the
+// facts from before the first one are not counted as growth.
+@(test)
+session_single_update_never_rebuilds :: proc(t: ^testing.T) {
+	s := open_ok(t, {binary = transmute([]u8)string(MEDIA_UNIT_FW)})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.growth_limit, session.GROWTH_LIMIT)
+	s.growth_limit = 0
+	key := no_return_key(0x3270)
+	seeds := len(s.fs.facts)
+	for _ in 0 ..= 2 * seeds {
+		testing.expect_value(t, session.set_fact(s, key, NO_RETURN, "command line"), facts.Error.None)
+	}
+	n := len(s.fs.facts)
+	update_ok(t, s)
+	testing.expect_value(t, len(facts.facts_of(&s.fs, key)), 2 * seeds + 1) // the replaced ones, too
+	testing.expect(t, len(s.fs.facts) > n, "update adds no facts")
+	testing.expect_value(t, s.fresh_facts, len(s.fs.facts))
+	testing.expect_value(t, session.remove_fact(s, key), facts.Error.None)
+	update_ok(t, s)
+	testing.expect(t, len(facts.facts_of(&s.fs, key)) >= 2 * seeds + 1, "the store was replaced")
+}
+
 // Scratch must not pile up in the caller's temporary memory, which a server may never free, and
 // what is kept must not depend on the caller's context.
 @(test)
@@ -583,6 +802,12 @@ session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 			check(&failed, session.remove_fact(s, entry_key(0x5c)) == .None)
 			session.set_source_enabled(s, .Calling_Convention, true)
 			check(&failed, session.update(s).kind == .None)
+			// Until the next update starts a new fact store.
+			s.growth_limit = 0
+			more := len(s.fs.facts)
+			for _ in 0 ..= more do check(&failed, session.set_fact(s, entry_key(0x5c), ENTRY, "again") == .None)
+			grown := len(s.fs.facts)
+			check(&failed, session.update(s).kind == .None && len(s.fs.facts) < grown)
 			check(&failed, session.save(s).kind == .None)
 			session.close(s)
 		}

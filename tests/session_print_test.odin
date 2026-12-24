@@ -82,7 +82,6 @@ make_elf :: proc(words: []u16, symbols: []Elf_Symbol) -> []u8 {
 }
 
 // An Intel HEX file with `words` at 0. Allocated with context.temp_allocator.
-@(private = "file")
 make_hex :: proc(words: []u16) -> []u8 {
 	sb := strings.builder_make(context.temp_allocator)
 	sum := u8(len(words) * 2)

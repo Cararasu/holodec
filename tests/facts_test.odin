@@ -566,6 +566,81 @@ facts_mutations_bump_generation :: proc(t: ^testing.T) {
 	testing.expect_value(t, fs.generation, g)
 }
 
+// The copy has exactly the decisions, which are what the project file holds, and it lives on without
+// the store it came from.
+@(test)
+decisions_copy_is_what_the_file_holds :: proc(t: ^testing.T) {
+	a := avr.architecture()
+	from: facts.Store
+	facts.store_init(&from)
+	defer facts.store_destroy(&from)
+	user :: proc(t: ^testing.T, fs: ^facts.Store, kind: facts.Kind, subject: facts.Subject, v: facts.Value, note := "") -> facts.Fact_Id {
+		return add_ok(t, fs, facts.make_key(kind, subject), v, .User, note)
+	}
+	// Not in key order, with and without a note, and every kind of value.
+	user(t, &from, .Stack_Delta, facts.call_site(0x100), facts.Stack_Delta_Info{-2}, facts.PROJECT_NOTE)
+	user(t, &from, .Function_Entry, facts.code(0x28), facts.Entry_Info{is_entry = true, name = "fib", size = 0x20}, "by hand")
+	user(t, &from, .Function_Entry, facts.code(0x04), NOT_ENTRY)
+	user(t, &from, .Jump_Targets, facts.code(0x200), facts.Targets{addrs = {0x210, 0x2000}}, "table")
+	user(t, &from, .Call_Target, facts.call_site(0x300), facts.Targets{complete = true})
+	user(t, &from, .Location_Value, facts.code(0x40, facts.memory_loc(avr.DMEM, 0x60, 2)), facts.Const_Value{0x1234})
+	off := user(t, &from, .No_Return, facts.function(0x106), facts.No_Return_Info{no_return = true}, "not sure")
+	testing.expect_value(t, facts.disable(&from, off), facts.Error.None)
+	N_USER :: 7
+	// Left behind: replaced and removed user facts, and what other sources say.
+	user(t, &from, .Function_Entry, facts.code(0x50), facts.Entry_Info{is_entry = true, name = "old"})
+	gone := user(t, &from, .Function_Entry, facts.code(0x50), facts.Entry_Info{is_entry = true, name = "newer"})
+	testing.expect_value(t, facts.retract(&from, gone), facts.Error.None)
+	add_ok(t, &from, entry_key(0x08), ENTRY, .Heuristic, "vector table")
+	add_ok(t, &from, entry_key(0x28), ENTRY, .Binary_Metadata, "symbol")
+	add_ok(t, &from, no_return_key(0x28), facts.No_Return_Info{no_return = true}, .Proven, "", facts.new_producer(&from))
+	// A suppression with a fact it hides, and one without.
+	testing.expect_value(t, facts.suppress(&from, entry_key(0x08), .Heuristic), facts.Error.None)
+	testing.expect_value(t, facts.suppress(&from, entry_key(0x0c), .Heuristic), facts.Error.None)
+	testing.expect_value(t, facts.suppress(&from, entry_key(0x0c), .Binary_Metadata), facts.Error.None)
+	facts.set_source_enabled(&from, .Calling_Convention, false)
+	facts.set_source_enabled(&from, .User, false)
+
+	want, want_err := facts.project_to_json(&from, a)
+	defer delete(want)
+	testing.expect_value(t, want_err.kind, facts.Project_Error_Kind.None)
+	n_from := len(from.facts)
+	to: facts.Store
+	facts.store_init(&to)
+	defer facts.store_destroy(&to)
+	testing.expect_value(t, facts.copy_decisions(&to, &from), facts.Error.None)
+	testing.expect_value(t, len(from.facts), n_from)
+	facts.store_destroy(&from)
+	facts.store_init(&from) // for the defer
+
+	got, got_err := facts.project_to_json(&to, a)
+	defer delete(got)
+	testing.expect_value(t, got_err.kind, facts.Project_Error_Kind.None)
+	testing.expectf(t, string(got) == string(want), "the copy is saved as\n%s\nwant\n%s", got, want)
+	testing.expect_value(t, len(to.facts), N_USER)
+	testing.expect_value(t, to.next_producer, facts.Producer_Id(0))
+
+	// The same facts in the same order as after loading the file, but for the default note.
+	loaded: facts.Store
+	facts.store_init(&loaded)
+	defer facts.store_destroy(&loaded)
+	testing.expect_value(t, facts.project_from_json(&loaded, want, a).kind, facts.Project_Error_Kind.None)
+	if testing.expect_value(t, len(loaded.facts), len(to.facts)) {
+		for f, i in to.facts {
+			l := loaded.facts[i]
+			testing.expectf(t, f.key == l.key && f.source == l.source && f.state == l.state, "fact %d: %v, loaded %v", i, f, l)
+			testing.expectf(t, f.note == l.note || (f.note == "" && l.note == facts.PROJECT_NOTE), "fact %d: note %q, loaded %q", i, f.note, l.note)
+		}
+	}
+
+	// The suppressions apply to facts that come later.
+	testing.expect_value(t, state_of(&to, add_ok(t, &to, entry_key(0x08), ENTRY, .Heuristic)), facts.Fact_State.Disabled)
+
+	// A fact that no store accepts is an error, not left out silently.
+	append(&from.facts, facts.Fact{id = 1, key = facts.make_key(.Call_Contract, facts.function(0)), source = .User})
+	testing.expect_value(t, facts.copy_decisions(&loaded, &from), facts.Error.Reserved_Kind)
+}
+
 // --- read sets ------------------------------------------------------------------------------
 
 @(private = "file")

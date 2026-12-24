@@ -98,7 +98,7 @@ analysis_destroy :: proc(a: ^Analysis) {
 // guesses are retracted, because claims from an unfinished run are not proven.
 update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error {
 	clear(&a.built)
-	if at, ok := a.updated_at.?; ok && at == fs.generation do return a.outcome
+	if is_up_to_date(a, fs) do return a.outcome
 
 	// The steps leave their scratch in context.temp_allocator, and there are many of them. With
 	// an arena of its own, update can free it after each step without touching the caller's
@@ -141,6 +141,13 @@ update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 	}
 	resize(&a.built, n)
 	return err
+}
+
+// Whether no fact has changed since the last update, so that the next one does nothing. False before
+// the first update and after .Fact.
+is_up_to_date :: proc(a: ^Analysis, fs: ^facts.Store) -> bool {
+	at, ok := a.updated_at.?
+	return ok && at == fs.generation
 }
 
 // Retracts everything the analysis has added to the store.

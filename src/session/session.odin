@@ -42,6 +42,9 @@ Option :: enum u8 {
 
 Options :: bit_set[Option; u8]
 
+// The default of Session.growth_limit. A program that is analysed once never gets there.
+GROWTH_LIMIT :: 4096
+
 // What to open. Only a binary is needed, as a path or as bytes. The caller keeps all of it;
 // the session has its own copies.
 Open_Options :: struct {
@@ -61,12 +64,14 @@ Open_Options :: struct {
 
 // An open binary with its facts and results. It is all there to be read between calls, with the
 // procs of the packages below (functions.owners, facts.explain, blocks.instr, ...), but only the
-// procs of this package may change it. Never copy a Session: it holds pointers into itself.
+// procs of this package may change it (growth_limit is the exception). Device, overrides and
+// options are fixed until close. Never copy a Session: it holds pointers into itself.
 //
 // Pointers and slices into it, and ids from it, are valid until:
 // - analysis, code: the next update;
 // - fs: the next update or change of a fact. Facts are named by key and source here because a
-//   Fact_Id lasts no longer either;
+//   Fact_Id lasts no longer either: update may move the decisions to a new store, where the same
+//   id is another fact;
 // - the rest: close.
 //
 // After a change and before the next update, analysis still has the results from before.
@@ -84,10 +89,14 @@ Session :: struct {
 	state_path:   string,          // "" if there is no state file
 	state_loaded: bool,            // open has read a state file
 	state_facts:  int,             // how many user facts it had
-	device:       string,          // these three as given to open
+	device:       string,          // these three as given to open, fixed until close
 	overrides:    avr.Overrides,
 	options:      Options,
 	device_note:  string,          // a warning about the choice of the device, "" if none
+
+	// When update starts a new fact store, see has_outgrown.
+	growth_limit: int,             // GROWTH_LIMIT; may be changed at any time
+	fresh_facts:  Maybe(int),      // facts after the first update of this store, nil before it
 
 	allocator:    mem.Allocator,
 }
@@ -201,11 +210,25 @@ apply_flag :: proc(s: ^Session, f: facts.Cli_Flag) -> facts.Error {
 // Brings the results up to date with the facts. Without a change since the last update it does
 // nothing. .Not_Converged is a warning, the results are valid; after .Fact there are none. See
 // functions.update. A program without any entry is no error: the results are then empty.
+//
+// Facts that were taken back or replaced stay in the store and make every update slower. So when
+// many have piled up (see has_outgrown), and only if there is something to do, update first puts the
+// decisions into a new store. The results and the error are the same as without that, and nothing
+// is lifted again, but
+// - if two functions guess the same entry, the reason in the listing can change: the fact that came
+//   first names it (see functions.update), and now that is the one a reopen gives;
+// - user facts that were taken back or replaced are gone from s.fs, as after saving and reopening;
+// - the analysis is a new one: analysis.built has all functions, and its counters (passes,
+//   discoveries, proposed, Function.builds) start from zero.
 update :: proc(s: ^Session) -> functions.Update_Error {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
 	context = enter(s.allocator, &scratch)
-	return functions.update(&s.analysis, &s.code, &s.fs)
+	// If that fails, which would be a bug in holodec, the old store is still right, only slower.
+	if has_outgrown(s) do _ = rebuild_facts(s, &s.fs)
+	err := functions.update(&s.analysis, &s.code, &s.fs)
+	if s.fresh_facts == nil do s.fresh_facts = len(s.fs.facts)
+	return err
 }
 
 // Writes the decisions to the state file, whatever it holds: the user facts, the suppressions and
@@ -246,6 +269,7 @@ open_into :: proc(s: ^Session, o: Open_Options) -> Error {
 	s.device = strings.clone(o.device)
 	s.overrides = o.overrides
 	s.options = o.options
+	s.growth_limit = GROWTH_LIMIT
 	facts.store_init(&s.fs)
 
 	if err := load_state(s, o.state_must_exist); err.kind != .None do return err
@@ -269,15 +293,65 @@ open_into :: proc(s: ^Session, o: Open_Options) -> Error {
 	s.fe = avr.make_frontend(&s.cfg, &s.bin.memory)
 	blocks.store_init(&s.code, &s.fe)
 
-	seeds := ALL_SEEDS
-	if .No_Default_Entry in s.options do seeds -= {.Default_Entry}
-	if fact_err := add_seeds(&s.fs, &s.bin, &s.cfg, seeds); fact_err != .None {
+	if fact_err := add_session_seeds(s, &s.fs); fact_err != .None {
 		err := make_error(.Fact, "internal error: cannot add the entries of %s as facts: %v", name, fact_err)
 		err.fact = fact_err
 		return err
 	}
-	functions.analysis_init(&s.analysis, &s.fs)
+	start_analysis(s)
 	return {}
+}
+
+// Adds the entries of the file and the device to `fs`, as the options say.
+@(private = "file")
+add_session_seeds :: proc(s: ^Session, fs: ^facts.Store) -> facts.Error {
+	seeds := ALL_SEEDS
+	if .No_Default_Entry in s.options do seeds -= {.Default_Entry}
+	return add_seeds(fs, &s.bin, &s.cfg, seeds)
+}
+
+// Gives s.fs, which has the decisions and the seeds, a new analysis without results. Options for
+// the analysis are set here.
+@(private = "file")
+start_analysis :: proc(s: ^Session) {
+	functions.analysis_init(&s.analysis, &s.fs)
+	s.fresh_facts = nil
+}
+
+// Whether update should start a new store: it has something to do, and the store has grown by more
+// than growth_limit and to more than twice its fresh size.
+//
+// Why twice: a rebuild costs about as much as a first analysis, and that grows with the fresh store.
+// An update adds at most about as many facts as a first analysis, and only while solving everything
+// again, which costs about the same. So spread over the updates in between, a rebuild adds a
+// constant factor at most, also where the fresh store alone is larger than the limit.
+@(private = "file")
+has_outgrown :: proc(s: ^Session) -> bool {
+	fresh, counted := s.fresh_facts.?
+	if !counted || functions.is_up_to_date(&s.analysis, &s.fs) do return false
+	return len(s.fs.facts) - fresh > max(s.growth_limit, fresh)
+}
+
+// Replaces the fact store by a new one with the decisions in `from` and the seeds, as open would
+// make it from a state file with these decisions. The results are empty until the next update;
+// lifted instructions stay. `from` may be s.fs. Another store stays the caller's.
+//
+// On an error the session is as it was: the new store is complete before the old one goes.
+@(private)
+rebuild_facts :: proc(s: ^Session, from: ^facts.Store) -> facts.Error {
+	fs: facts.Store
+	facts.store_init(&fs)
+	err := facts.copy_decisions(&fs, from)
+	if err == .None do err = add_session_seeds(s, &fs)
+	if err != .None {
+		facts.store_destroy(&fs)
+		return err
+	}
+	functions.analysis_destroy(&s.analysis) // it has ids of facts in the old store
+	facts.store_destroy(&s.fs)
+	s.fs = fs // may be moved: nothing points into a store but its readers
+	start_analysis(s)
+	return .None
 }
 
 // The name of the state file, "" for none. The only place that knows the default.
