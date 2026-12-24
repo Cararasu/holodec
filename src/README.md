@@ -12,7 +12,8 @@ L1  blocks   (addr) -> decoded instruction + flat lifted IR, cached;
 L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              rule, read sets, project file
     functions  functions composed from blocks and facts: own CFG, calls,
-             tail calls, shared code, call graph (not used by holodec.exe yet)
+             tail calls, shared code, call graph, proven no-return functions
+             (not used by holodec.exe yet)
 L2+          signatures, SSA, AST: not written yet
 ```
 
@@ -207,9 +208,9 @@ clean check, `is_stale` answers without looking at the reads. `peek`, `peek_kind
 
 **Derived facts.** `add_derived` adds a fact tagged with its producer and refuses
 (`.Self_Dependency`) a key the producer read or a kind it enumerated, because the producer
-would be stale the moment it finished. `retract_by_producer` clears a producer's old output
-before a rerun. Both are built and tested, but nothing produces facts until roadmap 2.2
-(proven `No_Return`).
+would be stale the moment it finished. `retract_by_producer` clears a producer's old output.
+The one producer so far is `functions.update`, with `Proven` `No_Return` facts (see
+"Functions"). holodec.exe does not call it yet.
 
 **Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`)
 into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
@@ -286,6 +287,31 @@ Package `functions` groups layer 1's instructions into functions. It imports `bl
   running discovery again adds the missing function. So a missing edge proves nothing: the
   graph gives only the order and the grouping, and whether a function returns must be decided
   from `Function.calls` and the `No_Return` answers, never from `callees`.
+* **No-return functions.** `update` (on an `Analysis`) claims `No_Return` as a `Proven` fact, note
+  "no reachable return", for every function that has no way to return: no reachable return, no
+  unknown exit, and no tail call to a function that returns. Code after a call counts only if
+  the callee returns. Functions that call each other are solved together, one SCC at a time,
+  bottom-up, starting from "none of them returns", so endless recursion does not return
+  either. A function that can return gets no fact.
+* `update` repeats discovery (over the cached instructions), composition and the solver until
+  no claim changes. Call it again after any fact change. A claim whose answer did not change
+  keeps its fact id; a function that is gone loses its claim. A `User` fact on a function
+  counts instead of the analysis's own answer, which stays visible as the overruled fact. A
+  claim that is switched off (`disable`, or the whole `Proven` source) supports no other claim.
+* `update` returns errors as `Update_Error`. `.Not_Converged` is a warning with valid results: no
+  set of claims was found that agrees with the facts, so all claims are retracted, and
+  discovery, functions and graph are what the other facts give without them. The next `update`
+  returns the same without a new search until something in the store changes. After `.Fact`
+  (the store refused a claim) the `Analysis` is empty and its claims are retracted.
+* Known case for `.Not_Converged`: a `User` `No_Return` fact that contradicts the code of a
+  function counts only while its address is an entry, and claims that depend on it can decide
+  whether it is one. If the fact says "returns", such a program can instead have two consistent
+  answers, and which one `update` finds depends on the claims it starts from.
+* The same two answers are possible if the claim on a function is suppressed (`disable`) and the
+  function is an entry only through a call: it then counts as returning, but only while it is
+  an entry. For G `rcall A; rcall T; ret`, A `rjmp T`, T `rjmp T` with T's claim suppressed: if A
+  is already claimed, G never gets to T, so T is no entry and its loop is part of A, which
+  does not return. Without that claim T is an entry, and A tail-calls it and returns.
 
 ## How the semantics are checked
 

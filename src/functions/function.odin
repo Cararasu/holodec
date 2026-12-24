@@ -190,6 +190,13 @@ program_destroy :: proc(p: ^Program) {
 	p^ = {}
 }
 
+// The addresses of d.functions as a set, for `build`. The map is the caller's.
+known_entries :: proc(d: ^blocks.Discovery, allocator := context.allocator) -> (entries: map[u64]bool) {
+	entries = make(map[u64]bool, allocator)
+	for start in d.functions do entries[start.addr] = true
+	return
+}
+
 // One function for each of d.functions, which are also the known entries. `d` must be current
 // for `fs`: then everything a function reaches was reached by discovery and nothing is lifted.
 // Scratch, also that of every build, goes to context.temp_allocator and is not freed here: the
@@ -199,12 +206,9 @@ compose :: proc(d: ^blocks.Discovery, s: ^blocks.Store, fs: ^facts.Store, alloca
 	p.index = make(map[u64]int, allocator)
 	p.members = make([dynamic]Member, allocator)
 
-	entries := make(map[u64]bool, context.temp_allocator)
+	entries := known_entries(d, context.temp_allocator)
 	order := make([dynamic]u64, 0, len(d.functions), context.temp_allocator)
-	for start in d.functions {
-		entries[start.addr] = true
-		append(&order, start.addr)
-	}
+	for start in d.functions do append(&order, start.addr)
 	slice.sort(order[:]) // d.functions lists each address once
 
 	for entry in order {

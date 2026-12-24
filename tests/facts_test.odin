@@ -279,9 +279,13 @@ facts_unsuppress :: proc(t: ^testing.T) {
 	testing.expect_value(t, facts.unsuppress(&fs, k, .Heuristic), facts.Error.None)
 	testing.expect(t, !facts.is_suppressed(&fs, k, .Heuristic))
 	testing.expect_value(t, len(fs.suppressed), 0)
-	testing.expect_value(t, fs.generation, g) // no fact changed
-	// Lifting a suppression that is not there is fine.
+	// The store changed, but no fact did.
+	testing.expect(t, fs.generation > g)
+	testing.expect_value(t, fs.kind_version[.Function_Entry], 0)
+	// Lifting a suppression that is not there is fine and changes nothing.
+	g = fs.generation
 	testing.expect_value(t, facts.unsuppress(&fs, k, .Heuristic), facts.Error.None)
+	testing.expect_value(t, fs.generation, g)
 
 	// Only the given source is lifted, and its disabled facts come back.
 	testing.expect_value(t, facts.suppress(&fs, k, .Heuristic), facts.Error.None)
@@ -555,6 +559,11 @@ facts_mutations_bump_generation :: proc(t: ^testing.T) {
 	facts.retract(&fs, id)
 	expect_bumped(t, &fs, &g, "retract")
 	testing.expect_value(t, fs.kind_version[.Function_Entry], 5)
+	facts.suppress(&fs, k, .Proven)
+	expect_bumped(t, &fs, &g, "suppression without a fact")
+	testing.expect_value(t, fs.kind_version[.Function_Entry], 5)
+	facts.suppress(&fs, k, .Proven)
+	testing.expect_value(t, fs.generation, g)
 }
 
 // --- read sets ------------------------------------------------------------------------------

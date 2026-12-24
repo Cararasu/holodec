@@ -159,8 +159,9 @@ Store :: struct {
 	by_key:           map[Key][dynamic]Fact_Id, // ids ascending
 	suppressed:       map[Key]bit_set[Source],
 	disabled_sources: bit_set[Source],
-	// Bumped on every change that can change a winner, for read sets (reads.odin):
-	// generation on every change, kind_version[k] on changes to facts of kind k.
+	// For read sets (reads.odin). kind_version[k] is bumped on every change to facts of kind k
+	// that can change a winner, generation also when only a suppression changes: analyses may
+	// ask is_suppressed, and an unchanged generation must mean that nothing has changed.
 	generation:       u64,
 	kind_version:     [Kind]u64,
 	next_producer:    Producer_Id,
@@ -402,7 +403,10 @@ source_enabled :: proc(fs: ^Store, source: Source) -> bool {
 suppress :: proc(fs: ^Store, key: Key, source: Source) -> Error {
 	if source == .User do return .User_Suppression
 	check_key(key) or_return
-	fs.suppressed[key] = fs.suppressed[key] + {source}
+	if source not_in fs.suppressed[key] {
+		fs.suppressed[key] = fs.suppressed[key] + {source}
+		fs.generation += 1
+	}
 	for id in facts_of(fs, key) {
 		f := &fs.facts[id - 1]
 		if f.source == source && f.state == .Active {
@@ -419,7 +423,8 @@ suppress :: proc(fs: ^Store, key: Key, source: Source) -> Error {
 unsuppress :: proc(fs: ^Store, key: Key, source: Source) -> Error {
 	if source == .User do return .User_Suppression
 	check_key(key) or_return
-	if set, found := fs.suppressed[key]; found {
+	if set, found := fs.suppressed[key]; found && source in set {
+		fs.generation += 1
 		set -= {source}
 		if card(set) == 0 do delete_key(&fs.suppressed, key)
 		else do fs.suppressed[key] = set
