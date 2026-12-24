@@ -3,6 +3,7 @@ package tests
 import "core:slice"
 import "core:testing"
 import "../src/blocks"
+import "../src/facts"
 
 // Checks that a block starts at `start` and holds the instructions at `want`, in order.
 @(private = "file")
@@ -25,8 +26,10 @@ jump_into_two_word_instruction_keeps_both :: proc(t: ^testing.T) {
 	// word of lds, which decodes as ret.
 	fixture_init(&f, {0xF409, 0x9180, 0x9508, 0x9508})
 	defer fixture_destroy(&f)
-	entries := []blocks.Entry{{BASE, .Binary_Entry}}
-	d := blocks.discover(&f.store, entries)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	d := discover_from(t, &f, &fs, {BASE})
 	defer blocks.discovery_destroy(&d)
 
 	testing.expect_value(t, len(d.failed), 0)
@@ -46,7 +49,7 @@ jump_into_two_word_instruction_keeps_both :: proc(t: ^testing.T) {
 
 	// A second traversal of the same store finds the same pair once and lifts nothing new.
 	n_instrs := len(f.store.instrs)
-	again := blocks.discover(&f.store, entries)
+	again := blocks.discover_facts(&f.store, &fs)
 	defer blocks.discovery_destroy(&again)
 	testing.expectf(t, slice.equal(again.overlaps[:], want), "second overlaps %v, want %v", again.overlaps[:], want)
 	testing.expect_value(t, len(f.store.instrs), n_instrs)
@@ -58,7 +61,10 @@ skip_over_two_word_instruction_is_not_overlap :: proc(t: ^testing.T) {
 	// 0x100 sbrc r24, 0; 0x102 lds r24, 0x1234; 0x106 ret. The skip jumps over both words.
 	fixture_init(&f, {0xFD80, 0x9180, 0x1234, 0x9508})
 	defer fixture_destroy(&f)
-	d := blocks.discover(&f.store, []blocks.Entry{{BASE, .Binary_Entry}})
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	d := discover_from(t, &f, &fs, {BASE})
 	defer blocks.discovery_destroy(&d)
 
 	testing.expect_value(t, len(d.failed), 0)

@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 import "../src/avr"
 import "../src/blocks"
+import "../src/facts"
 import "../src/ir"
 import "../src/loader"
 
@@ -214,7 +215,10 @@ rejected_instruction_reports_core :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(i.text, "not in core avr4 (atmega8)"), "text %q", i.text)
 	testing.expect_value(t, len(blocks.instr_ops(&f.store, idx)), 0)
 
-	d := blocks.discover(&f.store, []blocks.Entry{{BASE, .User}})
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	d := discover_from(t, &f, &fs, {BASE})
 	defer blocks.discovery_destroy(&d)
 	testing.expect_value(t, len(d.failed), 1)
 	if len(d.failed) == 1 do testing.expect_value(t, d.failed[0], BASE)
@@ -248,10 +252,13 @@ thesis_binaries_lift_cleanly_on_avr2 :: proc(t: ^testing.T) {
 	for hex in ([]string{FIBREC_HEX, FIBSEQ_HEX}) {
 		f: Fixture
 		testing.expect(t, fixture_init_hex(&f, hex, cfg))
-		d := blocks.discover(&f.store, []blocks.Entry{{0, .Binary_Entry}})
+		fs: facts.Store
+		facts.store_init(&fs)
+		d := discover_from(t, &f, &fs, {0})
 		testing.expect_value(t, len(d.failed), 0)
 		testing.expect(t, len(d.blocks) > 1, "nothing discovered")
 		blocks.discovery_destroy(&d)
+		facts.store_destroy(&fs)
 		fixture_destroy(&f)
 	}
 }

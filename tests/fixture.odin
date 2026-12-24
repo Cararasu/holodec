@@ -7,6 +7,7 @@ import "core:testing"
 import "../src/arch"
 import "../src/avr"
 import "../src/blocks"
+import "../src/facts"
 import "../src/ir"
 import "../src/loader"
 
@@ -64,6 +65,16 @@ fixture_destroy :: proc(f: ^Fixture) {
 	ir.machine_destroy(&f.m)
 	blocks.store_destroy(&f.store)
 	loader.binary_destroy(&f.bin)
+}
+
+// Adds a User Function_Entry fact for each address to the caller's store and discovers from
+// all entry facts in it.
+discover_from :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, addrs: []u64, loc := #caller_location) -> blocks.Discovery {
+	for addr in addrs {
+		_, err := facts.set_user(fs, facts.make_key(.Function_Entry, facts.code(addr)), facts.Entry_Info{is_entry = true})
+		testing.expectf(t, err == .None, "cannot add entry 0x%x: %v", addr, err, loc = loc)
+	}
+	return blocks.discover_facts(&f.store, fs)
 }
 
 // Lifts and executes the instruction at `addr`; returns where execution continues.

@@ -298,7 +298,7 @@ recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := conte
 	if eerr := blocks.add_entry_facts(&fs, vectors[:], "vector table"); eerr.kind != .None do return nil, nil, nil, .Seed
 	if !recall_seeds_without_symbols(&fs) do return nil, nil, nil, .Symbol_Seed
 
-	d := blocks.discover(&store, &fs)
+	d := blocks.discover_facts(&store, &fs)
 	defer blocks.discovery_destroy(&d)
 	// Again after discovery: once 2.2 derives facts, none may bring a symbol back.
 	if !recall_seeds_without_symbols(&fs) do return nil, nil, nil, .Symbol_Seed

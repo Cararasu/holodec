@@ -124,7 +124,7 @@ main :: proc() {
 	session_setup(&sess, &opts, &bin, path, fe.arch, &cfg)
 	defer session_destroy(&sess)
 
-	d := blocks.discover(&store, &sess.fs)
+	d := blocks.discover_facts(&store, &sess.fs)
 	defer blocks.discovery_destroy(&d)
 	// Refused before -save writes anything: a run that ends in this error must not leave a
 	// project file (e.g. -no-default-entry -no-heuristic -save) that makes every later run fail.

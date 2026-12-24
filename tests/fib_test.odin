@@ -2,6 +2,7 @@ package tests
 
 import "core:testing"
 import "../src/blocks"
+import "../src/facts"
 
 // End to end: run the compiled fibonacci functions from the thesis test binaries through
 // the lifted IR and compare with the C source's results. This checks decoder, lifter and
@@ -100,8 +101,10 @@ discovery_finds_fibonacci_blocks :: proc(t: ^testing.T) {
 	f: Fixture
 	testing.expect(t, fixture_init_hex(&f, FIBREC_HEX))
 	defer fixture_destroy(&f)
-	entries := []blocks.Entry{{0, .Binary_Entry}}
-	d := blocks.discover(&f.store, entries)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	d := discover_from(t, &f, &fs, {0})
 	defer blocks.discovery_destroy(&d)
 
 	testing.expect_value(t, len(d.failed), 0)

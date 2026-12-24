@@ -80,9 +80,8 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 
 // Input type for function entries from a frontend or the CLI, converted to facts by
 // add_entry_facts. Discovery output uses Function_Start instead. Entry_Source mixes fact
-// sources with a discovery result (Call_Target); delete it, together with discover_entries,
-// once frontends (avr.vector_table_entries) return addresses with a fact source and the
-// tests that call discover with entries use discover_facts.
+// sources with a discovery result (Call_Target); delete it once frontends
+// (avr.vector_table_entries) return addresses with a fact source.
 Entry_Source :: enum u8 {
 	Binary_Entry, // from the file format (reset vector, ELF entry, ...)
 	Call_Target,  // target of a reachable call
@@ -118,7 +117,6 @@ Function_Start :: struct {
 // fact with the fact's note, then "Call_Target" if a reachable call reaches it. The note
 // tells apart entries of one source (reset vector, ELF entry point, symbol). Examples:
 // " (Binary_Metadata: reset vector)", " (User: command line) (Call_Target)", " (Call_Target)".
-// Writes nothing for a seed without a fact (discover_entries).
 write_entry_reasons :: proc(sb: ^strings.Builder, fs: ^facts.Store, f: Function_Start) {
 	if fact, ok := facts.get(fs, f.fact); ok {
 		fmt.sbprintf(sb, " (%v", fact.source)
@@ -151,11 +149,6 @@ discovery_destroy :: proc(d: ^Discovery) {
 	delete(d.failed)
 	delete(d.overlaps)
 	facts.read_set_destroy(&d.reads)
-}
-
-discover :: proc {
-	discover_facts,
-	discover_entries,
 }
 
 // Recursive traversal from the Function_Entry facts that say "is an entry", following the
@@ -284,33 +277,6 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 	// The work list pops in reverse seed order, so the visit order depends on how the seeds
 	// were ordered; the printed list must not.
 	slice.sort(d.failed[:])
-	return
-}
-
-// Compatibility for callers that still pass a list of entries (several tests); remove
-// together with Entry_Source (see there). Every entry is a seed, as
-// before, Call_Target entries too.
-// The fact store is temporary and destroyed before returning, so the result keeps only
-// addresses and call_target: every Function_Start.fact is 0 and d.reads is empty (an empty
-// read set is never stale). Callers that need sources or staleness use discover_facts.
-discover_entries :: proc(s: ^Store, entries: []Entry, allocator := context.allocator) -> (d: Discovery) {
-	fs: facts.Store
-	facts.store_init(&fs)
-	defer facts.store_destroy(&fs)
-	seeds := make([]Entry, len(entries), context.temp_allocator)
-	for e, i in entries {
-		seeds[i] = e
-		// add_entry_facts refuses Call_Target; as a seed only the address matters here.
-		if e.source == .Call_Target do seeds[i].source = .Heuristic
-	}
-	err := add_entry_facts(&fs, seeds)
-	// Cannot fail: Call_Target, the only source add_entry_facts refuses, was replaced above,
-	// and a Code subject with an Entry_Info value always passes add's checks.
-	assert(err.kind == .None, "add_entry_facts refused an entry with a fact source; it only refuses Call_Target")
-
-	d = discover_facts(s, &fs, allocator)
-	facts.read_set_destroy(&d.reads)
-	for &f in d.functions do f.fact = 0
 	return
 }
 

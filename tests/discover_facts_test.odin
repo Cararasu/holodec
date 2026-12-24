@@ -85,7 +85,7 @@ discovery_without_facts_assumes_call_returns :: proc(t: ^testing.T) {
 	}
 
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	testing.expect_value(t, len(d.failed), 0)
@@ -107,7 +107,7 @@ discovery_failed_addresses_are_sorted :: proc(t: ^testing.T) {
 		defer teardown(&s)
 		// Both lie outside the program, so neither can be lifted.
 		for addr in order do add_entry(t, &s.fs, addr, .User)
-		d := blocks.discover(&s.f.store, &s.fs)
+		d := blocks.discover_facts(&s.f.store, &s.fs)
 		defer blocks.discovery_destroy(&d)
 		testing.expect_value(t, len(d.failed), 2)
 		if len(d.failed) == 2 {
@@ -124,7 +124,7 @@ discovery_no_return_drops_call_return_edge :: proc(t: ^testing.T) {
 	defer teardown(&s)
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	add_no_return(t, &s.fs, 0x106)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	expect_blocks(t, &d, {0x100, 0x106}, {0x102, 0x104, 0x108})
@@ -143,7 +143,7 @@ discovery_records_absent_no_return_read :: proc(t: ^testing.T) {
 	setup(&s)
 	defer teardown(&s)
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
 
@@ -155,7 +155,7 @@ discovery_records_absent_no_return_read :: proc(t: ^testing.T) {
 	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
 
 	blocks.discovery_destroy(&d)
-	d = blocks.discover(&s.f.store, &s.fs)
+	d = blocks.discover_facts(&s.f.store, &s.fs)
 	expect_blocks(t, &d, {0x100, 0x106}, {0x102})
 	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
 }
@@ -167,7 +167,7 @@ discovery_disabling_heuristics_removes_their_blocks :: proc(t: ^testing.T) {
 	defer teardown(&s)
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	h := add_entry(t, &s.fs, 0x108, .Heuristic)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 	expect_blocks(t, &d, {0x100, 0x102, 0x106, 0x108}, {})
 	seed, ok := function_at(&d, 0x108)
@@ -179,7 +179,7 @@ discovery_disabling_heuristics_removes_their_blocks :: proc(t: ^testing.T) {
 	facts.set_source_enabled(&s.fs, .Heuristic, false)
 	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
 	blocks.discovery_destroy(&d)
-	d = blocks.discover(&s.f.store, &s.fs)
+	d = blocks.discover_facts(&s.f.store, &s.fs)
 	expect_blocks(t, &d, {0x100, 0x102, 0x106}, {0x108})
 	_, ok = function_at(&d, 0x108)
 	testing.expect(t, !ok)
@@ -198,7 +198,7 @@ discovery_disabling_binary_metadata_removes_symbol_entries :: proc(t: ^testing.T
 	_, err := facts.add_binary(&s.fs, &s.f.bin, avr.PMEM)
 	testing.expect_value(t, err, facts.Error.None)
 
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 	expect_blocks(t, &d, {0x100, 0x108}, {})
 	sym, ok := function_at(&d, 0x108)
@@ -210,7 +210,7 @@ discovery_disabling_binary_metadata_removes_symbol_entries :: proc(t: ^testing.T
 	facts.set_source_enabled(&s.fs, .Binary_Metadata, false)
 	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
 	blocks.discovery_destroy(&d)
-	d = blocks.discover(&s.f.store, &s.fs)
+	d = blocks.discover_facts(&s.f.store, &s.fs)
 	expect_blocks(t, &d, {0x100, 0x102, 0x106}, {0x108})
 	_, ok = function_at(&d, 0x108)
 	testing.expect(t, !ok)
@@ -224,7 +224,7 @@ discovery_user_noentry_removes_seed :: proc(t: ^testing.T) {
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	add_entry(t, &s.fs, 0x108, .Heuristic)
 	add_entry(t, &s.fs, 0x108, .User, is_entry = false)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	expect_blocks(t, &d, {0x100}, {0x108})
@@ -239,7 +239,7 @@ discovery_entry_and_call_target_both_recorded :: proc(t: ^testing.T) {
 	defer teardown(&s)
 	m := add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	u := add_entry(t, &s.fs, 0x106, .User)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	testing.expect_value(t, len(d.functions), 2)
@@ -275,16 +275,15 @@ discovery_entry_reasons_name_source_note_and_call :: proc(t: ^testing.T) {
 		for f in d.functions do if f.addr == addr do blocks.write_entry_reasons(sb, fs, f)
 		return strings.to_string(sb^)
 	}
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 	testing.expect_value(t, reasons(&sb, &s.fs, &d, 0x100), " (Binary_Metadata: reset vector)")
 	testing.expect_value(t, reasons(&sb, &s.fs, &d, 0x106), " (User: command line) (Call_Target)")
 	testing.expect_value(t, reasons(&sb, &s.fs, &d, 0x108), " (Heuristic)")
 
-	// Without its fact, 0x106 is a function only because it is called. A seed from
-	// discover_entries carries no fact and gets no reason.
+	// Without its fact, 0x106 is a function only because it is called.
 	facts.set_source_enabled(&s.fs, .User, false)
-	only_called := blocks.discover(&s.f.store, &s.fs)
+	only_called := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&only_called)
 	testing.expect_value(t, reasons(&sb, &s.fs, &only_called, 0x106), " (Call_Target)")
 	// A winning "not an entry" fact is no reason either: it only removes the seed, and a
@@ -292,52 +291,9 @@ discovery_entry_reasons_name_source_note_and_call :: proc(t: ^testing.T) {
 	facts.set_source_enabled(&s.fs, .User, true)
 	_, err3 := facts.add(&s.fs, facts.make_key(.Function_Entry, facts.code(0x106)), facts.Entry_Info{is_entry = false}, .User, "not a function")
 	testing.expect(t, err3 == .None)
-	not_entry := blocks.discover(&s.f.store, &s.fs)
+	not_entry := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&not_entry)
 	testing.expect_value(t, reasons(&sb, &s.fs, &not_entry, 0x106), " (Call_Target)")
-	old := blocks.discover(&s.f.store, []blocks.Entry{{0x108, .Heuristic}})
-	defer blocks.discovery_destroy(&old)
-	testing.expect_value(t, len(old.functions), 1)
-	testing.expect_value(t, reasons(&sb, &s.fs, &old, 0x108), "")
-}
-
-@(test)
-discovery_old_entry_overload_still_works :: proc(t: ^testing.T) {
-	s: Setup
-	setup(&s)
-	defer teardown(&s)
-	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
-	add_entry(t, &s.fs, 0x108, .Heuristic)
-	want := blocks.discover(&s.f.store, &s.fs)
-	defer blocks.discovery_destroy(&want)
-
-	// A Call_Target entry was a seed before facts existed and still is.
-	entries := []blocks.Entry{{0x100, .Binary_Entry}, {0x108, .Call_Target}}
-	got := blocks.discover(&s.f.store, entries)
-	defer blocks.discovery_destroy(&got)
-
-	testing.expect_value(t, len(got.blocks), len(want.blocks))
-	if len(got.blocks) == len(want.blocks) {
-		for b, i in got.blocks {
-			w := want.blocks[i]
-			testing.expect_value(t, b.start, w.start)
-			testing.expect_value(t, len(b.instrs), len(w.instrs))
-			testing.expect_value(t, len(b.edges), len(w.edges))
-			if len(b.edges) == len(w.edges) {
-				for e, j in b.edges do testing.expect_value(t, e, w.edges[j])
-			}
-		}
-	}
-	testing.expect_value(t, len(got.functions), len(want.functions))
-	for f in got.functions {
-		w, ok := function_at(&want, f.addr)
-		testing.expect(t, ok)
-		testing.expect_value(t, f.call_target, w.call_target)
-		// The temporary store is gone, so no fact ids and no reads survive.
-		testing.expect_value(t, f.fact, 0)
-	}
-	testing.expect_value(t, len(got.reads.points), 0)
-	testing.expect_value(t, got.reads.kinds, bit_set[facts.Kind]{})
 }
 
 // --- Jump_Targets and Call_Target facts for computed jumps and calls --------------------
@@ -390,7 +346,7 @@ discovery_follows_user_jump_targets :: proc(t: ^testing.T) {
 
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	set_targets(t, &s.fs, .Jump_Targets, 0x100, {0x104}, complete = true)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	testing.expect_value(t, len(d.failed), 0)
@@ -412,7 +368,7 @@ discovery_records_absent_jump_targets_read :: proc(t: ^testing.T) {
 	setup_words(&s, words[:])
 	defer teardown(&s)
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	// Without the fact the jump goes nowhere known.
@@ -430,7 +386,7 @@ discovery_records_absent_jump_targets_read :: proc(t: ^testing.T) {
 	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
 
 	blocks.discovery_destroy(&d)
-	d = blocks.discover(&s.f.store, &s.fs)
+	d = blocks.discover_facts(&s.f.store, &s.fs)
 	expect_blocks(t, &d, {0x100, 0x104}, {0x102})
 	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
 }
@@ -445,7 +401,7 @@ discovery_incomplete_jump_targets_stay_indirect :: proc(t: ^testing.T) {
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	// 0x104 twice: the block gets one edge for it.
 	set_targets(t, &s.fs, .Jump_Targets, 0x100, {0x104, 0x102, 0x104}, complete = false)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	expect_blocks(t, &d, {0x100, 0x102, 0x104}, {})
@@ -472,7 +428,7 @@ discovery_bad_fact_targets_fail_like_seeds :: proc(t: ^testing.T) {
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	// 0x103 is misaligned, 0x200 lies outside the program.
 	set_targets(t, &s.fs, .Jump_Targets, 0x100, {0x200, 0x103}, complete = true)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	expect_blocks(t, &d, {0x100}, {0x103, 0x200})
@@ -488,7 +444,7 @@ discovery_bad_fact_targets_fail_like_seeds :: proc(t: ^testing.T) {
 	defer teardown(&c)
 	add_entry(t, &c.fs, 0x100, .Binary_Metadata)
 	set_targets(t, &c.fs, .Call_Target, 0x100, {0x201}, complete = true)
-	dc := blocks.discover(&c.f.store, &c.fs)
+	dc := blocks.discover_facts(&c.f.store, &c.fs)
 	defer blocks.discovery_destroy(&dc)
 	testing.expect_value(t, len(dc.failed), 1)
 	if len(dc.failed) == 1 do testing.expect_value(t, dc.failed[0], 0x201)
@@ -508,7 +464,7 @@ discovery_follows_user_call_targets :: proc(t: ^testing.T) {
 
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	set_targets(t, &s.fs, .Call_Target, 0x100, {0x106}, complete = true)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	testing.expect_value(t, len(d.failed), 0)
@@ -534,7 +490,7 @@ discovery_records_absent_call_target_read :: proc(t: ^testing.T) {
 	setup_words(&s, words[:])
 	defer teardown(&s)
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 
 	expect_blocks(t, &d, {0x100, 0x102}, {0x104, 0x106})
@@ -548,7 +504,7 @@ discovery_records_absent_call_target_read :: proc(t: ^testing.T) {
 	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
 
 	blocks.discovery_destroy(&d)
-	d = blocks.discover(&s.f.store, &s.fs)
+	d = blocks.discover_facts(&s.f.store, &s.fs)
 	_, ok := function_at(&d, 0x106)
 	testing.expect(t, ok)
 	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
@@ -581,7 +537,7 @@ discovery_indirect_call_no_return_needs_every_target :: proc(t: ^testing.T) {
 		add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 		set_targets(t, &s.fs, .Call_Target, 0x100, c.targets, c.complete)
 		for entry in c.no_return do add_no_return(t, &s.fs, entry)
-		d := blocks.discover(&s.f.store, &s.fs)
+		d := blocks.discover_facts(&s.f.store, &s.fs)
 		defer blocks.discovery_destroy(&d)
 
 		call := d.blocks[d.block_at[0x100]]
@@ -605,14 +561,14 @@ discovery_records_no_return_reads_of_call_targets :: proc(t: ^testing.T) {
 	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
 	set_targets(t, &s.fs, .Call_Target, 0x100, {0x104, 0x106}, complete = true)
 	add_no_return(t, &s.fs, 0x104)
-	d := blocks.discover(&s.f.store, &s.fs)
+	d := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&d)
 	testing.expect(t, has_edge(d.blocks[d.block_at[0x100]], .Call_Return))
 
 	add_no_return(t, &s.fs, 0x106)
 	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
 	blocks.discovery_destroy(&d)
-	d = blocks.discover(&s.f.store, &s.fs)
+	d = blocks.discover_facts(&s.f.store, &s.fs)
 	testing.expect(t, !has_edge(d.blocks[d.block_at[0x100]], .Call_Return))
 	expect_blocks(t, &d, {0x100, 0x104, 0x106}, {0x102})
 }

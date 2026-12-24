@@ -6,6 +6,7 @@ import "core:testing"
 import "core:time"
 import "../src/avr"
 import "../src/blocks"
+import "../src/facts"
 
 // Largest tracked firmware: the input for the lifting and discovery budget (roadmap 1.5).
 @(private = "file")
@@ -32,14 +33,18 @@ LIFT_BUDGET_MS :: #config(HOLODEC_LIFT_BUDGET_MS, 0)
 @(private = "file")
 HANG_LIMIT :: 60 * time.Second
 
-// Entries as `main` builds them: the default reset address 0, then the vector heuristic.
+// Adds the entry facts `main` starts from (session_setup): the default reset address 0, then
+// the vector heuristic.
 @(private = "file")
-media_unit_fw_entries :: proc(f: ^Fixture) -> [dynamic]blocks.Entry {
+media_unit_fw_facts :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, loc := #caller_location) {
 	entries := blocks.initial_entries(&f.bin, 0)
+	defer delete(entries)
+	err := blocks.add_entry_facts(fs, entries[:], "reset vector")
+	testing.expectf(t, err.kind == .None, "cannot add the initial entries: %v", err, loc = loc)
 	vectors := avr.vector_table_entries(&f.bin.memory, &f.cfg)
 	defer delete(vectors)
-	append(&entries, ..vectors[:])
-	return entries
+	err = blocks.add_entry_facts(fs, vectors[:], "vector table")
+	testing.expectf(t, err.kind == .None, "cannot add the vector table entries: %v", err, loc = loc)
 }
 
 @(test)
@@ -48,10 +53,12 @@ media_unit_fw_lifts_each_address_once :: proc(t: ^testing.T) {
 	f: Fixture
 	defer fixture_destroy(&f)
 	if !testing.expect(t, fixture_init_hex(&f, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
-	entries := media_unit_fw_entries(&f)
-	defer delete(entries)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	media_unit_fw_facts(t, &f, &fs)
 
-	d := blocks.discover(&f.store, entries[:])
+	d := blocks.discover_facts(&f.store, &fs)
 	defer blocks.discovery_destroy(&d)
 
 	// Every lift comes from a reached address, which is either in a block or failed. Count
@@ -65,7 +72,7 @@ media_unit_fw_lifts_each_address_once :: proc(t: ^testing.T) {
 	testing.expectf(t, len(f.store.instrs) >= 6000, "only %d instructions lifted", len(f.store.instrs))
 
 	instrs, ops := len(f.store.instrs), len(f.store.ops)
-	again := blocks.discover(&f.store, entries[:])
+	again := blocks.discover_facts(&f.store, &fs)
 	defer blocks.discovery_destroy(&again)
 	testing.expect_value(t, len(f.store.instrs), instrs)
 	testing.expect_value(t, len(f.store.ops), ops)
@@ -93,14 +100,16 @@ media_unit_fw_lift_and_discover_time :: proc(t: ^testing.T) {
 		f: Fixture
 		defer fixture_destroy(&f)
 		if !testing.expect(t, fixture_init_hex(&f, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
+		fs: facts.Store
+		defer facts.store_destroy(&fs)
 		start := time.tick_now()
-		entries := media_unit_fw_entries(&f)
-		d := blocks.discover(&f.store, entries[:])
+		facts.store_init(&fs)
+		media_unit_fw_facts(t, &f, &fs)
+		d := blocks.discover_facts(&f.store, &fs)
 		took := time.tick_since(start)
 
 		instrs = len(f.store.instrs)
 		blocks.discovery_destroy(&d)
-		delete(entries)
 
 		if run == 0 || took < fastest do fastest = took
 		if run == 0 || took > slowest do slowest = took
@@ -130,19 +139,21 @@ SYNTH_TILES :: 10
 @(private = "file")
 SYNTH_TIME_LIMIT :: 3000 * time.Millisecond
 
-// Copies media_unit_fw's flash SYNTH_TILES times into one segment of `f` and returns the
-// shifted entries of every copy, plus the instructions and blocks discovery must find: exactly
-// SYNTH_TILES times those of the original. Relative branches stay inside their copy as they
-// are; reached jmp and call instructions are moved to their own copy. Only reached ones, so
-// data that happens to look like a jump is left alone.
+// Copies media_unit_fw's flash SYNTH_TILES times into one segment of `f`, adds the shifted
+// entry facts of every copy to `fs`, and returns the instructions and blocks discovery must
+// find: exactly SYNTH_TILES times those of the original. Relative branches stay inside their
+// copy as they are; reached jmp and call instructions are moved to their own copy. Only
+// reached ones, so data that happens to look like a jump is left alone.
 @(private = "file")
-tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture) -> (entries: [dynamic]blocks.Entry, want_instrs, want_blocks: int, ok: bool) {
+tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store) -> (want_instrs, want_blocks: int, ok: bool) {
 	orig: Fixture
 	defer fixture_destroy(&orig)
 	if !testing.expect(t, fixture_init_hex(&orig, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
-	orig_entries := media_unit_fw_entries(&orig)
-	defer delete(orig_entries)
-	d := blocks.discover(&orig.store, orig_entries[:])
+	orig_fs: facts.Store
+	facts.store_init(&orig_fs)
+	defer facts.store_destroy(&orig_fs)
+	media_unit_fw_facts(t, &orig, &orig_fs)
+	d := blocks.discover_facts(&orig.store, &orig_fs)
 	defer blocks.discovery_destroy(&d)
 
 	// Each copy starts on the first 4 KiB boundary at least one word past the end of the
@@ -153,11 +164,17 @@ tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture) -> (entries: [dynamic]bl
 	stride := (size + 2 + 0xFFF) &~ u64(0xFFF)
 	data := make([]u8, stride * SYNTH_TILES)
 	slice.fill(data, 0xFF)
-	entries = make([dynamic]blocks.Entry)
+	// An unrecorded read is fine here: the seeds are test input, not an artifact that can go
+	// stale.
+	seeds := facts.peek_kind(&orig_fs, .Function_Entry, context.temp_allocator)
 	for tile in u64(0) ..< SYNTH_TILES {
 		base := tile * stride
 		for s in orig.bin.memory.segments do copy(data[base + s.base:], s.data)
-		for e in orig_entries do append(&entries, blocks.Entry{base + e.addr, e.source})
+		for e in seeds {
+			key := facts.make_key(.Function_Entry, facts.code(base + e.key.subject.addr))
+			_, err := facts.add(fs, key, e.value, e.source, e.note)
+			testing.expectf(t, err == .None, "cannot add an entry of copy %d: %v", tile, err)
+		}
 	}
 	// The store holds each reached address once, so no jump is moved twice.
 	for i in orig.store.instrs {
@@ -176,7 +193,7 @@ tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture) -> (entries: [dynamic]bl
 	cfg := avr.DEFAULT_CONFIG
 	cfg.profile.pc_bytes = 3
 	fixture_init_bytes(f, data, 0, cfg)
-	return entries, len(orig.store.instrs) * SYNTH_TILES, len(d.blocks) * SYNTH_TILES, true
+	return len(orig.store.instrs) * SYNTH_TILES, len(d.blocks) * SYNTH_TILES, true
 }
 
 @(test)
@@ -184,8 +201,10 @@ tiled_firmware_lift_and_discover_time :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, HANG_LIMIT)
 	f: Fixture
 	defer fixture_destroy(&f)
-	entries, want_instrs, want_blocks, ok := tiled_firmware_init(t, &f)
-	defer delete(entries)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	want_instrs, want_blocks, ok := tiled_firmware_init(t, &f, &fs)
 	if !ok do return
 
 	// One run takes ten times as long as on media_unit_fw, so a second runs only when the
@@ -194,12 +213,13 @@ tiled_firmware_lift_and_discover_time :: proc(t: ^testing.T) {
 	fastest: time.Duration
 	runs := 0
 	for runs < MAX_RUNS && (runs == 0 || fastest > SYNTH_TIME_LIMIT) {
-		// A fresh store each run, so nothing is cached. Building the image is not timed.
+		// A fresh store each run, so nothing is cached. Building the image and
+		// its entry facts is not timed.
 		store: blocks.Store
 		blocks.store_init(&store, &f.fe)
 		defer blocks.store_destroy(&store)
 		start := time.tick_now()
-		d := blocks.discover(&store, entries[:])
+		d := blocks.discover_facts(&store, &fs)
 		took := time.tick_since(start)
 		defer blocks.discovery_destroy(&d)
 
