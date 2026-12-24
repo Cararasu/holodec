@@ -274,8 +274,67 @@ editing or deleting the file.
   510-660 ms), which the measured quadratic variants exceed. The margin is small: a runner
   more than ~4x slower than the development machine fails it.
 
-Still missing: differential testing against a real simulator (e.g. simavr), so that the
-per-instruction expectations no longer depend on reading the manual by hand.
+Against simavr 1.6 and avr-objdump (roadmap 1.2):
+
+* `oracle_single_step_atmega328p`, `oracle_single_step_atmega2560`: random machine states,
+  each run for one instruction in simavr and through the lifted IR, compared field by field
+  (next PC, r0..r31, the 8 flags, SP, RAMPZ/EIND, the memory windows, any other write,
+  simavr's run state and the harness log).
+  * An opcode class is a mnemonic, split by pointer and mode for ld/st/ldd/std/lpm/elpm.
+  * Every liftable first word gets one state, then every class gets N more
+    (`HOLODEC_ORACLE_N`, default 1000). Half of the values are edge values (0x00, 0x01,
+    0x0F, 0x10, 0x7F, 0x80, 0xFF). X/Y/Z and SP point into SRAM (Z of lpm/elpm into flash),
+    and the PC stays 4 KiB from the ends of flash.
+  * The seed is fixed (`HOLODEC_ORACLE_SEED`, default 42), so a reported state can be rebuilt
+    from its seed and number. Each mismatch prints a replay line for the harness, at most
+    `HOLODEC_ORACLE_MAX_REPORT` (default 5) per class; the call mode uses the same limit per
+    function and device.
+  * Not compared, counted in the log: `des`, I/O instructions on addresses simavr hooks
+    (peripherals), elpm/eijmp/eicall on devices without RAMPZ/EIND.
+  * Explained differences are data in `tests/oracle_allow.odin`, each of one kind:
+    `Modelling_Choice` (listed below), `Known_Bug` (listed under "Known bugs") or `Oracle_Bug`
+    (simavr is wrong; the reason cites the manual). An entry that applied but explained no
+    difference fails any run with N >= 1000. One that never applied fails only the default
+    run (seed 42, N >= 1000) and is logged in other runs. The pointer probe always checks
+    both. Today the only `Oracle_Bug` is a taken skip over `adiw`/`sbiw` with K mod 16 =
+    12..15: simavr's two-word check takes them for `jmp`/`call` and skips 4 bytes.
+* `oracle_pointer_to_registers_diverges_as_documented`: the pointer probe. ld/st through X/Y/Z
+  onto r0..r31, SPL/SPH/SREG and RAMPZ/EIND on purpose; asserts the documented divergence
+  and that plain unhooked I/O addresses agree.
+* `oracle_corpus_functions_agree`: call mode. Every function of `corpus/manifest.txt`, at every
+  level on every device, with 20 random inputs (`HOLODEC_ORACLE_CALLS`). Both sides run from
+  reset to `main`, set the arguments as avr-gcc passes them, then run until the function
+  returns. Result, step count, registers, SREG, SP, `.data`/`.bss` and the stack are compared.
+  A failed call is bisected to the first step where the two differ.
+* `disassembly_matches_objdump`: every `corpus/out/*/*.lst` (`avr-objdump -d -z`) against
+  `avr.format`, line by line, after the seven normalisation rules of `objdump_rules` in
+  `tests/objdump_test.odin`: `Whitespace`, `Comment`, `Relative`, `Hex_Case`, `Invalid_Word`,
+  `Zero_Target` and `Data_Dump`. PROGMEM data that objdump dumps instead of disassembling is
+  checked by its bytes only. Lines we knowingly print differently are listed there as expected
+  mismatches.
+
+The corpus is C sources only (`corpus/src`, `corpus/manifest.txt`). `corpus/build.sh` builds
+them at -O0/1/2/3/s for atmega328p, atmega2560 and attiny85 into `corpus/out/` (git-ignored).
+The tool versions are pinned in `corpus/build.sh`, which refuses other versions unless
+`HOLODEC_CORPUS_ANY_TOOLCHAIN=1` and records them in `corpus/out/TOOLCHAIN.txt`; `--check`
+builds twice and requires identical files. The harness is `tools/oracle/avr_oracle.c`
+(`make -C tools/oracle`, self-test `tools/oracle/selftest.sh`). Both need Linux or WSL with
+`gcc-avr avr-libc binutils-avr libsimavr-dev libelf-dev`; the harness also needs a C compiler
+and make (`build-essential` on CI), and the corpus build's pin check also expects
+`libsimavr-dev`.
+
+The oracle tests skip when `HOLODEC_ORACLE` is unset, and the corpus tests when `corpus/out`
+is absent. When `HOLODEC_ORACLE` is set and the harness can't start, they fail. To run all:
+
+```
+make -C tools/oracle && corpus/build.sh        # Linux or WSL, from the repository root
+HOLODEC_ORACLE=build/oracle/avr_oracle odin test tests -vet -strict-style           # Linux
+HOLODEC_ORACLE="wsl -e build/oracle/avr_oracle" odin test tests -vet -strict-style  # Windows, bash
+```
+
+CI runs this in the `oracle` job on ubuntu-24.04 (`.github/workflows/ci.yml`), with
+`corpus/build.sh --check`. `tools/oracle/ci_check_log.sh` then fails the job if an oracle or
+corpus test skipped instead of running.
 
 ## AVR modelling assumptions
 
@@ -296,8 +355,10 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
   So do `lpm r30, Z+`, `lpm r31, Z+` and the same `elpm` forms, where simavr 1.6 lets the
   incremented pointer win.
 
-The differential test against simavr (`tests/oracle_step_test.odin`) lists these choices as
-`Modelling_Choice` entries in `tests/oracle_allow.odin`.
+The differential test against simavr (`tests/oracle_step_test.odin`) lists the choices where
+simavr differs (pointer accesses to registers, `lpm`/`elpm` Z+ into r30/r31) as
+`Modelling_Choice` entries in `tests/oracle_allow.odin`. `ld r26, X+` and the similar ld/st
+cases have no entry, by design: simavr also lets the loaded value win, so the two agree.
 
 ## Known bugs
 
@@ -312,3 +373,6 @@ The differential test against simavr (`tests/oracle_step_test.odin`) lists these
   `objdump_expected_mismatches`: the 11 relative jumps and calls whose target wraps, in
   attiny85 arith64-O0 and in the PROGMEM data that objdump disassembles in each device's
   globals-O0. The fix needs the flash size in `avr.Config` (device profiles).
+* `des` (XMEGA only) prints its operand in hex, `des 0x09`, where avr-objdump prints it in
+  decimal, `des 9` (`avr/decode.odin` `format`). The corpus has no `des`, so
+  `disassembly_matches_objdump` never reaches it. Not fixed.

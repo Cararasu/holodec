@@ -54,28 +54,34 @@ Today the per-instruction expectations come from reading the manual by hand. Thi
 replaces that with an independent oracle and adds the inputs later phases need.
 
 ### 1.1 Toolchain and corpus
-- [ ] Install `avr-gcc`, `avr-objdump` and `simavr` (easiest in WSL; MSYS2 also packages
-      avr-gcc).
-- [ ] `corpus/`: small C programs (the thesis examples, plus loops, switch statements,
+- [x] Install `avr-gcc`, `avr-objdump` and `simavr` (easiest in WSL; MSYS2 also packages
+      avr-gcc). (Ubuntu 24.04 packages in WSL and on CI, pinned in `corpus/build.sh`; the
+      harness uses the simavr library, `libsimavr-dev`.)
+- [x] `corpus/`: small C programs (the thesis examples, plus loops, switch statements,
       function pointers, structs, 8/16/32/64-bit arithmetic, division helpers, varargs).
       A script builds each at `-O0 -O1 -O2 -Os` for 2–3 devices (e.g. atmega328p,
       atmega2560) as ELF with debug info plus a stripped `.hex`.
-- [ ] Keep the corpus build reproducible (script + pinned toolchain version); commit sources,
-      not necessarily binaries.
+- [x] Keep the corpus build reproducible (script + pinned toolchain version); commit sources,
+      not necessarily binaries. (Sources only; `corpus/build.sh --check` builds twice on CI.)
 
 ### 1.2 Differential testing against simavr
-- [ ] A small C harness on simavr's library: set registers, SREG, SP and a memory window,
+- [x] A small C harness on simavr's library: set registers, SREG, SP and a memory window,
       execute exactly one instruction, dump the state. Called from Odin as a subprocess
       (start with JSON lines; `foreign import` later if needed).
-- [ ] Per opcode class, generate random machine states (biased toward edge values: 0x00,
+- [x] Per opcode class, generate random machine states (biased toward edge values: 0x00,
       0x7F, 0x80, 0xFF, carry in/out) and compare simavr's result with `ir.execute`.
-- [ ] Run it over every decodable opcode word, not just a hand-picked list.
+- [x] Run it over every decodable opcode word (except the exclusions listed in src/README.md),
+      not just a hand-picked list.
 - [ ] Fix every mismatch, or record it as a documented modelling choice (e.g. the undefined
-      `ld r26, X+` cases).
-- [ ] Cross-check the decoder text against `avr-objdump` for the whole corpus.
+      `ld r26, X+` cases). (Single steps: done. Open: the relative-jump wrap found by the call
+      mode, a known bug until the fix at integration; tick then.)
+- [x] Cross-check the decoder text against `avr-objdump` for the whole corpus.
 
 **Exit:** 0 unexplained mismatches over N≥1000 random states per opcode class; disassembly
-matches `avr-objdump` for every corpus binary.
+matches `avr-objdump` for every corpus binary. (Single-step part met: 0 unexplained mismatches
+with N = 1000 per class on atmega328p and atmega2560. The objdump part still has 11 expected
+mismatches from the relative-jump wrap; it is met, and this exit done, after the fix at
+integration.)
 
 ### 1.3 Device profiles
 - [x] Replace `avr.Config` booleans with device profiles in a data file: flash size, return
@@ -325,6 +331,30 @@ Start only after phase 6 works for AVR.
   is missed. Keeping it as a `Heuristic` fact (shown, revocable) is the mitigation.
 - **Self-modifying code / `spm`:** out of scope; `spm` is an opaque intrinsic and the output
   should say so.
+- **simavr 1.6 as the oracle:** old (2018), but it is what Ubuntu 24.04 ships; not built from
+  source. Its bugs look like lifter bugs, so they become `Oracle_Bug` entries in
+  `tests/oracle_allow.odin` that cite the manual. One so far: a taken skip over `adiw`/`sbiw`
+  with K mod 16 = 12..15 skips 4 bytes, as if the next word were `jmp`/`call`.
+- **Undefined-behaviour modelling choices** (`ld r26, X+` and the like, `lpm/elpm r30/r31, Z+`)
+  are not checked against hardware (src/README.md "AVR modelling assumptions").
+- **Code targets beyond the flash size:** absolute targets at or beyond the end of flash
+  (`jmp`/`call`, `ijmp`/`icall`, `eijmp`/`eicall`, `ret`/`reti`) are compared, but the lifter and
+  simavr both leave them unwrapped, while the hardware wraps at the flash size. So they are not
+  checked against hardware. Revisit with device profiles (1.3).
+- **Relative-jump wrap is not single-stepped:** single steps keep the PC 4 KiB from the ends of
+  flash, so the wrap of `rjmp`/`rcall`/`brXX` at the end of flash is covered only by the call
+  mode and the objdump check. Add an explicit wrap probe once profiles give the flash size
+  (1.3). The current wrap bug is in src/README.md "Known bugs".
+- **Peripheral I/O is not checked:** I/O instructions on addresses simavr hooks are not
+  single-stepped, and `lds`/`sts` never use them. Pointer and stack accesses to them are
+  refused by the harness and never single-stepped either. The lifter treats them as plain
+  memory. Revisit when profiles mark volatile regions (1.3, phase 5).
+- **Odin version:** the code is developed on `dev-2026-10-nightly`, while CI pins release
+  `dev-2026-03` (to move to `dev-2026-10` at integration). The oracle client uses `core:os`
+  process and pipe calls, which may differ between releases; CI on the pinned release is the
+  check.
+- **XMEGA-only `des`:** decoded, but not lifted and not single-stepped, and its operand is
+  spelled differently from objdump (src/README.md "Known bugs").
 - **Scope creep:** types, a GUI and the second architecture are the usual time sinks. Each
   starts only after its prerequisite phase meets its exit criteria.
 - **Perf bound in CI:** the 2000 ms timing test on `media_unit_fw.hex` only catches slowdowns
