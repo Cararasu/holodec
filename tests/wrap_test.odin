@@ -124,4 +124,9 @@ relative_jump_wrap_without_device :: proc(t: ^testing.T) {
 	if testing.expect(t, m_ok, "atmega328p profile missing") {
 		testing.expect_value(t, avr.code_wrap(m), u64(0x8000))
 	}
+	// Sizes that are not a power of two round up (the PC is a plain counter), and the
+	// wrap never exceeds the 24-bit code space.
+	testing.expect_value(t, avr.code_wrap(avr.Profile{flash_bytes = 36864}), u64(0x10000)) // 32 KiB + 4 KiB boot
+	testing.expect_value(t, avr.code_wrap(avr.Profile{flash_bytes = 24576}), u64(0x8000))
+	testing.expect_value(t, avr.code_wrap(avr.Profile{flash_bytes = 1 << 25}), avr.CODE_WRAP)
 }

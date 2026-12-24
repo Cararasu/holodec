@@ -310,8 +310,8 @@ Against simavr 1.6 and avr-objdump (roadmap 1.2):
   `avr.format`, line by line, after the seven normalisation rules of `objdump_rules` in
   `tests/objdump_test.odin`: `Whitespace`, `Comment`, `Relative`, `Hex_Case`, `Invalid_Word`,
   `Zero_Target` and `Data_Dump`. PROGMEM data that objdump dumps instead of disassembling is
-  checked by its bytes only. Lines we knowingly print differently are listed there as expected
-  mismatches.
+  checked by its bytes only. Lines we knowingly print differently would be listed there as
+  expected mismatches (none today).
 
 The corpus is C sources only (`corpus/src`, `corpus/manifest.txt`). `corpus/build.sh` builds
 them at -O0/1/2/3/s for atmega328p, atmega2560 and attiny85 into `corpus/out/` (git-ignored).

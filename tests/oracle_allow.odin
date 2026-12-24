@@ -345,7 +345,6 @@ oracle_call_allow_list_is_documented :: proc(t: ^testing.T) {
 				"%q: an oracle bug must cite the manual", e.name)
 		}
 	}
-
 }
 
 @(private="file")
