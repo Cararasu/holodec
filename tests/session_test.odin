@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
+import "core:odin/tokenizer"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -607,4 +608,95 @@ session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, normal.uses, 0)
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// Prints, ends the process or gives up: what only the CLI may do. Works on tokens, so comments and
+// strings don't count. The calls are found by the usual names of core:os and core:fmt, so importing
+// one of these under another name is reported as well. Returns "line: what it is" for each place.
+@(private = "file")
+cli_only_calls :: proc(src: string) -> []string {
+	found := make([dynamic]string, context.temp_allocator)
+	tok: tokenizer.Tokenizer
+	tokenizer.init(&tok, src, "")
+	a, b: tokenizer.Token // the two before c
+	for {
+		c := tokenizer.scan(&tok)
+		if c.kind == .EOF do break
+		if c.kind == .Comment do continue
+		member := a.kind == .Ident && b.kind == .Period && c.kind == .Ident
+		switch {
+		case member && a.text == "os" && c.text == "exit",
+		     member && a.text == "os" && (c.text == "stdout" || c.text == "stderr"),
+		     member && a.text == "fmt" && strings.has_prefix(c.text, "print"),
+		     member && a.text == "fmt" && strings.has_prefix(c.text, "eprint"):
+			append(&found, fmt.tprintf("%d: %s.%s", c.pos.line, a.text, c.text))
+		case b.kind == .Ident && strings.has_prefix(b.text, "panic") && c.kind == .Open_Paren:
+			append(&found, fmt.tprintf("%d: %s", b.pos.line, b.text))
+		case a.kind == .Import && b.kind == .Ident && c.kind == .String:
+			path := strings.trim(c.text, "\"`")
+			if path == "core:os" && b.text != "os" || path == "core:fmt" && b.text != "fmt" {
+				append(&found, fmt.tprintf("%d: import %s %s", c.pos.line, b.text, c.text))
+			}
+		}
+		a, b = b, c
+	}
+	return found[:]
+}
+
+// The folders under src/ are the library, the files directly in it are the CLI. An error is a
+// value there: a server or another program must be able to go on after it.
+@(test)
+library_does_not_print_or_exit :: proc(t: ^testing.T) {
+	// The check itself.
+	for call in ([?]string{
+		"os.exit(1)", "fmt.print(x)", "fmt.printfln(`a`)", "fmt.eprint(x)", "fmt.eprintln(x)",
+		"fmt.fprint(os.stderr, x)", "panic(`a`)", "fmt.panicf(`a`)", "f(); /* a */ os . exit(0)",
+	}) {
+		src := fmt.tprintf("package p\nf :: proc() {{\n\t%s\n}}\n", call)
+		testing.expectf(t, len(cli_only_calls(src)) == 1, "not found: %s", call)
+	}
+	for call in ([?]string{
+		"// os.exit(1)", "/* panic(a) /* fmt.print(a) */ */", "x = \"os.exit(1)\"", "x = `fmt.print(a) panic(a)`",
+		"fmt.sbprint(&sb, x)", "fmt.tprintf(`a`)", "fmt.bprintf(b[:], `a`)", "os.remove(x)", "print(x)",
+	}) {
+		src := fmt.tprintf("package p\nf :: proc() {{\n\t%s\n}}\n", call)
+		testing.expectf(t, len(cli_only_calls(src)) == 0, "found, but allowed: %s", call)
+	}
+	for decl in ([?]string{
+		"import o \"core:os\"", "import f \"core:fmt\"", "import o `core:os`", "import fmt \"core:os\"",
+		"import /* a */ o \"core:os\"",
+	}) {
+		src := fmt.tprintf("package p\n%s\nf :: proc() {{\n}}\n", decl)
+		testing.expectf(t, len(cli_only_calls(src)) == 1, "not found: %s", decl)
+	}
+	for decl in ([?]string{
+		"import \"core:os\"", "import os \"core:os\"", "import fmt \"core:fmt\"", "import s \"core:strings\"",
+		"// import o \"core:os\"",
+	}) {
+		src := fmt.tprintf("package p\n%s\nf :: proc() {{\n}}\n", decl)
+		testing.expectf(t, len(cli_only_calls(src)) == 0, "found, but allowed: %s", decl)
+	}
+
+	top, top_err := os.read_all_directory_by_path("src", context.allocator)
+	defer os.file_info_slice_delete(top, context.allocator)
+	testing.expectf(t, top_err == nil, "cannot read src: %v", top_err)
+	files := 0
+	for dir in top {
+		if dir.type != .Directory do continue
+		w := os.walker_create(dir.fullpath)
+		defer os.walker_destroy(&w)
+		for info in os.walker_walk(&w) {
+			if info.type != .Regular || !strings.has_suffix(info.name, ".odin") do continue
+			data, err := os.read_entire_file(info.fullpath, context.allocator)
+			defer delete(data)
+			if !testing.expectf(t, err == nil, "cannot read %s: %v", info.fullpath, err) do continue
+			files += 1
+			for call in cli_only_calls(string(data)) {
+				testing.expectf(t, false, "%s:%s: only src/main.odin may do this", info.fullpath, call)
+			}
+		}
+		path, err := os.walker_error(&w)
+		testing.expectf(t, err == nil, "cannot read %s: %v", path, err)
+	}
+	testing.expect(t, files > 0, "no library file found; run the tests in the root of the repository")
 }

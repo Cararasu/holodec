@@ -19,6 +19,11 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
 L2+          signatures, SSA, AST: not written yet
 ```
 
+`src/main.odin` is `holodec.exe`, the command line tool on top of `session`. It parses the
+arguments, prints and picks the exit code. The packages in the folders below it are the library:
+they never print and never end the process (`library_does_not_print_or_exit` in
+`tests/session_test.odin`). The one exception is a failed `assert`, which is a bug in holodec.
+
 ## Build and test
 
 ```
@@ -80,8 +85,11 @@ prints the options (see below).
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-no-heuristic`, `-facts`,
 `-project=FILE`, `-save`. User facts are read from `<file>.holodec.json` if it exists and
 written there (or to `-project=FILE`) only with `-save`. `-device` takes a device (`atmega328p`) or a
-generic core (`avr5`), case-insensitive; an unknown name exits 2 and lists the known ones
-(checked after the input file has loaded, so a missing file exits 1 first).
+generic core (`avr5`), case-insensitive; an unknown name exits 2 and lists the known ones.
+The inputs are checked in the order project file, input file, device, and only the first error is
+printed. The exit code is 2 for a bad option, no input file given, an unknown device, an ELF for a
+core that is not supported (avrtiny, where no other argument helps) and no entry points, and 1 for
+any other error.
 `-pc3`, `-rampz` and `-eind` override the chosen profile. When a device is known, the second
 output line says which one: `; device atmega328p (avr5, from -device)`, plus any overrides.
 
@@ -273,12 +281,12 @@ error, naming the entry where there is one, and the store stays unchanged,
 because a silent default would quietly change the analysis. `project_save` writes
 `<path>.tmp` and renames it over the file, so a failed write keeps the old file.
 
-**Command line.** `src/session.odin` builds the store in this order: project file, entry
-seeds (`session.add_seeds`; `-no-default-entry` leaves out `.Default_Entry`), command-line
-flags. So saved suppressions apply to the recomputed facts, and flags replace saved user facts
-on the same key. Then `main` runs `functions.update`, which adds its own facts. `-save` writes
-only after that has found at least one entry, so a run that exits with "no entry points"
-changes no file. Facts of the analysis are never saved.
+**Command line.** `session.open` fills the store with the project file, then the entry seeds
+(`session.add_seeds`; `-no-default-entry` leaves out `.Default_Entry`); `src/main.odin` then
+applies the command-line flags. So saved suppressions apply to the recomputed facts, and flags
+replace saved user facts on the same key. Then `session.update` adds the facts of the analysis.
+`-save` writes only after that has found at least one entry, so a run that exits with "no entry
+points" changes no file. Facts of the analysis are never saved.
 `-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
 and `-noreturn=ADDR` (also makes the address an entry, unless `-noentry` is given for it) add
 `User` facts with note "command line"; `-no-heuristic` disables the
@@ -473,8 +481,8 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
 ## Session library
 
 Package `session` is what other programs link against: a binary with its facts and results in
-one value, without printing and without ending the process. The command line does not use it yet,
-except for `add_seeds`; it still has its own copy of the steps in `src/session.odin`.
+one value, without printing and without ending the process. The command line tool
+(`src/main.odin`) is such a program and the longest example.
 
 ```odin
 s, err := session.open({binary_path = "fw.hex"})
@@ -497,7 +505,8 @@ save_err := session.save(s)  // to fw.hex.holodec.json
   `apply_flag` (a parsed command-line flag). They name a fact by key and source: ids last only
   until the next change or update. The packages below may read a session, never change it.
 * Errors are values: `kind` for decisions, `text` for the user, plus the error of the layer below.
-  "No entry points" is no error here; the caller decides what to do about it.
+  "No entry points" is no error here; the caller decides what to do about it (the command line
+  refuses the run before it saves).
 * `save` writes the decisions whatever the results look like, to the file `open` was given or found.
   Device, overrides and options are not saved.
 * `write_listing` and `write_facts` append what the command line prints (the listing, and `-facts` with
