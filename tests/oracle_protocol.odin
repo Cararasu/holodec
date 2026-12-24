@@ -39,8 +39,8 @@ Oracle_Cpu :: struct {
 	eind:  u8,
 }
 
-// One single-step request. Further request kinds (`call`, step 9) get their own
-// struct, encoder and decoder next to these.
+// One single-step request. The `call` request has its own struct, encoder and
+// decoder below.
 Oracle_Step_Request :: struct {
 	id:        int,
 	using cpu: Oracle_Cpu,
@@ -58,6 +58,42 @@ Oracle_Step_Response :: struct {
 	run_state:    string, // simavr's cpu state after the step ("state" on the wire)
 	log:          []string,
 	error:        string,
+}
+
+// One whole-function call (call mode, decision 9): load `elf` (a path relative to
+// the current directory) on `mcu`, run from reset to `init_until`, set the `args`
+// windows over the register file (addr = register number) and r1 = 0, put `stack`
+// below SP (stack[0] at the lowest address), push `sentinel` as the return
+// address, and run from `entry` until PC == sentinel or `max_steps`. The answer
+// carries data[dump_lo:dump_hi].
+Oracle_Call_Request :: struct {
+	id:         int,
+	elf:        string,
+	mcu:        string,
+	init_until: int,
+	entry:      int,
+	sentinel:   int,
+	max_steps:  int,
+	args:       []Oracle_Window,
+	stack:      []u8,
+	dump_lo:    int,
+	dump_hi:    int,
+}
+
+// The answer to a call. `result` is "returned", "step_limit" or "crashed" (with
+// `reason`). `pc` is where the run stopped, `steps` counts the instructions of the
+// call, `init_steps` those from reset to init_until; a crashed step is not counted,
+// and `pc` is its address. If `error` is set, only `id` is meaningful.
+Oracle_Call_Response :: struct {
+	id:         int,
+	result:     string,
+	reason:     string,
+	init_steps: int,
+	steps:      int,
+	using cpu:  Oracle_Cpu,
+	data:       []Oracle_Window, // the dump range, then the stack (lowest SP + 1 to ramend)
+	log:        []string,
+	error:      string,
 }
 
 // The answer to `init`. Bounds are data/flash addresses as simavr reports them;
@@ -120,6 +156,33 @@ oracle_encode_step :: proc(b: ^strings.Builder, r: Oracle_Step_Request) {
 	oracle_write_windows(b, r.flash)
 	strings.write_string(b, `,"data":`)
 	oracle_write_windows(b, r.data)
+	strings.write_byte(b, '}')
+}
+
+// Writes one call request like oracle_encode_step, without a newline.
+oracle_encode_call :: proc(b: ^strings.Builder, r: Oracle_Call_Request) {
+	strings.write_string(b, `{"op":"call","id":`)
+	strings.write_int(b, r.id)
+	strings.write_string(b, `,"elf":`)
+	oracle_write_json_string(b, r.elf)
+	strings.write_string(b, `,"mcu":`)
+	oracle_write_json_string(b, r.mcu)
+	strings.write_string(b, `,"init_until":`)
+	strings.write_int(b, r.init_until)
+	strings.write_string(b, `,"entry":`)
+	strings.write_int(b, r.entry)
+	strings.write_string(b, `,"sentinel":`)
+	strings.write_int(b, r.sentinel)
+	strings.write_string(b, `,"max_steps":`)
+	strings.write_int(b, r.max_steps)
+	strings.write_string(b, `,"args":`)
+	oracle_write_windows(b, r.args)
+	strings.write_string(b, `,"stack":"`)
+	oracle_write_hex(b, r.stack)
+	strings.write_string(b, `","dump_lo":`)
+	strings.write_int(b, r.dump_lo)
+	strings.write_string(b, `,"dump_hi":`)
+	strings.write_int(b, r.dump_hi)
 	strings.write_byte(b, '}')
 }
 
@@ -193,6 +256,24 @@ Wire_Step_Response :: struct {
 }
 
 @(private="file")
+Wire_Call_Response :: struct {
+	id:         int,
+	result:     string,
+	reason:     string,
+	init_steps: int,
+	steps:      int,
+	pc:         int,
+	regs:       string,
+	sreg:       int,
+	sp:         int,
+	rampz:      int,
+	eind:       int,
+	data:       []Wire_Window,
+	log:        []string,
+	error:      string,
+}
+
+@(private="file")
 Wire_Marker :: struct {
 	op: string,
 	n:  int,
@@ -239,6 +320,48 @@ oracle_decode_step :: proc(line: string, allocator, scratch: runtime.Allocator) 
 	}
 	r.other_writes = slice.clone(w.other_writes, allocator)
 	r.run_state = strings.clone(w.state, allocator)
+	r.log = make([]string, len(w.log), allocator)
+	for s, i in w.log do r.log[i] = strings.clone(s, allocator)
+	return
+}
+
+// Like oracle_decode_step: the result never points into `scratch`.
+oracle_decode_call :: proc(line: string,
+	allocator, scratch: runtime.Allocator) -> (r: Oracle_Call_Response, err: Oracle_Error) {
+	w: Wire_Call_Response
+	if json.unmarshal_string(line, &w, .JSON, scratch) != nil do return {}, .Bad_Json
+	r.id = w.id
+	if w.error != "" {
+		r.error = strings.clone(w.error, allocator)
+		return
+	}
+	switch w.result {
+	case "returned", "step_limit", "crashed":
+	case:
+		return {}, .Bad_Response
+	}
+	if !oracle_parse_hex(w.regs, r.regs[:]) do return {}, .Bad_Response
+	if !(0 <= w.pc && 0 <= w.steps && 0 <= w.init_steps && 0 <= w.sreg && w.sreg <= 0xFF &&
+			0 <= w.sp && w.sp <= 0xFFFF && 0 <= w.rampz && w.rampz <= 0xFF &&
+			0 <= w.eind && w.eind <= 0xFF) {
+		return {}, .Bad_Response
+	}
+	r.result = strings.clone(w.result, allocator)
+	r.reason = strings.clone(w.reason, allocator)
+	r.init_steps = w.init_steps
+	r.steps = w.steps
+	r.pc = w.pc
+	r.sreg = u8(w.sreg)
+	r.sp = u16(w.sp)
+	r.rampz = u8(w.rampz)
+	r.eind = u8(w.eind)
+	r.data = make([]Oracle_Window, len(w.data), allocator)
+	for ww, i in w.data {
+		if ww.addr < 0 || len(ww.hex) % 2 != 0 do return {}, .Bad_Response
+		bytes := make([]u8, len(ww.hex) / 2, allocator)
+		if !oracle_parse_hex(ww.hex, bytes) do return {}, .Bad_Response
+		r.data[i] = {addr = ww.addr, bytes = bytes}
+	}
 	r.log = make([]string, len(w.log), allocator)
 	for s, i in w.log do r.log[i] = strings.clone(s, allocator)
 	return

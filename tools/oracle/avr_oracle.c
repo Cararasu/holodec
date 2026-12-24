@@ -15,6 +15,18 @@
  *     -> {"id":N,"pc":..,"regs":..,"sreg":..,"sp":..,"rampz":..,"eind":..,
  *         "data":[..],"other_writes":[{"addr":..,"val":..}],"state":"..",
  *         "cycles":..,"log":[..]}
+ *   {"op":"call","id":N,"elf":"corpus/out/..elf","mcu":..,"init_until":..,
+ *    "entry":..,"sentinel":..,"max_steps":..,"args":[{"addr":reg,"hex":".."}],
+ *    "stack":"<hex>","dump_lo":..,"dump_hi":..}
+ *     -> {"id":N,"result":"returned|step_limit|crashed","reason":"..",
+ *         "init_steps":..,"steps":..,"pc":..,"regs":..,"sreg":..,"sp":..,
+ *         "rampz":..,"eind":..,"data":[{"addr":dump_lo,"hex":".."},
+ *         {"addr":min_sp+1,"hex":".."}],"log":[..]}
+ *     Whole-function call mode, see "call" below. args are windows over the
+ *     register file (addr = register number); stack and the dump range
+ *     [dump_lo, dump_hi) are optional; reason only with "crashed". The second
+ *     data window is the stack, from the lowest SP of the call to ramend. The
+ *     elf path is relative to the current directory.
  *   {"op":"flush"}, {"op":"quit"}
  *
  * rampz and eind are required on devices that have them. Pointer and stack
@@ -30,6 +42,7 @@
  * into the response's `log`.
  */
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -43,10 +56,12 @@
 #include <sim_avr.h>
 #include <sim_core.h>
 #include <avr_flash.h>
+#include <sim_elf.h>
 
 #define MAX_WINDOWS     64
 #define MAX_LOG_ENTRIES 32
 #define MAX_LOG_TEXT    1024
+#define MAX_STACK_ARGS  64
 
 // --- growable byte buffer ------------------------------------------------------
 
@@ -125,6 +140,7 @@ static long long n_out;      // their count
 static uint8_t * snapshot;   // data[] before the step, for other_writes
 static unsigned long long stale_cycles; // test knob, see main()
 static int stdout_noise;                // test knob, see main()
+static long long crash_step = -1;       // test knob, see main()
 
 // The current step's log: comma-separated JSON strings, ready to paste.
 static int in_step;
@@ -232,11 +248,23 @@ typedef struct {
 	uint8_t regs[32];
 	window_t flash[MAX_WINDOWS], data[MAX_WINDOWS];
 	int n_flash, n_data;
+	// call only
+	char elf[512];
+	int has_elf;
+	long long init_until, entry, sentinel, max_steps, dump_lo, dump_hi;
+	window_t args[MAX_WINDOWS]; // over the register file: addr is the register number
+	int n_args;
+	uint8_t stack[MAX_STACK_ARGS];
+	int n_stack;
 	buf_t bytes; // window contents
 	buf_t str;   // scratch for string values
 } request_t;
 
-enum { HAS_PC = 1, HAS_SREG = 2, HAS_SP = 4, HAS_RAMPZ = 8, HAS_EIND = 16, HAS_REGS = 32 };
+enum {
+	HAS_PC = 1, HAS_SREG = 2, HAS_SP = 4, HAS_RAMPZ = 8, HAS_EIND = 16, HAS_REGS = 32,
+	HAS_INIT_UNTIL = 64, HAS_ENTRY = 128, HAS_SENTINEL = 256, HAS_MAX_STEPS = 512,
+	HAS_DUMP_LO = 1024, HAS_DUMP_HI = 2048,
+};
 
 typedef struct {
 	const char * p, * start, * end;
@@ -525,9 +553,9 @@ done:
 static int parse_request(parser_t * ps, request_t * r)
 {
 	r->op[0] = 0;
-	r->has_id = r->has_mcu = 0;
+	r->has_id = r->has_mcu = r->has_elf = 0;
 	r->has = 0;
-	r->n_flash = r->n_data = 0;
+	r->n_flash = r->n_data = r->n_args = r->n_stack = 0;
 	r->bytes.len = 0;
 
 	buf_t key = {0};
@@ -582,6 +610,34 @@ static int parse_request(parser_t * ps, request_t * r)
 			} else if (!strcmp(k, "data")) {
 				if (!parse_windows(ps, r, r->data, &r->n_data))
 					goto done;
+			} else if (!strcmp(k, "args")) {
+				if (!parse_windows(ps, r, r->args, &r->n_args))
+					goto done;
+			} else if (!strcmp(k, "elf")) {
+				if (!parse_string(ps, &r->str))
+					goto done;
+				if (r->str.len >= sizeof r->elf) {
+					fail(ps, "elf path too long");
+					goto done;
+				}
+				memcpy(r->elf, r->str.p, r->str.len + 1);
+				r->has_elf = 1;
+			} else if (!strcmp(k, "stack")) {
+				if (!parse_string(ps, &r->str))
+					goto done;
+				if (r->str.len % 2 || r->str.len / 2 > MAX_STACK_ARGS) {
+					fail(ps, "stack must be an even number of hex digits, at most 64 bytes");
+					goto done;
+				}
+				r->n_stack = (int)(r->str.len / 2);
+				for (int i = 0; i < r->n_stack; i++) {
+					int hi = hex_digit(r->str.p[2 * i]), lo = hex_digit(r->str.p[2 * i + 1]);
+					if (hi < 0 || lo < 0) {
+						fail(ps, "bad hex digit in stack");
+						goto done;
+					}
+					r->stack[i] = (uint8_t)(hi << 4 | lo);
+				}
 			} else {
 				static const struct { const char * name; unsigned bit; size_t off; } ints[] = {
 					{"pc", HAS_PC, offsetof(request_t, pc)},
@@ -589,6 +645,12 @@ static int parse_request(parser_t * ps, request_t * r)
 					{"sp", HAS_SP, offsetof(request_t, sp)},
 					{"rampz", HAS_RAMPZ, offsetof(request_t, rampz)},
 					{"eind", HAS_EIND, offsetof(request_t, eind)},
+					{"init_until", HAS_INIT_UNTIL, offsetof(request_t, init_until)},
+					{"entry", HAS_ENTRY, offsetof(request_t, entry)},
+					{"sentinel", HAS_SENTINEL, offsetof(request_t, sentinel)},
+					{"max_steps", HAS_MAX_STEPS, offsetof(request_t, max_steps)},
+					{"dump_lo", HAS_DUMP_LO, offsetof(request_t, dump_lo)},
+					{"dump_hi", HAS_DUMP_HI, offsetof(request_t, dump_hi)},
 				};
 				size_t i;
 				for (i = 0; i < sizeof ints / sizeof ints[0]; i++)
@@ -753,8 +815,11 @@ static const avr_flash_t * flash_module(const avr_t * a)
 // simavr checks neither LPM/ELPM addresses against the flash size nor, after it
 // has logged a bad data address, the access itself, so such a step would read or
 // write outside its buffers. This finds those cases before the step from the
-// opcode and the state; it returns an error message or NULL.
-static const char * risky_access(const avr_t * a, char * msg, size_t cap)
+// opcode and the state; it returns an error message or NULL. With `const_io`,
+// constant-address accesses to hooked I/O (in, out, sbi, cbi, sbic, sbis, lds,
+// sts) are refused too: the call mode runs whole functions, so no client can
+// exclude them beforehand.
+static const char * risky_access(const avr_t * a, int const_io, char * msg, size_t cap)
 {
 	uint32_t pc = a->pc;
 	uint16_t op = flash16(a, pc);
@@ -806,6 +871,14 @@ static const char * risky_access(const avr_t * a, char * msg, size_t cap)
 	} else if (op == 0x9508 || op == 0x9518) { // ret, reti
 		data_lo = (uint16_t)(sp + 1);
 		data_n = as;
+	} else if ((op & 0xF000) == 0xB000) { // in, out
+		data_lo = (((op >> 5) & 0x30) | (op & 0xF)) + 0x20;
+		data_n = 1;
+		computed = 0;
+	} else if ((op & 0xFC00) == 0x9800) { // cbi, sbic, sbi, sbis
+		data_lo = ((op >> 3) & 0x1F) + 0x20;
+		data_n = 1;
+		computed = 0;
 	} else if (op == 0x95E8) { // spm
 		const avr_flash_t * f = flash_module(a);
 		if (f && avr_regbit_get((avr_t *)a, f->selfprgen)) {
@@ -825,8 +898,10 @@ static const char * risky_access(const avr_t * a, char * msg, size_t cap)
 		// I/O stay allowed. Constant-address I/O instructions (in, out, sbi, cbi,
 		// lds, sts) show their address in the opcode; the client excludes the
 		// hooked ones itself (plan decision 10).
-		if (computed && addr >= 0x20 && AVR_DATA_TO_IO(addr) < MAX_IOs && is_hooked(a, AVR_DATA_TO_IO(addr))) {
-			snprintf(msg, cap, "pointer or stack access to hooked i/o 0x%x", addr);
+		if ((computed || const_io) && addr >= 0x20 && AVR_DATA_TO_IO(addr) < MAX_IOs &&
+				is_hooked(a, AVR_DATA_TO_IO(addr))) {
+			snprintf(msg, cap, "%s access to hooked i/o 0x%x",
+				computed ? "pointer or stack" : "constant-address", addr);
 			return msg;
 		}
 	}
@@ -920,7 +995,7 @@ static void do_step(request_t * r)
 	avr->pc = (avr_flashaddr_t)r->pc;
 
 	char msg[160];
-	const char * risk = risky_access(avr, msg, sizeof msg);
+	const char * risk = risky_access(avr, 0, msg, sizeof msg);
 	if (risk) {
 		respond_error(r, 0, "%s", risk);
 		return;
@@ -1000,6 +1075,369 @@ static void do_step(request_t * r)
 	n_out++;
 }
 
+// --- call ----------------------------------------------------------------------
+//
+// Whole-function call mode (oracle plan, decision 9). A call request names an ELF
+// and an mcu; the device is made, the firmware loaded, and the program run from
+// reset until PC == init_until (main), so the C runtime's .data copy and .bss
+// clear run. The state there is kept, so further calls with the same (elf, mcu,
+// init_until) start from it without loading or running the runtime again; any
+// other key replaces the cached device. The call device is separate from the
+// init/step device. The file must be an AVR ELF with code (elf_read_firmware
+// accepts anything and loads nothing), of the mcu's architecture where
+// elf_mcu_arch knows it.
+//
+// Each call then sets the argument registers (args), r1 = 0, writes `stack` below
+// SP (stack[0] ends at the lowest address, SP+1 after the push, as a caller's
+// pushes leave stack-passed arguments), pushes `sentinel` / 2 as a pc_bytes-byte
+// return address (low byte at the old SP, as call does), sets PC = entry and
+// steps until PC == sentinel (returned) or max_steps instructions (step_limit).
+// The reply dumps [dump_lo, dump_hi) and the stack from the lowest SP of the call
+// (+1, the lowest byte a push or call can write) to ramend, so frame stores the
+// function never reads back are compared too.
+//
+// Steps are single avr_run_one calls with run_cycle_count = 0, as in step: no
+// avr_run, so no timers and no interrupts. Before each step, an instruction that
+// would access hooked I/O (by pointer, stack or constant address), data beyond
+// ramend, or flash beyond flashend (lpm/elpm), and a PC outside flash, end the
+// call with result "crashed" and a reason, without running it; so does simavr
+// crashing in the step (state cpu_Crashed after avr_run_one). Either way the step
+// is not counted and `pc` is the address of its instruction, as the IR side
+// reports a lift or execution error; the machine state after a crash may include
+// effects of the crashed instruction. The init phase has the same guards and ends
+// with an error response if it crashes or does not reach init_until within
+// CALL_INIT_MAX_STEPS.
+
+#define CALL_INIT_MAX_STEPS 10000000LL
+
+// The AVR architecture (e_flags & EF_AVR_MACH, avr-gcc's -mmcu family) of the
+// corpus devices. simavr's cores do not record it, so other mcus are not checked.
+#define EF_AVR_MACH 0x7F
+static const struct {
+	const char * mcu;
+	unsigned arch;
+} elf_mcu_arch[] = {
+	{"atmega328p", 5},
+	{"atmega2560", 6},
+	{"attiny85", 25},
+};
+
+// Checks that `path` is a 32-bit little-endian AVR ELF built for `mcu`. Returns 0,
+// or 1 with an error message.
+static int check_elf(const char * path, const char * mcu, char * err, size_t cap)
+{
+	unsigned char h[sizeof(Elf32_Ehdr)];
+	FILE * f = fopen(path, "rb");
+	if (!f) {
+		snprintf(err, cap, "cannot read %.200s: %s", path, strerror(errno));
+		return 1;
+	}
+	size_t n = fread(h, 1, sizeof h, f); // 0 for a directory (EISDIR)
+	fclose(f);
+	if (n < sizeof h || memcmp(h, ELFMAG, SELFMAG) != 0) {
+		snprintf(err, cap, "%.200s is not an ELF file", path);
+		return 1;
+	}
+	if (h[EI_CLASS] != ELFCLASS32 || h[EI_DATA] != ELFDATA2LSB) {
+		snprintf(err, cap, "%.200s is not a 32-bit little-endian ELF", path);
+		return 1;
+	}
+	unsigned machine = h[offsetof(Elf32_Ehdr, e_machine)] |
+		(unsigned)h[offsetof(Elf32_Ehdr, e_machine) + 1] << 8;
+	if (machine != EM_AVR) {
+		snprintf(err, cap, "%.200s is not an AVR ELF (e_machine %u)", path, machine);
+		return 1;
+	}
+	unsigned arch = h[offsetof(Elf32_Ehdr, e_flags)] & EF_AVR_MACH;
+	for (size_t i = 0; i < sizeof elf_mcu_arch / sizeof elf_mcu_arch[0]; i++) {
+		if (strcmp(elf_mcu_arch[i].mcu, mcu) == 0 && elf_mcu_arch[i].arch != arch) {
+			snprintf(err, cap, "%.200s is built for avr%u, %s is avr%u", path, arch, mcu,
+				elf_mcu_arch[i].arch);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static struct {
+	avr_t * avr; // NULL: nothing cached
+	char elf[512];
+	char mcu[64];
+	long long init_until;
+	long long init_steps;
+	uint8_t * data;   // data[0..ramend] at init_until
+	uint8_t sreg[8];
+	int8_t interrupt_state;
+} call_dev;
+
+static void call_dev_drop(void)
+{
+	// avr_terminate leaves about 6 KB of libsimavr's IRQ allocations behind per
+	// device; that leak is known and inside the library.
+	if (call_dev.avr) {
+		avr_terminate(call_dev.avr);
+		free(call_dev.avr);
+	}
+	free(call_dev.data);
+	memset(&call_dev, 0, sizeof call_dev);
+}
+
+static void firmware_free(elf_firmware_t * fw)
+{
+	free(fw->flash);
+	free(fw->eeprom);
+	free(fw->fuse);
+	free(fw->lockbits);
+#if ELF_SYMBOLS
+	for (uint32_t i = 0; i < fw->symbolcount; i++)
+		free(fw->symbol[i]);
+	free(fw->symbol);
+#endif
+}
+
+// One guarded step of the call mode. Returns 0, or 1 with `reason` set if the
+// step was refused or simavr crashed in it; then PC is the step's instruction.
+// `index` is the step's number in the call, -1 in the init phase.
+static int call_step(avr_t * a, long long index, char * reason, size_t cap)
+{
+	if (a->pc & 1 || a->pc >= a->flashend) {
+		snprintf(reason, cap, "pc 0x%x outside flash or odd", a->pc);
+		return 1;
+	}
+	if (risky_access(a, 1, reason, cap))
+		return 1;
+	avr_flashaddr_t pc = a->pc;
+	a->state = cpu_Running;
+	a->run_cycle_count = 0;
+	a->pc = avr_run_one(a);
+	if (index >= 0 && index == crash_step)
+		avr_sadly_crashed(a, 0);
+	if (a->state == cpu_Crashed) {
+		snprintf(reason, cap, "simavr crashed at pc 0x%x (see log)", pc);
+		a->pc = pc;
+		return 1;
+	}
+	return 0;
+}
+
+// Makes the cached device for the request if it is not the cached one. Returns 0,
+// or 1 with an error message.
+static int call_prepare(const request_t * r, char * err, size_t cap)
+{
+	// The cache key is the path, mcu and init_until, not the file's identity: an ELF
+	// rebuilt at the same path while one harness process runs hits the stale device.
+	if (call_dev.avr && !strcmp(call_dev.elf, r->elf) && !strcmp(call_dev.mcu, r->mcu) &&
+			call_dev.init_until == r->init_until)
+		return 0;
+	call_dev_drop();
+
+	elf_firmware_t fw;
+	memset(&fw, 0, sizeof fw);
+	if (check_elf(r->elf, r->mcu, err, cap))
+		return 1;
+	if (elf_read_firmware(r->elf, &fw) != 0 || fw.flashsize == 0) {
+		firmware_free(&fw);
+		snprintf(err, cap, "cannot load %.200s, or it has no code", r->elf);
+		return 1;
+	}
+	avr_t * a = avr_make_mcu_by_name(r->mcu);
+	if (!a) {
+		firmware_free(&fw);
+		snprintf(err, cap, "unknown mcu %s", r->mcu);
+		return 1;
+	}
+	avr_init(a);
+	if (a->ramend <= a->ioend || a->flashend < 2 ||
+			(a->address_size != 2 && a->address_size != 3) ||
+			(long long)fw.flashbase + fw.flashsize > (long long)a->flashend + 1) {
+		snprintf(err, cap, "%.200s does not fit %s, or the mcu has unsupported bounds",
+			r->elf, r->mcu);
+		firmware_free(&fw);
+		avr_terminate(a);
+		free(a);
+		return 1;
+	}
+	avr_load_firmware(a, &fw);
+	firmware_free(&fw);
+	call_dev.avr = a;
+	snprintf(call_dev.elf, sizeof call_dev.elf, "%s", r->elf);
+	snprintf(call_dev.mcu, sizeof call_dev.mcu, "%s", r->mcu);
+	call_dev.init_until = r->init_until;
+
+	// From reset (pc 0, SP = ramend, registers and RAM zero) to init_until. Only
+	// now are simavr's messages logged: loading and reset chatter is not of interest.
+	char reason[160];
+	long long steps = 0;
+	in_step = 1;
+	while ((long long)a->pc != r->init_until) {
+		if (steps == CALL_INIT_MAX_STEPS) {
+			snprintf(err, cap, "init did not reach 0x%llx within %lld steps (pc 0x%x)",
+				r->init_until, steps, a->pc);
+			call_dev_drop();
+			return 1;
+		}
+		if (call_step(a, -1, reason, sizeof reason)) {
+			snprintf(err, cap, "init stopped at step %lld, pc 0x%x: %s", steps, a->pc, reason);
+			call_dev_drop();
+			return 1;
+		}
+		steps++;
+	}
+	if (log_count) {
+		snprintf(err, cap, "init logged messages (see stderr)");
+		call_dev_drop();
+		return 1;
+	}
+	call_dev.init_steps = steps;
+	call_dev.data = malloc((size_t)a->ramend + 1);
+	if (!call_dev.data)
+		exit(1);
+	memcpy(call_dev.data, a->data, (size_t)a->ramend + 1);
+	memcpy(call_dev.sreg, a->sreg, sizeof call_dev.sreg);
+	call_dev.interrupt_state = a->interrupt_state;
+	return 0;
+}
+
+static void do_call(request_t * r)
+{
+	if (!r->has_id) {
+		respond_error(r, 0, "call needs id");
+		return;
+	}
+	const unsigned need = HAS_INIT_UNTIL | HAS_ENTRY | HAS_SENTINEL | HAS_MAX_STEPS;
+	if (!r->has_mcu || !r->has_elf || (r->has & need) != need) {
+		respond_error(r, 0, "call needs elf, mcu, init_until, entry, sentinel and max_steps");
+		return;
+	}
+	if (!(r->has & HAS_DUMP_LO))
+		r->dump_lo = 0;
+	if (!(r->has & HAS_DUMP_HI))
+		r->dump_hi = r->dump_lo;
+	for (int i = 0; i < r->n_args; i++) {
+		const window_t * w = &r->args[i];
+		if (w->addr < 0 || w->addr + (long long)w->len > 32) {
+			respond_error(r, 0, "args window at r%lld (%zu bytes) outside the registers",
+				w->addr, w->len);
+			return;
+		}
+	}
+	if (r->max_steps < 0 || r->entry < 0 || r->entry & 1 || r->init_until < 0 ||
+			r->init_until & 1 || r->sentinel < 0 || r->sentinel & 1) {
+		respond_error(r, 0, "entry, init_until and sentinel must be even and not negative, "
+			"max_steps not negative");
+		return;
+	}
+
+	// The log collects the steps from here on, the init phase included.
+	log_json.len = 0;
+	log_count = log_dropped = 0;
+	char err[256];
+	int failed = call_prepare(r, err, sizeof err);
+	in_step = 1;
+	if (failed) {
+		in_step = 0;
+		respond_error(r, 0, "%s", err);
+		return;
+	}
+	avr_t * a = call_dev.avr;
+	int pc_bytes = a->address_size;
+	if (r->entry >= (long long)a->flashend || r->sentinel >> 1 >> (8 * pc_bytes) != 0 ||
+			r->dump_lo < 0 || r->dump_hi < r->dump_lo || r->dump_hi > (long long)a->ramend + 1) {
+		in_step = 0;
+		respond_error(r, 0, "entry outside flash, sentinel wider than the return address, "
+			"or dump range outside data");
+		return;
+	}
+
+	// The state at init_until.
+	memcpy(a->data, call_dev.data, (size_t)a->ramend + 1);
+	memcpy(a->sreg, call_dev.sreg, sizeof call_dev.sreg);
+	a->interrupt_state = call_dev.interrupt_state;
+	a->state = cpu_Running;
+
+	// Arguments, r1 = 0, stack arguments, the sentinel return address.
+	for (int i = 0; i < r->n_args; i++)
+		memcpy(a->data + r->args[i].addr, r->bytes.p + r->args[i].off, r->args[i].len);
+	a->data[1] = 0;
+	long sp = rd16(a, R_SPL);
+	long low = sp - r->n_stack - pc_bytes + 1; // lowest byte written
+	if (low < (long)a->ioend + 1 || sp > (long)a->ramend) {
+		in_step = 0;
+		respond_error(r, 0, "stack arguments and return address do not fit below SP 0x%lx", sp);
+		return;
+	}
+	memcpy(a->data + sp - r->n_stack + 1, r->stack, (size_t)r->n_stack);
+	sp -= r->n_stack;
+	uint32_t ret = (uint32_t)(r->sentinel >> 1);
+	for (int i = 0; i < pc_bytes; i++)
+		a->data[sp - i] = (uint8_t)(ret >> (8 * i));
+	sp -= pc_bytes;
+	a->data[R_SPL] = (uint8_t)sp;
+	a->data[R_SPH] = (uint8_t)(sp >> 8);
+	a->pc = (avr_flashaddr_t)r->entry;
+
+	const char * result = "returned";
+	char reason[160] = "";
+	long long steps = 0;
+	long min_sp = sp; // over the counted steps
+	while ((long long)a->pc != r->sentinel) {
+		if (steps == r->max_steps) {
+			result = "step_limit";
+			break;
+		}
+		if (call_step(a, steps, reason, sizeof reason)) {
+			result = "crashed";
+			break;
+		}
+		steps++;
+		if (rd16(a, R_SPL) < min_sp)
+			min_sp = rd16(a, R_SPL);
+	}
+	in_step = 0;
+	// Not below RAM: registers and I/O are not stack.
+	long stack_lo = min_sp + 1 > (long)a->ioend + 1 ? min_sp + 1 : (long)a->ioend + 1;
+
+	uint8_t sreg;
+	READ_SREG_INTO(a, sreg);
+	buf_str(&out, "{\"id\":");
+	buf_int(&out, r->id);
+	buf_str(&out, ",\"result\":\"");
+	buf_str(&out, result);
+	buf_str(&out, "\"");
+	if (reason[0]) {
+		buf_str(&out, ",\"reason\":");
+		buf_json_string(&out, reason, strlen(reason));
+	}
+	buf_str(&out, ",\"init_steps\":");
+	buf_int(&out, call_dev.init_steps);
+	buf_str(&out, ",\"steps\":");
+	buf_int(&out, steps);
+	buf_str(&out, ",\"pc\":");
+	buf_int(&out, a->pc);
+	buf_str(&out, ",\"regs\":\"");
+	buf_hex(&out, a->data, 32);
+	buf_str(&out, "\",\"sreg\":");
+	buf_int(&out, sreg);
+	buf_str(&out, ",\"sp\":");
+	buf_int(&out, rd16(a, R_SPL));
+	buf_str(&out, ",\"rampz\":");
+	buf_int(&out, a->rampz ? a->data[a->rampz] : 0);
+	buf_str(&out, ",\"eind\":");
+	buf_int(&out, a->eind ? a->data[a->eind] : 0);
+	buf_str(&out, ",\"data\":[{\"addr\":");
+	buf_int(&out, r->dump_lo);
+	buf_str(&out, ",\"hex\":\"");
+	buf_hex(&out, a->data + r->dump_lo, (size_t)(r->dump_hi - r->dump_lo));
+	buf_str(&out, "\"},{\"addr\":");
+	buf_int(&out, stack_lo);
+	buf_str(&out, ",\"hex\":\"");
+	buf_hex(&out, a->data + stack_lo, (size_t)((long)a->ramend + 1 - stack_lo));
+	buf_str(&out, "\"}],\"log\":[");
+	buf_add(&out, log_json.p ? log_json.p : "", log_json.len);
+	buf_str(&out, "]}\n");
+	n_out++;
+}
+
 // --- main loop -----------------------------------------------------------------
 
 int main(void)
@@ -1023,6 +1461,12 @@ int main(void)
 	// Test knob for selftest.sh: printf() to stdout during every step, as a
 	// library message would, so the stdout protection is exercised.
 	stdout_noise = getenv("AVR_ORACLE_STDOUT_NOISE") != NULL;
+	// Test knob for selftest.sh: make simavr crash (avr_sadly_crashed) in this step
+	// of every call, counted from 0, after the instruction ran, as its own checks
+	// do; the guards leave no real way to reach them.
+	const char * crash = getenv("AVR_ORACLE_CRASH_STEP");
+	if (crash)
+		crash_step = strtoll(crash, NULL, 10);
 
 	request_t req;
 	memset(&req, 0, sizeof req);
@@ -1040,6 +1484,8 @@ int main(void)
 		}
 		if (!strcmp(req.op, "step"))
 			do_step(&req);
+		else if (!strcmp(req.op, "call"))
+			do_call(&req);
 		else if (!strcmp(req.op, "init"))
 			do_init(&req);
 		else if (!strcmp(req.op, "flush")) {
@@ -1063,6 +1509,7 @@ int main(void)
 	free(out.p);
 	free(log_json.p);
 	free(snapshot);
+	call_dev_drop();
 	if (avr) {
 		avr_terminate(avr);
 		free(avr);

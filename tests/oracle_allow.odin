@@ -11,6 +11,7 @@
 // until the entry is removed (see oracle_allow_expect_used).
 package tests
 
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -190,6 +191,126 @@ oracle_pointer_ea :: proc(s: ^Oracle_State) -> int {
 	return p & 0xFFFF
 }
 
+// --- call mode ----------------------------------------------------------------------
+
+// What the bisection of a failed call found (oracle_call_test.odin): the first step of
+// the call after which the machine states differ, and what differs then.
+Oracle_Call_Divergence :: struct {
+	found:       bool, // such a step was found
+	step:        int,  // the states agree after step-1 steps of the call, differ after step
+	pc:          int,  // the address of that step's instruction
+	inst:        avr.Instruction,
+	decoded:     bool,
+	oracle_pc:   int, // the PC after it, in simavr and in the IR
+	ir_pc:       int,
+	only_pc:     bool, // the PC is the only field that differs after it
+	flash_bytes: int,
+}
+
+// An expected failure of the call mode (oracle_corpus_functions_agree), as data. It
+// applies to the calls of one function in one binary on one device. A failed call
+// it applies to is explained only if the bisection's first divergence passes
+// `check`, so another bug in the same function still fails the test. In the default
+// run (oracle_call_allow_expect_used) an entry that explained no call fails the test.
+Oracle_Call_Allow_Entry :: struct {
+	name:     string,
+	mcu:      string,
+	program:  string,
+	level:    string, // as in file names: O0, O1, O2, O3, Os
+	function: string,
+	check:    proc(d: Oracle_Call_Divergence) -> bool,
+	kind:     Oracle_Allow_Kind,
+	readme:   string, // Modelling_Choice and Known_Bug: text of src/README.md's section
+	reason:   string,
+}
+
+ORACLE_CALL_WRAP_README :: "do not wrap at the end of flash"
+ORACLE_CALL_WRAP_REASON :: "avr/decode.odin jump_target keeps 24 bits of a relative target " +
+	"instead of wrapping at the flash size; avr-gcc relies on the wrap on the 8 KiB attiny85 " +
+	"(rcall from the start of .text to libgcc at its end). Needs the flash size in avr.Config " +
+	"(device profiles)."
+
+oracle_call_allow_list := [?]Oracle_Call_Allow_Entry {
+	{
+		name = "relative wrap: arith64-O0 a64_add_sub on attiny85",
+		mcu = "attiny85", program = "arith64", level = "O0", function = "a64_add_sub",
+		check = oracle_call_allow_relative_wrap, kind = .Known_Bug,
+		readme = ORACLE_CALL_WRAP_README, reason = ORACLE_CALL_WRAP_REASON,
+	},
+	{
+		name = "relative wrap: arith64-O0 a64_mul on attiny85",
+		mcu = "attiny85", program = "arith64", level = "O0", function = "a64_mul",
+		check = oracle_call_allow_relative_wrap, kind = .Known_Bug,
+		readme = ORACLE_CALL_WRAP_README, reason = ORACLE_CALL_WRAP_REASON,
+	},
+	{
+		name = "relative wrap: arith64-O0 a64_mul_const on attiny85",
+		mcu = "attiny85", program = "arith64", level = "O0", function = "a64_mul_const",
+		check = oracle_call_allow_relative_wrap, kind = .Known_Bug,
+		readme = ORACLE_CALL_WRAP_README, reason = ORACLE_CALL_WRAP_REASON,
+	},
+}
+
+// The first divergence is a relative jump, call or branch whose target in the IR is
+// the lifter's 24-bit target at or beyond the end of flash, simavr's the same target
+// wrapped at the flash size (IR = simavr + 2^24 - flash size), and nothing but the PC
+// differs after it.
+oracle_call_allow_relative_wrap :: proc(d: Oracle_Call_Divergence) -> bool {
+	if !d.found || !d.decoded || !d.only_pc || d.flash_bytes <= 0 do return false
+	RELATIVE :: Oracle_Mnemonics{.Rjmp, .Rcall, .Brbs, .Brbc}
+	if d.inst.mnemonic not_in RELATIVE do return false
+	target := int(avr.jump_target(d.inst, u64(d.pc)))
+	return d.ir_pc == target && d.ir_pc >= d.flash_bytes &&
+		d.oracle_pc == d.ir_pc - (1 << avr.CODE_BITS) + d.flash_bytes
+}
+
+// How often a call-mode entry applied to a call, and how many failed calls it
+// explained.
+Oracle_Call_Allow_Use :: struct {
+	applied: int,
+	used:    int,
+}
+
+// The entry for a call of `function` in program-level on mcu, -1 if none.
+oracle_call_allow_find :: proc(mcu, program, level, function: string) -> int {
+	for e, i in oracle_call_allow_list {
+		if e.mcu == mcu && e.program == program && e.level == level && e.function == function {
+			return i
+		}
+	}
+	return -1
+}
+
+// The stale-entry check for the entries of `mcu` at the end of its run, as
+// oracle_allow_expect_used: in the default run (`default_run`: the default number of
+// inputs and seed, which CI and the commits use) an entry that explained no failed
+// call fails the test; otherwise it is only logged. Returns the use as text for the
+// device's summary.
+oracle_call_allow_expect_used :: proc(t: ^testing.T, mcu: string, use: []Oracle_Call_Allow_Use,
+	default_run: bool, allocator := context.temp_allocator, loc := #caller_location) -> string {
+	list := strings.builder_make(allocator)
+	for e, i in oracle_call_allow_list {
+		if e.mcu != mcu do continue
+		u := use[i]
+		strings.write_string(&list, "\n  ")
+		strings.write_string(&list, fmt_allow_use(e, u, allocator))
+		if u.used > 0 do continue
+		if default_run {
+			testing.expectf(t, false, "%s: call allow-list entry %q (%v) applied to %d calls but " +
+				"explained no failure in the default run: remove or fix it", mcu, e.name, e.kind,
+				u.applied, loc = loc)
+		}
+	}
+	return strings.to_string(list)
+}
+
+@(private="file")
+fmt_allow_use :: proc(e: Oracle_Call_Allow_Entry, u: Oracle_Call_Allow_Use,
+	allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("%v %q: applied to %d calls, explained %d failed calls", e.kind, e.name,
+		u.applied, u.used, allocator = allocator)
+}
+
 // The first word placed after the instruction.
 oracle_next_word :: proc(s: ^Oracle_State) -> u16 {
 	code := s.windows[0]
@@ -214,6 +335,80 @@ oracle_readme_section :: proc(title: string) -> string {
 	if j := strings.index(rest, "\n## "); j >= 0 do rest = rest[:j]
 	return rest
 }
+
+// The call-mode entries need no oracle for these checks: each names a manifest
+// function that the device builds, appears once, has a check, and is documented
+// like the single-step entries. Whether it was used is checked by the oracle run.
+@(test)
+oracle_call_allow_list_is_documented :: proc(t: ^testing.T) {
+	modelling := oracle_readme_section("AVR modelling assumptions")
+	known := oracle_readme_section("Known bugs")
+	fns, merr := corpus_parse_manifest(oracle_manifest, context.temp_allocator)
+	if !testing.expectf(t, merr.kind == .None, "%s:%d: %v", CORPUS_MANIFEST, merr.line, merr.kind) {
+		return
+	}
+	for e, i in oracle_call_allow_list {
+		testing.expectf(t, e.name != "" && e.reason != "", "call entry %d has no name or reason", i)
+		testing.expectf(t, e.check != nil, "%q has no check", e.name)
+		for j in 0 ..< i {
+			o := oracle_call_allow_list[j]
+			testing.expectf(t, o.name != e.name, "call entry %q is listed twice", e.name)
+			same := o.mcu == e.mcu && o.program == e.program && o.level == e.level &&
+				o.function == e.function
+			testing.expectf(t, !same, "%q and %q are for the same calls", o.name, e.name)
+		}
+		dev, dev_ok := corpus_parse_device(e.mcu)
+		testing.expectf(t, dev_ok, "%q: unknown device %q", e.name, e.mcu)
+		testing.expectf(t, slice.contains(corpus_levels[:], e.level), "%q: unknown level %q", e.name,
+			e.level)
+		found := false
+		for f in fns {
+			if f.program == e.program && f.name == e.function && (!dev_ok || dev in f.devices) {
+				found = true
+			}
+		}
+		testing.expectf(t, found, "%q: %s %s on %s is not in %s", e.name, e.program, e.function,
+			e.mcu, CORPUS_MANIFEST)
+		switch e.kind {
+		case .Modelling_Choice:
+			testing.expectf(t, e.readme != "" && strings.contains(modelling, e.readme),
+				"%q: src/README.md \"AVR modelling assumptions\" does not mention %q", e.name,
+				e.readme)
+		case .Known_Bug:
+			testing.expectf(t, e.readme != "" && strings.contains(known, e.readme),
+				"%q: src/README.md \"Known bugs\" does not mention %q", e.name, e.readme)
+		case .Oracle_Bug:
+			testing.expectf(t, strings.contains(e.reason, "AVR Instruction Set Manual"),
+				"%q: an oracle bug must cite the manual", e.name)
+		}
+	}
+
+	// The check accepts exactly the wrap: rcall .-3980 at 0x2be on 8 KiB of flash.
+	inst, ok := avr.decode(0xD83A, 0)
+	if !testing.expect(t, ok && inst.mnemonic == .Rcall, "rcall decodes") do return
+	d := Oracle_Call_Divergence {
+		found = true, step = 60, pc = 0x2BE, inst = inst, decoded = true,
+		oracle_pc = 0x1334, ir_pc = 0xFFF334, only_pc = true, flash_bytes = 8192,
+	}
+	testing.expect(t, oracle_call_allow_relative_wrap(d), "the wrap is explained")
+	bad := d
+	bad.only_pc = false
+	testing.expect(t, !oracle_call_allow_relative_wrap(bad),
+		"a wrap with another difference is explained")
+	bad = d
+	bad.oracle_pc = 0x1336
+	testing.expect(t, !oracle_call_allow_relative_wrap(bad), "a wrong simavr target is explained")
+	bad = d
+	bad.flash_bytes = 0x8000
+	testing.expect(t, !oracle_call_allow_relative_wrap(bad),
+		"a wrap on another flash size is explained")
+	bad = d
+	bad.inst, _ = avr.decode(0x0C00, 0) // add r0, r0
+	testing.expect(t, !oracle_call_allow_relative_wrap(bad), "a non-jump is explained")
+}
+
+@(private="file")
+oracle_manifest := string(#load("../corpus/manifest.txt"))
 
 // Whether every entry was used is only known where the states ran: the oracle runs
 // count each entry's use (oracle_allow_apply) and check it at their end

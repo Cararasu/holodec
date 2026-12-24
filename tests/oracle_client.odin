@@ -305,6 +305,33 @@ oracle_step_batch :: proc(c: ^Oracle_Client, reqs: []Oracle_Step_Request) -> (re
 	return resps, .None
 }
 
+// Runs every call request like oracle_step_batch, ORACLE_BATCH per round trip.
+// The responses stay valid until the next init or batch.
+oracle_call_batch :: proc(c: ^Oracle_Client,
+	reqs: []Oracle_Call_Request) -> (resps: []Oracle_Call_Response, err: Oracle_Error) {
+	oracle_begin(c) or_return
+	alloc := virtual.arena_allocator(&c.arena)
+	scratch := virtual.arena_allocator(&c.scratch)
+	resps = make([]Oracle_Call_Response, len(reqs), alloc)
+	for start := 0; start < len(reqs); start += ORACLE_BATCH {
+		chunk := reqs[start:min(start + ORACLE_BATCH, len(reqs))]
+		virtual.arena_free_all(&c.scratch)
+		strings.builder_reset(&c.out)
+		for r in chunk {
+			oracle_encode_call(&c.out, r)
+			strings.write_byte(&c.out, '\n')
+		}
+		lines := oracle_exchange(c, len(chunk)) or_return
+		for line, i in lines {
+			r, derr := oracle_decode_call(line, alloc, scratch)
+			if derr != .None do return nil, oracle_fail(c, derr, line)
+			if r.id != chunk[i].id do return nil, oracle_fail(c, .Id_Mismatch, line)
+			resps[start + i] = r
+		}
+	}
+	return resps, .None
+}
+
 // Checks the client can talk and drops the previous responses.
 @(private="file")
 oracle_begin :: proc(c: ^Oracle_Client) -> Oracle_Error {

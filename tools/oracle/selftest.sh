@@ -269,6 +269,201 @@ has "init 2560" "${R[2]}" '"ok":true' '"mcu":"atmega2560"' '"flashend":262143' '
 has "init unknown" "${R[3]}" '{"ok":false,"error":"unknown mcu atmega9"}'
 has "call on 2560" "${R[4]}" '"pc":8192,' '"sp":8445,' '"data":[{"addr":8446,"hex":"002002"}]' '"log":[]'
 
+# --- call: whole functions of a small program -----------------------------------
+# Built here with avr-gcc, so the selftest needs no corpus. Paths in call
+# requests are relative to the harness's current directory, so it runs in $TMP.
+
+# bytes <line> <first reg> <count>: regs[first..first+count) of a response, hex.
+bytes() {
+	local r=${1#*\"regs\":\"}
+	printf %s "${r:$((2 * $2)):$((2 * $3))}"
+}
+
+# field <line> <name>: a numeric or string field's raw value.
+field() {
+	local v=${1#*\"$2\":}
+	v=${v%%[,\}]*}
+	printf %s "${v//\"/}"
+}
+
+# sym <elf> <name>: the symbol's address in decimal, without avr-gcc's data offset.
+sym() {
+	local a
+	a=$(avr-nm "$1" | while read -r addr kind name; do [[ $name == "$2" ]] && echo "$addr"; done)
+	printf %d $((0x$a & 0xFFFF))
+}
+
+# call <id> <elf> <mcu> <entry symbol> <sentinel> <max steps> <args> [stack]
+call() {
+	local elf=$2 f
+	f='{"op":"call","id":%s,"elf":"%s","mcu":"%s","init_until":%s,"entry":%s,'
+	f+='"sentinel":%s,"max_steps":%s,"args":%s,"stack":"%s","dump_lo":%s,"dump_hi":%s}\n'
+	printf "$f" "$1" "$elf" "$3" "$(sym "$TMP/$elf" main)" "$(sym "$TMP/$elf" "$4")" "$5" "$6" \
+		"$7" "${8:-}" "$(sym "$TMP/$elf" __data_start)" "$(sym "$TMP/$elf" __bss_end)"
+}
+
+# callraw <id> <file> [mcu]: a call with fixed addresses, for files without symbols.
+callraw() {
+	printf '{"op":"call","id":%s,"elf":"%s","mcu":"%s","init_until":0,"entry":0,%s}\n' \
+		"$1" "$2" "${3:-atmega328p}" '"sentinel":32766,"max_steps":100'
+}
+
+if command -v avr-gcc >/dev/null && command -v avr-nm >/dev/null; then
+	cat >"$TMP/t.c" <<'EOF'
+#include <stdint.h>
+#include <avr/io.h>
+#define T __attribute__((noinline, noclone))
+uint8_t counter = 5;
+uint8_t last;
+volatile uint16_t in_a = 1, in_b = 2, in_c = 3;
+volatile uint64_t out_q;
+T uint16_t add3(uint16_t a, uint16_t b, uint16_t c) { return a + b + c; }
+T void bump(uint8_t v) { counter += v; last = counter; }
+T uint64_t third(uint64_t a, uint64_t b, uint64_t c) { return (a ^ b) + c; }
+T uint16_t spin(uint16_t n) { volatile uint16_t i; for (i = 0; i < n; i++) ; return i; }
+#ifdef UDR0
+T void send(uint8_t v) { UDR0 = v; }
+#endif
+int main(void)
+{
+	in_a = add3(in_a, in_b, in_c);
+	bump((uint8_t)in_a);
+	out_q = third(in_a, in_b, in_c);
+	in_a = spin(in_b);
+#ifdef UDR0
+	send((uint8_t)in_c);
+#endif
+	return 0;
+}
+EOF
+	built=1
+	for mcu in atmega328p atmega2560 attiny85; do
+		avr-gcc -std=c99 -mmcu=$mcu -O1 -o "$TMP/t-$mcu.elf" "$TMP/t.c" || built=0
+	done
+	if [[ $built == 0 ]]; then
+		bad "call: avr-gcc failed"
+	else
+		E=t-atmega328p.elf
+		# add3(1000, 2000, 3000) = 6000 = 0x1770 in r25:r24; a in r25:r24, b in
+		# r23:r22, c in r21:r20 (avr-gcc ABI).
+		A3='[{"addr":20,"hex":"b80bd007e803"}]'
+		# third(1, 2, 0x0102030405060708): a in r25..r18, b in r17..r10, c on the
+		# stack, low byte first at the lowest address. Result (1^2)+c in r25..r18.
+		T3='[{"addr":10,"hex":"0200000000000000"},{"addr":18,"hex":"0100000000000000"}]'
+		# run_in [env ...]: run, but in $TMP.
+		run_in() {
+			(cd "$TMP" && "$@" "$BIN" >"$TMP/out" 2>"$TMP/err")
+			status=$?
+			mapfile -t R < <(printf '\n'; cat "$TMP/out")
+		}
+		run_in < <(call 1 $E atmega328p add3 32766 100000 "$A3"
+			call 2 $E atmega328p bump 32766 100000 '[{"addr":24,"hex":"07"}]'
+			call 3 $E atmega328p bump 32766 100000 '[{"addr":24,"hex":"07"}]'
+			call 4 $E atmega328p third 32766 100000 "$T3" 0807060504030201
+			call 5 $E atmega328p spin 32766 50 '[{"addr":24,"hex":"e803"}]'
+			call 6 $E atmega328p send 32766 100000 '[{"addr":24,"hex":"41"}]'
+			call 7 t-atmega2560.elf atmega2560 add3 262142 100000 "$A3"
+			call 8 t-attiny85.elf attiny85 add3 8190 100000 "$A3"
+			echo "$FLUSH")
+		has "call add3" "${R[1]}" '{"id":1,"result":"returned",' '"pc":32766,' '"sp":2301,' '"log":[]'
+		hasnt "call add3" "${R[1]}" '"reason"'
+		[[ $(bytes "${R[1]}" 24 2) == 7017 && $(bytes "${R[1]}" 1 1) == 00 ]] && ok ||
+			bad "call add3: r25:r24 $(bytes "${R[1]}" 24 2), r1 $(bytes "${R[1]}" 1 1)"
+		[[ $(field "${R[1]}" init_steps) -gt 0 && $(field "${R[1]}" steps) -gt 0 ]] && ok ||
+			bad "call add3: no steps in ${R[1]}"
+		# The stack window starts at the lowest SP + 1: add3 pushes nothing, so it
+		# holds the sentinel (16383, high byte first) and main's return address.
+		has "call add3: stack" "${R[1]}" '},{"addr":2300,"hex":"3fff'
+		# bump twice: each call starts from the state at main, so both give 5 + 7.
+		off=$(($(sym "$TMP/$E" counter) - $(sym "$TMP/$E" __data_start)))
+		d2=$(field "${R[2]}" hex)
+		has "call bump" "${R[2]}" '{"id":2,"result":"returned",' \
+			"\"data\":[{\"addr\":$(sym "$TMP/$E" __data_start),\"hex\":\""
+		[[ ${d2:$((2 * off)):2} == 0c ]] && ok ||
+			bad "call bump: counter ${d2:$((2 * off)):2} in $d2, want 0c"
+		[[ ${R[2]#*\"init_steps\"} == "${R[3]#*\"init_steps\"}" ]] && ok ||
+			bad "call bump twice: ${R[2]} vs ${R[3]}"
+		# The caller pops stack arguments: SP is 8 below its value at main. The stack
+		# window has the sentinel below the stack arguments.
+		has "call third" "${R[4]}" '{"id":4,"result":"returned",' '"sp":2293,' '3fff0807060504030201'
+		[[ $(bytes "${R[4]}" 18 8) == 0b07060504030201 ]] && ok ||
+			bad "call third: r18..r25 $(bytes "${R[4]}" 18 8)"
+		has "call step limit" "${R[5]}" '{"id":5,"result":"step_limit",' '"steps":50,'
+		has "call hooked i/o" "${R[6]}" \
+			'{"id":6,"result":"crashed","reason":"constant-address access to hooked i/o 0xc6"'
+		# main was called with a 3-byte return address.
+		has "call 2560" "${R[7]}" '{"id":7,"result":"returned",' '"pc":262142,' '"sp":8700,'
+		[[ $(bytes "${R[7]}" 24 2) == 7017 ]] && ok ||
+			bad "call 2560: r25:r24 $(bytes "${R[7]}" 24 2)"
+		has "call tiny85" "${R[8]}" '{"id":8,"result":"returned",' '"pc":8190,' '"sp":605,'
+		[[ $(bytes "${R[8]}" 24 2) == 7017 ]] && ok ||
+			bad "call tiny85: r25:r24 $(bytes "${R[8]}" 24 2)"
+		has "call: flushed" "${R[9]}" '{"op":"flushed","n":8}'
+		protocol_only "call"
+
+		# A crash in a step is not counted and leaves PC at its instruction: the same
+		# PC and step count as a step limit just before it.
+		spin_call() { call 1 $E atmega328p spin 32766 "$1" '[{"addr":24,"hex":"e803"}]'; }
+		run_in < <(spin_call 7; echo "$FLUSH")
+		limit=${R[1]}
+		run_in env AVR_ORACLE_CRASH_STEP=7 < <(spin_call 100000; echo "$FLUSH")
+		pc=$(field "$limit" pc)
+		has "call crash" "${R[1]}" '{"id":1,"result":"crashed",' \
+			"\"reason\":\"simavr crashed at pc 0x$(printf %x "$pc") (see log)\"" \
+			'"steps":7,' "\"pc\":$pc,"
+		has "call crash: limit" "$limit" '"result":"step_limit",' '"steps":7,'
+		hasnt "call crash: log" "${R[1]}" '"log":[]'
+
+		# Bad call requests are error responses. The file must be an AVR ELF with
+		# code, built for the mcu.
+		avr-objcopy -O ihex "$TMP/$E" "$TMP/t.hex"
+		mkdir "$TMP/dir"
+		cp "$BIN" "$TMP/host.elf"
+		cp "$TMP/$E" "$TMP/t-machine.elf"
+		printf '\003\000' | dd of="$TMP/t-machine.elf" bs=1 seek=18 conv=notrunc status=none
+		avr-gcc -mmcu=atmega328p -c -x c /dev/null -o "$TMP/empty.o"
+		run_in < <(callraw 1 missing.elf
+			echo '{"op":"call","id":2,"elf":"t-atmega328p.elf","mcu":"atmega328p"}'
+			call 3 $E atmega9 add3 32766 100 '[]'
+			call 4 $E atmega328p add3 32767 100 '[]'
+			call 5 $E atmega328p add3 32766 100 '[{"addr":30,"hex":"000000"}]'
+			call 6 $E atmega328p add3 32766 100 '[]' | sed 's/"init_until":[0-9]*/"init_until":2/'
+			callraw 7 t.hex
+			callraw 8 dir
+			callraw 9 /dev/zero
+			callraw 10 host.elf
+			callraw 11 t-machine.elf
+			callraw 12 t-attiny85.elf atmega328p
+			callraw 13 t-atmega2560.elf attiny85
+			callraw 14 empty.o
+			echo "$FLUSH")
+		has "call missing elf" "${R[1]}" '{"id":1,"error":"cannot read missing.elf'
+		has "call missing fields" "${R[2]}" \
+			'{"id":2,"error":"call needs elf, mcu, init_until, entry, sentinel and max_steps"}'
+		has "call unknown mcu" "${R[3]}" '{"id":3,"error":"unknown mcu atmega9"}'
+		has "call odd sentinel" "${R[4]}" \
+			'{"id":4,"error":"entry, init_until and sentinel must be even'
+		has "call args outside" "${R[5]}" \
+			'{"id":5,"error":"args window at r30 (3 bytes) outside the registers"}'
+		has "call init never reached" "${R[6]}" '{"id":6,"error":"init '
+		has "call hex file" "${R[7]}" '{"id":7,"error":"t.hex is not an ELF file"}'
+		has "call directory" "${R[8]}" '{"id":8,"error":"dir is not an ELF file"}'
+		has "call /dev/zero" "${R[9]}" '{"id":9,"error":"/dev/zero is not an ELF file"}'
+		has "call host elf" "${R[10]}" \
+			'{"id":10,"error":"host.elf is not a 32-bit little-endian ELF"}'
+		has "call e_machine" "${R[11]}" \
+			'{"id":11,"error":"t-machine.elf is not an AVR ELF (e_machine 3)"}'
+		has "call avr25 on avr5" "${R[12]}" \
+			'{"id":12,"error":"t-attiny85.elf is built for avr25, atmega328p is avr5"}'
+		has "call avr6 on avr25" "${R[13]}" \
+			'{"id":13,"error":"t-atmega2560.elf is built for avr6, attiny85 is avr25"}'
+		has "call no code" "${R[14]}" '{"id":14,"error":"cannot load empty.o, or it has no code"}'
+		has "call errors: flushed" "${R[15]}" '{"op":"flushed","n":14}'
+	fi
+else
+	echo "selftest: avr-gcc or avr-nm not found, call cases skipped"
+fi
+
 # --- nothing is written before the flush; quit exits 0 ---------------------------
 # Both FIFOs are opened read-write here, so no open blocks even if the harness
 # never starts; every read has a timeout, and `timeout` bounds the harness.
