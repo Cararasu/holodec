@@ -126,10 +126,14 @@ main :: proc() {
 
 	d := blocks.discover(&store, &sess.fs)
 	defer blocks.discovery_destroy(&d)
+	// Refused before -save writes anything: a run that ends in this error must not leave a
+	// project file (e.g. -no-default-entry -no-heuristic -save) that makes every later run fail.
 	if len(d.functions) == 0 {
+		if opts.show_facts do print_facts(&sess, fe.arch) // shows which fact removed the entries
 		fmt.eprintln("no entry points; give -entry=ADDR")
 		os.exit(2)
 	}
+	session_save(&sess, &opts, fe.arch)
 
 	print_discovery(&bin, &store, &sess.fs, &d, show_ir, device_line, session_project_line(&sess))
 	if opts.show_facts do print_facts(&sess, fe.arch)

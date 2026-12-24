@@ -55,11 +55,12 @@ session_option :: proc(opts: ^Session_Options, arg: string) -> bool {
 	return true
 }
 
-// Builds the fact store in this order: the project file, binary metadata, the reset vector,
-// the vector-table heuristic, then the command-line flags. Suppressions and disabled sources
-// from the file therefore apply to the recomputed facts, and command-line facts replace the
-// file's user facts on the same key. With -save the user facts, suppressions and disabled
-// sources are then written back; nothing is written without it. Exits on any error.
+// Builds the fact store in this order: the project file, binary metadata, the reset vector
+// (only when the file gives no entry point and without -no-default-entry), the vector-table
+// heuristic, then the command-line flags. Suppressions and disabled sources from the file
+// therefore apply to the recomputed facts, and command-line facts replace the file's user
+// facts on the same key. Saving is a separate step (session_save), so main can still refuse
+// the run first. Exits on any error.
 session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binary, binary_path: string, a: ^arch.Architecture, cfg: ^avr.Config) {
 	fs := &sess.fs
 	facts.store_init(fs)
@@ -104,14 +105,16 @@ session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binar
 		}
 	}
 
-	// Undoing a saved -noentry, -no-heuristic, ... means editing or deleting the file.
-	// -save writes here, before discovery runs: nothing after this point may fail and exit.
-	// A later stage that can fail must move the save after it, or a run that reports an
-	// error would still have changed the project file.
-	if opts.save {
-		if serr := facts.project_save(fs, sess.project_path, a); serr.kind != .None {
-			project_error_exit(sess.project_path, serr)
-		}
+}
+
+// With -save, writes the user facts, suppressions and disabled sources to the project file;
+// nothing is written without it. Call it only once nothing after it can fail and exit, or a
+// run that reports an error would still have changed the project file. Undoing a saved
+// -noentry, -no-heuristic, ... means editing or deleting the file.
+session_save :: proc(sess: ^Session, opts: ^Session_Options, a: ^arch.Architecture) {
+	if !opts.save do return
+	if serr := facts.project_save(&sess.fs, sess.project_path, a); serr.kind != .None {
+		project_error_exit(sess.project_path, serr)
 	}
 }
 

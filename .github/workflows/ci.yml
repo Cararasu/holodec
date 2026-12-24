@@ -42,6 +42,10 @@ jobs:
           # The ELF e_flags pick the core when no -device is given.
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf > build/fibrec_elf.txt
           test "$(sed -n 2p build/fibrec_elf.txt | tr -d '\r')" = "; device avr2 (avr2, from ELF)"
+          # A run refused with "no entry points" must not write the project file.
+          status=0
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -no-default-entry -no-heuristic -save -project=build/refused.json || status=$?
+          test "$status" = 2 && test ! -e build/refused.json
 
   # Roadmap 1.5 budget: lift+discover of media_unit_fw.hex in an -o:speed build stays under
   # 50 ms (fastest of 5 runs). The number also goes to the run's summary page.
