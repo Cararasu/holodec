@@ -8,7 +8,7 @@ Edge_Kind :: enum u8 {
 	Fallthrough, // sequential execution into the next instruction
 	Branch,      // conditional branch, taken
 	Not_Taken,   // conditional branch, not taken
-	Jump,        // unconditional jump to a constant target
+	Jump,        // unconditional jump to a constant target, or to one a Jump_Targets fact gives
 	Call_Return, // ASSUMPTION: the call returns to the next instruction
 }
 
@@ -17,14 +17,22 @@ Edge :: struct {
 	target: u64,
 }
 
+// Which control-flow ops of an instruction have a computed (non-constant) target.
+Computed :: enum u8 {
+	Branch, // conditional branch
+	Jump,   // unconditional jump, e.g. AVR ijmp
+	Call,   // e.g. AVR icall
+}
+
 // Control flow of one instruction, derived from its lifted IR (not from the decoder).
 Flow :: struct {
 	edges:      [3]Edge,
 	n_edges:    int,
-	call:       Maybe(u64), // constant call target
-	indirect:   bool,       // has a computed jump or call target
+	call:       Maybe(u64),        // constant call target
+	computed:   bit_set[Computed], // ops whose target is computed
+	indirect:   bool,              // flow_of: computed != {}; flow_in: not fully resolved by facts
 	is_return:  bool,
-	terminates: bool,       // ends a basic block
+	terminates: bool,              // ends a basic block
 }
 
 flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
@@ -46,23 +54,24 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 			f.terminates = true
 			has_branch = true
 			if ir.is_const(op.b) do add(&f, .Branch, op.b.value)
-			else do f.indirect = true
+			else do f.computed += {.Branch}
 		case .Jump:
 			f.terminates = true
 			unconditional = true
 			switch op.hint {
 			case .Call:
 				if ir.is_const(op.a) do f.call = op.a.value
-				else do f.indirect = true
+				else do f.computed += {.Call}
 				add(&f, .Call_Return, next)
 			case .Return:
 				f.is_return = true
 			case .None:
 				if ir.is_const(op.a) do add(&f, .Jump, op.a.value)
-				else do f.indirect = true
+				else do f.computed += {.Jump}
 			}
 		}
 	}
+	f.indirect = f.computed != {}
 	if !unconditional do add(&f, has_branch ? .Not_Taken : .Fallthrough, next)
 	return
 }
@@ -84,13 +93,14 @@ Entry :: struct {
 }
 
 Block :: struct {
-	start:       u64,
-	instrs:      [dynamic]u32,
-	edges:       [dynamic]Edge,
-	call:        Maybe(u64),
-	indirect:    bool,
-	is_return:   bool,
-	lift_failed: bool, // runs into an address that could not be lifted
+	start:        u64,
+	instrs:       [dynamic]u32,
+	edges:        [dynamic]Edge, // with the Jump edges a Jump_Targets fact gives
+	call:         Maybe(u64),
+	call_targets: [dynamic]u64,  // targets of an indirect call, from a Call_Target fact
+	indirect:     bool,          // has a computed target that facts do not fully give
+	is_return:    bool,
+	lift_failed:  bool,          // runs into an address that could not be lifted
 }
 
 // A candidate function entry. Both can hold: a seed that is also called. `fact` is an id in
@@ -98,7 +108,7 @@ Block :: struct {
 Function_Start :: struct {
 	addr:        u64,
 	fact:        facts.Fact_Id, // the Function_Entry fact that seeded it; 0 if only called
-	call_target: bool,          // target of a reachable constant call
+	call_target: bool,          // target of a reachable call: constant, or from a Call_Target fact
 }
 
 Discovery :: struct {
@@ -116,6 +126,7 @@ discovery_destroy :: proc(d: ^Discovery) {
 	for &b in d.blocks {
 		delete(b.instrs)
 		delete(b.edges)
+		delete(b.call_targets)
 	}
 	delete(d.blocks)
 	delete(d.block_at)
@@ -131,9 +142,10 @@ discover :: proc {
 }
 
 // Recursive traversal from the Function_Entry facts that say "is an entry", following the
-// control flow found in the lifted IR. A call whose target has a winning No_Return fact
-// gets no Call_Return edge. Every fact consulted is recorded in d.reads (read/read_kind,
-// never peek), so facts.is_stale(fs, &d.reads) tells exactly when to rerun.
+// control flow found in the lifted IR and the targets that Jump_Targets and Call_Target
+// facts give for computed jumps and calls (see flow_in). A call that cannot return by the
+// No_Return facts gets no Call_Return edge. Every fact consulted is recorded in d.reads
+// (read/read_kind, never peek), so facts.is_stale(fs, &d.reads) tells exactly when to rerun.
 discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocator) -> (d: Discovery) {
 	d.blocks = make([dynamic]Block, allocator)
 	d.block_at = make(map[u64]int, allocator)
@@ -170,20 +182,26 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 			continue
 		}
 		append(&reached, idx)
-		f := flow_in(s, fs, &d.reads, idx)
+		f, jumps, calls := flow_in(s, fs, &d.reads, idx)
 		if target, has := f.call.?; has {
-			if i, seen := function_at[target]; seen {
-				d.functions[i].call_target = true
-			} else {
-				function_at[target] = len(d.functions)
-				append(&d.functions, Function_Start{addr = target, call_target = true})
-			}
+			add_call_target(&d, &function_at, target)
+			leaders[target] = true
+			append(&work, target)
+		}
+		// A fact target that cannot be lifted ends up in d.failed, like a bad seed.
+		for target in calls {
+			add_call_target(&d, &function_at, target)
 			leaders[target] = true
 			append(&work, target)
 		}
 		for e in f.edges[:f.n_edges] {
 			if f.terminates do leaders[e.target] = true
 			append(&work, e.target)
+		}
+		// Only computed jumps get fact targets, and they always end a block.
+		for target in jumps {
+			leaders[target] = true
+			append(&work, target)
 		}
 	}
 
@@ -194,9 +212,10 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 	for start in starts {
 		if _, ok := get(s, start); !ok do continue
 		blk := Block{
-			start  = start,
-			instrs = make([dynamic]u32, allocator),
-			edges  = make([dynamic]Edge, allocator),
+			start        = start,
+			instrs       = make([dynamic]u32, allocator),
+			edges        = make([dynamic]Edge, allocator),
+			call_targets = make([dynamic]u64, allocator),
 		}
 		cur := start
 		for {
@@ -206,9 +225,17 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 				break
 			}
 			append(&blk.instrs, idx)
-			f := flow_in(s, fs, &d.reads, idx)
+			f, jumps, calls := flow_in(s, fs, &d.reads, idx)
 			if f.terminates {
 				for e in f.edges[:f.n_edges] do append(&blk.edges, e)
+				// A fact may list a target twice; the block gets it once.
+				for target in jumps {
+					e := Edge{.Jump, target}
+					if !slice.contains(blk.edges[:], e) do append(&blk.edges, e)
+				}
+				for target in calls {
+					if !slice.contains(blk.call_targets[:], target) do append(&blk.call_targets, target)
+				}
 				blk.call = f.call
 				blk.indirect = f.indirect
 				blk.is_return = f.is_return
@@ -270,17 +297,67 @@ discover_entries :: proc(s: ^Store, entries: []Entry, allocator := context.alloc
 	return
 }
 
-// flow_of plus what the facts say about it: a constant call to a function with a winning
-// No_Return fact loses its Call_Return edge. The No_Return read is recorded in `rs`, also
-// when there is no such fact, so adding one later makes the reader stale. flow_of itself
-// stays a pure function of the lifted IR (layer 1).
+@(private = "file")
+add_call_target :: proc(d: ^Discovery, function_at: ^map[u64]int, target: u64) {
+	if i, seen := function_at[target]; seen {
+		d.functions[i].call_target = true
+	} else {
+		function_at[target] = len(d.functions)
+		append(&d.functions, Function_Start{addr = target, call_target = true})
+	}
+}
+
+// flow_of plus what the facts say about it. flow_of itself stays a pure function of the
+// lifted IR (layer 1). Every fact consulted here is recorded in `rs`, also when there is
+// none, so adding one later makes the reader stale.
+// - A computed jump with a winning Jump_Targets fact on Code(addr) gets a Jump edge to each
+//   target (returned in `jumps`).
+// - A computed call with a winning Call_Target fact on Call_Site(addr) calls each target
+//   (returned in `calls`).
+// - `complete == false` means "there may be more targets": the listed ones are followed
+//   and the instruction stays `indirect`, as it may still go elsewhere. Only a complete
+//   list clears `indirect`. Nothing else in the pipeline uses the difference yet.
+// - A call loses its Call_Return edge if it cannot return: a constant call whose target
+//   has a winning No_Return fact, or a computed call with a complete, non-empty target list
+//   whose every target has one. The No_Return reads for such a list stop at the first
+//   target that returns, as the answer does not depend on the targets after it.
+// Facts on instructions without a computed jump or call are not read, as they cannot
+// change the result. Computed conditional branches take no targets (AVR has none).
+// The returned slices belong to the fact store and live until store_destroy.
 @(private)
-flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> Flow {
-	f := flow_of(s, idx)
-	target, has := f.call.?
-	if !has do return f
-	nr, found := facts.read(fs, rs, facts.make_key(.No_Return, facts.function(target)))
-	if !found || !nr.value.(facts.No_Return_Info).no_return do return f
+flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> (f: Flow, jumps: []u64, calls: []u64) {
+	f = flow_of(s, idx)
+	addr := s.instrs[idx].addr
+	unresolved := f.computed
+	if .Jump in f.computed {
+		if jt, found := facts.read(fs, rs, facts.make_key(.Jump_Targets, facts.code(addr))); found {
+			t := jt.value.(facts.Targets)
+			jumps = t.addrs
+			if t.complete do unresolved -= {.Jump}
+		}
+	}
+	no_return := false
+	if target, has := f.call.?; has do no_return = callee_no_return(fs, rs, target)
+	if .Call in f.computed {
+		if ct, found := facts.read(fs, rs, facts.make_key(.Call_Target, facts.call_site(addr))); found {
+			t := ct.value.(facts.Targets)
+			calls = t.addrs
+			if t.complete {
+				unresolved -= {.Call}
+				// An empty list says nothing about returning, so the call is assumed to return.
+				all := len(calls) > 0
+				for c in calls {
+					if !callee_no_return(fs, rs, c) {
+						all = false
+						break
+					}
+				}
+				if all do no_return = true
+			}
+		}
+	}
+	f.indirect = unresolved != {}
+	if !no_return do return
 	n := 0
 	for e in f.edges[:f.n_edges] {
 		if e.kind == .Call_Return do continue
@@ -288,7 +365,13 @@ flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> F
 		n += 1
 	}
 	f.n_edges = n
-	return f
+	return
+}
+
+@(private = "file")
+callee_no_return :: proc(fs: ^facts.Store, rs: ^facts.Read_Set, entry: u64) -> bool {
+	nr, found := facts.read(fs, rs, facts.make_key(.No_Return, facts.function(entry)))
+	return found && nr.value.(facts.No_Return_Info).no_return
 }
 
 Run_Result :: enum u8 {

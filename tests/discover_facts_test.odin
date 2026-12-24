@@ -293,3 +293,280 @@ discovery_old_entry_overload_still_works :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(got.reads.points), 0)
 	testing.expect_value(t, got.reads.kinds, bit_set[facts.Kind]{})
 }
+
+// --- Jump_Targets and Call_Target facts for computed jumps and calls --------------------
+// Two more programs at BASE:
+//   IJMP_PROGRAM                     ICALL_PROGRAM
+//   0x100  ijmp   0x9409             0x100  icall        0x9509
+//   0x102  nop    0x0000             0x102  ret          0x9508
+//   0x104  ret    0x9508             0x104  rjmp 0x104   0xCFFF  (never returns)
+//                                    0x106  ret          0x9508
+// Nothing reaches 0x102 of IJMP_PROGRAM, nor 0x104 and 0x106 of ICALL_PROGRAM, without a fact.
+
+@(private = "file")
+IJMP_PROGRAM :: [?]u16{0x9409, 0x0000, 0x9508}
+
+@(private = "file")
+ICALL_PROGRAM :: [?]u16{0x9509, 0x9508, 0xCFFF, 0x9508}
+
+// `s` must not move afterwards: the fixture's store points into it.
+@(private = "file")
+setup_words :: proc(s: ^Setup, words: []u16) {
+	fixture_init(&s.f, words)
+	facts.store_init(&s.fs)
+}
+
+@(private = "file")
+expect_texts :: proc(t: ^testing.T, s: ^Setup, want: []string, loc := #caller_location) {
+	for text, i in want {
+		addr := BASE + 2 * u64(i)
+		idx, ok := blocks.get(&s.f.store, addr)
+		testing.expectf(t, ok, "could not lift 0x%x", addr, loc = loc)
+		testing.expect_value(t, blocks.instr(&s.f.store, idx).text, text, loc = loc)
+	}
+}
+
+// Jump_Targets on Code(addr), Call_Target on Call_Site(addr): the keys discover reads.
+@(private = "file")
+set_targets :: proc(t: ^testing.T, fs: ^facts.Store, kind: facts.Kind, addr: u64, targets: []u64, complete: bool, loc := #caller_location) {
+	subject := kind == .Jump_Targets ? facts.code(addr) : facts.call_site(addr)
+	_, err := facts.set_user(fs, facts.make_key(kind, subject), facts.Targets{addrs = targets, complete = complete})
+	testing.expectf(t, err == .None, "set_user failed: %v", err, loc = loc)
+}
+
+@(test)
+discovery_follows_user_jump_targets :: proc(t: ^testing.T) {
+	s: Setup
+	words := IJMP_PROGRAM
+	setup_words(&s, words[:])
+	defer teardown(&s)
+	expect_texts(t, &s, {"ijmp", "nop", "ret"})
+
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	set_targets(t, &s.fs, .Jump_Targets, 0x100, {0x104}, complete = true)
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+
+	testing.expect_value(t, len(d.failed), 0)
+	expect_blocks(t, &d, {0x100, 0x104}, {0x102})
+	jump := d.blocks[d.block_at[0x100]]
+	testing.expect_value(t, len(jump.edges), 1)
+	if len(jump.edges) == 1 do testing.expect_value(t, jump.edges[0], blocks.Edge{.Jump, 0x104})
+	// A complete list resolves the jump.
+	testing.expect(t, !jump.indirect)
+	testing.expect(t, d.blocks[d.block_at[0x104]].is_return)
+	// A jump target is not a function.
+	testing.expect_value(t, len(d.functions), 1)
+}
+
+@(test)
+discovery_records_absent_jump_targets_read :: proc(t: ^testing.T) {
+	s: Setup
+	words := IJMP_PROGRAM
+	setup_words(&s, words[:])
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+
+	// Without the fact the jump goes nowhere known.
+	expect_blocks(t, &d, {0x100}, {0x102, 0x104})
+	jump := d.blocks[d.block_at[0x100]]
+	testing.expect_value(t, len(jump.edges), 0)
+	testing.expect(t, jump.indirect)
+	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
+
+	// 0x102 is no computed jump, so a fact there cannot change anything and was not read.
+	set_targets(t, &s.fs, .Jump_Targets, 0x102, {0x104}, complete = true)
+	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
+	// Discovery saw "no fact" at 0x100, and now there is one.
+	set_targets(t, &s.fs, .Jump_Targets, 0x100, {0x104}, complete = true)
+	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
+
+	blocks.discovery_destroy(&d)
+	d = blocks.discover(&s.f.store, &s.fs)
+	expect_blocks(t, &d, {0x100, 0x104}, {0x102})
+	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
+}
+
+// complete == false: the listed targets are followed, and the jump may still go elsewhere.
+@(test)
+discovery_incomplete_jump_targets_stay_indirect :: proc(t: ^testing.T) {
+	s: Setup
+	words := IJMP_PROGRAM
+	setup_words(&s, words[:])
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	// 0x104 twice: the block gets one edge for it.
+	set_targets(t, &s.fs, .Jump_Targets, 0x100, {0x104, 0x102, 0x104}, complete = false)
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+
+	expect_blocks(t, &d, {0x100, 0x102, 0x104}, {})
+	jump := d.blocks[d.block_at[0x100]]
+	testing.expect(t, jump.indirect)
+	testing.expect_value(t, len(jump.edges), 2)
+	if len(jump.edges) == 2 {
+		testing.expect_value(t, jump.edges[0], blocks.Edge{.Jump, 0x104})
+		testing.expect_value(t, jump.edges[1], blocks.Edge{.Jump, 0x102})
+	}
+	// 0x104 is a jump target, so the block at 0x102 ends before it.
+	nop := d.blocks[d.block_at[0x102]]
+	testing.expect_value(t, len(nop.instrs), 1)
+	testing.expect(t, has_edge(nop, .Fallthrough))
+}
+
+// Fact targets are checked like seeds: one that cannot be lifted goes to d.failed.
+@(test)
+discovery_bad_fact_targets_fail_like_seeds :: proc(t: ^testing.T) {
+	s: Setup
+	words := IJMP_PROGRAM
+	setup_words(&s, words[:])
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	// 0x103 is misaligned, 0x200 lies outside the program.
+	set_targets(t, &s.fs, .Jump_Targets, 0x100, {0x200, 0x103}, complete = true)
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+
+	expect_blocks(t, &d, {0x100}, {0x103, 0x200})
+	testing.expect_value(t, len(d.failed), 2)
+	if len(d.failed) == 2 {
+		testing.expect_value(t, d.failed[0], 0x103)
+		testing.expect_value(t, d.failed[1], 0x200)
+	}
+
+	c: Setup
+	call_words := ICALL_PROGRAM
+	setup_words(&c, call_words[:])
+	defer teardown(&c)
+	add_entry(t, &c.fs, 0x100, .Binary_Metadata)
+	set_targets(t, &c.fs, .Call_Target, 0x100, {0x201}, complete = true)
+	dc := blocks.discover(&c.f.store, &c.fs)
+	defer blocks.discovery_destroy(&dc)
+	testing.expect_value(t, len(dc.failed), 1)
+	if len(dc.failed) == 1 do testing.expect_value(t, dc.failed[0], 0x201)
+	// Like a constant call to a bad address: still a call target, without blocks.
+	callee, ok := function_at(&dc, 0x201)
+	testing.expect(t, ok && callee.call_target)
+	expect_blocks(t, &dc, {0x100, 0x102}, {0x201})
+}
+
+@(test)
+discovery_follows_user_call_targets :: proc(t: ^testing.T) {
+	s: Setup
+	words := ICALL_PROGRAM
+	setup_words(&s, words[:])
+	defer teardown(&s)
+	expect_texts(t, &s, {"icall", "ret", "rjmp 0x104", "ret"})
+
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	set_targets(t, &s.fs, .Call_Target, 0x100, {0x106}, complete = true)
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+
+	testing.expect_value(t, len(d.failed), 0)
+	expect_blocks(t, &d, {0x100, 0x102, 0x106}, {0x104})
+	callee, ok := function_at(&d, 0x106)
+	testing.expect(t, ok)
+	testing.expect(t, callee.call_target)
+	testing.expect_value(t, callee.fact, 0)
+
+	call := d.blocks[d.block_at[0x100]]
+	// The callee has no No_Return fact, so the call is assumed to return.
+	testing.expect(t, has_edge(call, .Call_Return))
+	testing.expect(t, call.call == nil)
+	testing.expect_value(t, len(call.call_targets), 1)
+	if len(call.call_targets) == 1 do testing.expect_value(t, call.call_targets[0], 0x106)
+	testing.expect(t, !call.indirect)
+}
+
+@(test)
+discovery_records_absent_call_target_read :: proc(t: ^testing.T) {
+	s: Setup
+	words := ICALL_PROGRAM
+	setup_words(&s, words[:])
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+
+	expect_blocks(t, &d, {0x100, 0x102}, {0x104, 0x106})
+	testing.expect_value(t, len(d.functions), 1)
+	call := d.blocks[d.block_at[0x100]]
+	testing.expect(t, call.indirect)
+	testing.expect_value(t, len(call.call_targets), 0)
+	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
+
+	set_targets(t, &s.fs, .Call_Target, 0x100, {0x106}, complete = true)
+	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
+
+	blocks.discovery_destroy(&d)
+	d = blocks.discover(&s.f.store, &s.fs)
+	_, ok := function_at(&d, 0x106)
+	testing.expect(t, ok)
+	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
+}
+
+// A computed call loses its Call_Return edge only if the target list is complete and every
+// target has a winning No_Return fact.
+@(test)
+discovery_indirect_call_no_return_needs_every_target :: proc(t: ^testing.T) {
+	Case :: struct {
+		targets:   []u64,
+		complete:  bool,
+		no_return: []u64,
+		returns:   bool,
+	}
+	cases := [?]Case{
+		{targets = {0x104}, complete = true, no_return = {0x104}, returns = false},
+		{targets = {0x104, 0x106}, complete = true, no_return = {0x104}, returns = true},
+		{targets = {0x104, 0x106}, complete = true, no_return = {0x104, 0x106}, returns = false},
+		// There may be another target that returns.
+		{targets = {0x104}, complete = false, no_return = {0x104}, returns = true},
+		// An empty list says nothing about returning.
+		{targets = {}, complete = true, no_return = {0x104}, returns = true},
+	}
+	for c, i in cases {
+		s: Setup
+		words := ICALL_PROGRAM
+		setup_words(&s, words[:])
+		defer teardown(&s)
+		add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+		set_targets(t, &s.fs, .Call_Target, 0x100, c.targets, c.complete)
+		for entry in c.no_return do add_no_return(t, &s.fs, entry)
+		d := blocks.discover(&s.f.store, &s.fs)
+		defer blocks.discovery_destroy(&d)
+
+		call := d.blocks[d.block_at[0x100]]
+		testing.expectf(t, has_edge(call, .Call_Return) == c.returns, "case %d: Call_Return edge should be %v", i, c.returns)
+		testing.expectf(t, (0x102 in d.block_at) == c.returns, "case %d: block at 0x102 should exist: %v", i, c.returns)
+		for target in c.targets {
+			callee, ok := function_at(&d, target)
+			testing.expectf(t, ok && callee.call_target, "case %d: 0x%x is no call target", i, target)
+		}
+	}
+}
+
+// The No_Return reads of a computed call are recorded: 0x106 has no fact when discovery
+// reads it, and adding one there makes the result stale.
+@(test)
+discovery_records_no_return_reads_of_call_targets :: proc(t: ^testing.T) {
+	s: Setup
+	words := ICALL_PROGRAM
+	setup_words(&s, words[:])
+	defer teardown(&s)
+	add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+	set_targets(t, &s.fs, .Call_Target, 0x100, {0x104, 0x106}, complete = true)
+	add_no_return(t, &s.fs, 0x104)
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+	testing.expect(t, has_edge(d.blocks[d.block_at[0x100]], .Call_Return))
+
+	add_no_return(t, &s.fs, 0x106)
+	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
+	blocks.discovery_destroy(&d)
+	d = blocks.discover(&s.f.store, &s.fs)
+	testing.expect(t, !has_edge(d.blocks[d.block_at[0x100]], .Call_Return))
+	expect_blocks(t, &d, {0x100, 0x104, 0x106}, {0x102})
+}
