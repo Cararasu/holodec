@@ -1,5 +1,6 @@
 package tests
 
+import "core:fmt"
 import "core:slice"
 import "core:testing"
 import "../src/blocks"
@@ -516,4 +517,84 @@ compose_fibrec :: proc(t: ^testing.T) {
 	again := functions.compose(&g.d, &g.f.store, &g.fs)
 	defer functions.program_destroy(&again)
 	expect_same_functions(t, &again, &g.p)
+}
+
+// A solver assumes answers for M and then adds facts on M's No_Return key, which is refused if
+// a build read it. So no way to reach M may read it: a call, a list of call targets, a tail call.
+@(test)
+function_assumed_no_return_is_never_read :: proc(t: ^testing.T) {
+	// 0x100  rcall 0x10a
+	// 0x102  icall          (X or M)
+	// 0x104  rjmp 0x10a
+	// 0x106  ijmp           (M)
+	// 0x108  ret            (X)
+	// 0x10a  ret            (M)
+	X :: u64(0x108)
+	M :: u64(0x10a)
+	g: Prog
+	prog_init(t, &g, {0xD004, 0x9509, 0xC002, 0x9409, 0x9508, 0x9508}, {})
+	defer prog_destroy(&g)
+	add_no_return(t, &g, X)
+	add_no_return(t, &g, M)
+	add_jump_targets(t, &g, 0x106, {M}, true)
+	list := facts.make_key(.Call_Target, facts.call_site(0x102))
+	_, err := facts.set_user(&g.fs, list, facts.Targets{addrs = {X, M}, complete = true})
+	testing.expect_value(t, err, facts.Error.None)
+
+	x := facts.make_key(.No_Return, facts.function(X))
+	m := facts.make_key(.No_Return, facts.function(M))
+	jt := facts.make_key(.Jump_Targets, facts.code(0x106))
+	call := functions.Call{0x100, M, false}
+	icall_x := functions.Call{0x102, X, false}
+	icall_m := functions.Call{0x102, M, false}
+	jump := functions.Call{0x104, M, true}
+	ijmp := functions.Call{0x106, M, true}
+
+	Case :: struct {
+		entry:   u64,
+		assumed: Maybe(bool), // the answer for M; nil: none, so its fact counts
+		instrs:  []u64,
+		calls:   []functions.Call,
+		reads:   []facts.Key, // in key_less order
+	}
+	cases := [?]Case{
+		// M returns against its fact, so the code after each call is there.
+		{0x100, false, {0x100, 0x102, 0x104}, {call, icall_x, icall_m, jump}, {x, list}},
+		{0x100, true, {0x100}, {call}, {}},
+		{0x102, true, {0x102}, {icall_x, icall_m}, {x, list}},
+		{0x104, false, {0x104}, {jump}, {}},
+		{0x104, true, {0x104}, {jump}, {}},
+		{0x106, false, {0x106}, {ijmp}, {jt}},
+		{0x106, true, {0x106}, {ijmp}, {jt}},
+		// Without an assumed answer each of them reads the fact.
+		{0x100, nil, {0x100}, {call}, {m}},
+		{0x102, nil, {0x102}, {icall_x, icall_m}, {x, m, list}},
+		{0x104, nil, {0x104}, {jump}, {m}},
+		{0x106, nil, {0x106}, {ijmp}, {jt, m}},
+	}
+	entries := make(map[u64]bool, context.temp_allocator)
+	entries[X] = true
+	entries[M] = true
+	for c in cases {
+		assumed := make(map[u64]bool, context.temp_allocator)
+		if answer, has := c.assumed.?; has do assumed[M] = answer
+		what := fmt.tprintf("entry 0x%x, assumed %v", c.entry, c.assumed)
+
+		rs: facts.Read_Set
+		defer facts.read_set_destroy(&rs)
+		f := functions.build(&g.f.store, &g.fs, c.entry, entries, &rs, assumed)
+		defer functions.function_destroy(&f)
+
+		got := make([dynamic]u64, context.temp_allocator)
+		for idx in f.instrs do append(&got, g.f.store.instrs[idx].addr)
+		testing.expectf(t, slice.equal(got[:], c.instrs), "%s: instructions at %x, want %x", what, got, c.instrs)
+		testing.expectf(t, slice.equal(f.calls[:], c.calls), "%s: calls %v, want %v", what, f.calls, c.calls)
+		expect_read_keys(t, &rs, c.reads, what)
+
+		// What the solver does next.
+		if c.assumed != nil {
+			_, err = facts.add_derived(&g.fs, &rs, m, facts.No_Return_Info{no_return = true}, .Heuristic, facts.new_producer(&g.fs))
+			testing.expectf(t, err == .None, "%s: adding the derived fact: %v", what, err)
+		}
+	}
 }

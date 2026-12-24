@@ -50,18 +50,20 @@ function_destroy :: proc(f: ^Function) {
 }
 
 // The function at `entry`. The keys of `entries` are the known function entries. The result
-// depends only on the lifted instructions, on the facts recorded in `rs`, and on which of
-// f.jumps are in `entries`.
+// depends only on the lifted instructions, on the facts recorded in `rs`, on `assumed`, and
+// on which of f.jumps are in `entries`.
 // - Calls are recorded in f.calls and not followed.
 // - A jump to a known entry other than `entry` is a tail call: recorded, not followed. A jump
 //   to `entry` itself is a loop.
 // - Everything else is followed, also a branch, skip or fall-through into another entry.
+// - `assumed` answers No_Return for the entries in it, for calls and tail calls: no fact is
+//   read for them, so their No_Return keys do not get into `rs` (see blocks.callee_no_return).
 //
 // An `entry` that cannot be lifted gives a function without blocks and with unknown_exit.
 // f.reads stays empty: the caller owns `rs` and stores it there if it keeps the function.
 // Facts are only read by key, never enumerated, so a change elsewhere does not dirty `rs`.
 // Scratch goes to context.temp_allocator and is not freed here: the caller frees it.
-build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, allocator := context.allocator) -> (f: Function) {
+build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, allocator := context.allocator) -> (f: Function) {
 	f = Function{
 		entry    = entry,
 		blocks   = make([dynamic]blocks.Block, allocator),
@@ -88,7 +90,7 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 			continue
 		}
 		append(&f.instrs, idx)
-		flow, jumps, calls := blocks.flow_in(s, fs, rs, idx)
+		flow, jumps, calls := blocks.flow_in(s, fs, rs, idx, assumed)
 		if flow.is_return do f.returns = true
 		if flow.unresolved & {.Jump, .Branch} != {} do f.unknown_exit = true
 		// An empty list, even a complete one, says nothing about where the jump goes.
@@ -96,12 +98,12 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 		if target, has := flow.call.?; has do append(&f.calls, Call{site = addr, target = target})
 		for target in calls do append(&f.calls, Call{site = addr, target = target})
 		for e in flow.edges[:flow.n_edges] {
-			if e.kind == .Jump && !follow_jump(&f, fs, rs, entries, addr, e.target) do continue
+			if e.kind == .Jump && !follow_jump(&f, fs, rs, entries, assumed, addr, e.target) do continue
 			if flow.terminates do leaders[e.target] = true
 			append(&work, e.target)
 		}
 		for target in jumps {
-			if !follow_jump(&f, fs, rs, entries, addr, target) do continue
+			if !follow_jump(&f, fs, rs, entries, assumed, addr, target) do continue
 			leaders[target] = true
 			append(&work, target)
 		}
@@ -119,7 +121,7 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 	for addr in leaders do append(&starts, addr)
 	slice.sort(starts[:])
 	for start in starts {
-		b, ok := blocks.form_block(s, fs, rs, start, &leaders, allocator)
+		b, ok := blocks.form_block(s, fs, rs, start, &leaders, assumed, allocator)
 		if !ok do continue
 		f.block_at[start] = len(f.blocks)
 		append(&f.blocks, b)
@@ -129,13 +131,13 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 
 // Records the jump at `site` and says whether its target belongs to the function.
 @(private = "file")
-follow_jump :: proc(f: ^Function, fs: ^facts.Store, rs: ^facts.Read_Set, entries: map[u64]bool, site, target: u64) -> bool {
+follow_jump :: proc(f: ^Function, fs: ^facts.Store, rs: ^facts.Read_Set, entries, assumed: map[u64]bool, site, target: u64) -> bool {
 	append(&f.jumps, target)
 	if target == f.entry || target not_in entries do return true
 	append(&f.calls, Call{site = site, target = target, tail = true})
 	// Whether this function returns depends on whether the tail-called one does. Nothing here
 	// uses the answer, but the read must be recorded, or a change would not dirty `f`.
-	_ = blocks.callee_no_return(fs, rs, target)
+	_ = blocks.callee_no_return(fs, rs, target, assumed)
 	return false
 }
 
@@ -208,7 +210,7 @@ compose :: proc(d: ^blocks.Discovery, s: ^blocks.Store, fs: ^facts.Store, alloca
 	for entry in order {
 		reads: facts.Read_Set
 		facts.read_set_init(&reads, allocator)
-		f := build(s, fs, entry, entries, &reads, allocator)
+		f := build(s, fs, entry, entries, &reads, allocator = allocator)
 		f.reads = reads
 		p.index[entry] = len(p.list)
 		append(&p.list, f)

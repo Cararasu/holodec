@@ -180,3 +180,102 @@ block_unresolved_tells_jump_from_call :: proc(t: ^testing.T) {
 		testing.expectf(t, b.indirect == (c.want != {}), "case %d: indirect is %v", i, b.indirect)
 	}
 }
+
+// `rs` holds exactly the reads of `want`, given in key_less order, and no enumeration.
+expect_read_keys :: proc(t: ^testing.T, rs: ^facts.Read_Set, want: []facts.Key, what: string, loc := #caller_location) {
+	got := make([dynamic]facts.Key, context.temp_allocator)
+	for key in rs.points do append(&got, key)
+	slice.sort_by(got[:], facts.key_less)
+	testing.expectf(t, slice.equal(got[:], want), "%s: read %v, want %v", what, got, want, loc = loc)
+	testing.expectf(t, rs.kinds == {}, "%s: enumerated %v", what, rs.kinds, loc = loc)
+}
+
+// An assumed answer replaces the No_Return fact of a callee, and the key is not read. Every
+// case is checked through flow_in and through form_block.
+@(test)
+flow_in_assumed_no_return_wins_without_reading :: proc(t: ^testing.T) {
+	B :: u64(0x106)
+	C :: u64(0x108)
+	Answer :: enum { None, Returns, No_Return }
+	List :: enum { None, Incomplete, Complete }
+	Case :: struct {
+		name:      string,
+		list:      List, // None: `rcall B`; else `icall` with the targets B, C
+		fact_b:    Answer,
+		fact_c:    Answer,
+		assumed_b: Answer,
+		assumed_c: Answer,
+		returns:   bool, // the Call_Return edge is there
+		reads_b:   bool,
+		reads_c:   bool,
+	}
+	cases := [?]Case{
+		{"assumed no-return, no fact", .None, .None, .None, .No_Return, .None, false, false, false},
+		{"assumed no-return, fact says returns", .None, .Returns, .None, .No_Return, .None, false, false, false},
+		{"assumed returns, fact says no-return", .None, .No_Return, .None, .Returns, .None, true, false, false},
+		{"only another entry assumed", .None, .No_Return, .None, .None, .Returns, false, true, false},
+		{"list, first assumed no-return, second by fact", .Complete, .None, .No_Return, .No_Return, .None, false, false, true},
+		{"list, first by fact, second assumed no-return", .Complete, .No_Return, .None, .None, .No_Return, false, true, false},
+		{"list, second assumed to return against its fact", .Complete, .No_Return, .No_Return, .None, .Returns, true, true, false},
+		{"list, first assumed to return ends the reads", .Complete, .No_Return, .No_Return, .Returns, .None, true, false, false},
+		{"list, first assumed no-return, second without a fact", .Complete, .None, .None, .No_Return, .None, true, false, true},
+		{"list, both assumed no-return", .Complete, .None, .None, .No_Return, .No_Return, false, false, false},
+		{"incomplete list, both assumed no-return", .Incomplete, .None, .None, .No_Return, .No_Return, true, false, false},
+	}
+	for c in cases {
+		// 0x100  rcall 0x106 or icall
+		// 0x102  nop
+		// 0x104  ret
+		// 0x106  ret    (B)
+		// 0x108  ret    (C)
+		f: Fixture
+		fixture_init(&f, {c.list == .None ? 0xD002 : 0x9509, 0x0000, 0x9508, 0x9508, 0x9508})
+		defer fixture_destroy(&f)
+		fs: facts.Store
+		facts.store_init(&fs)
+		defer facts.store_destroy(&fs)
+
+		key_b := facts.make_key(.No_Return, facts.function(B))
+		key_c := facts.make_key(.No_Return, facts.function(C))
+		list_key := facts.make_key(.Call_Target, facts.call_site(BASE))
+		if c.fact_b != .None {
+			_, err := facts.set_user(&fs, key_b, facts.No_Return_Info{no_return = c.fact_b == .No_Return})
+			testing.expect_value(t, err, facts.Error.None)
+		}
+		if c.fact_c != .None {
+			_, err := facts.set_user(&fs, key_c, facts.No_Return_Info{no_return = c.fact_c == .No_Return})
+			testing.expect_value(t, err, facts.Error.None)
+		}
+		if c.list != .None {
+			_, err := facts.set_user(&fs, list_key, facts.Targets{addrs = {B, C}, complete = c.list == .Complete})
+			testing.expect_value(t, err, facts.Error.None)
+		}
+		assumed := make(map[u64]bool, context.temp_allocator)
+		if c.assumed_b != .None do assumed[B] = c.assumed_b == .No_Return
+		if c.assumed_c != .None do assumed[C] = c.assumed_c == .No_Return
+
+		want := make([dynamic]facts.Key, context.temp_allocator)
+		if c.reads_b do append(&want, key_b)
+		if c.reads_c do append(&want, key_c)
+		if c.list != .None do append(&want, list_key)
+
+		idx, lifted := blocks.get(&f.store, BASE)
+		if !testing.expectf(t, lifted, "%s: could not lift the call", c.name) do continue
+		rs: facts.Read_Set
+		defer facts.read_set_destroy(&rs)
+		flow, _, _ := blocks.flow_in(&f.store, &fs, &rs, idx, assumed)
+		edges := []blocks.Edge{{.Call_Return, 0x102}}
+		if !c.returns do edges = {}
+		testing.expectf(t, slice.equal(flow.edges[:flow.n_edges], edges), "%s: flow_in edges %v, want %v", c.name, flow.edges[:flow.n_edges], edges)
+		expect_read_keys(t, &rs, want[:], c.name)
+
+		block_rs: facts.Read_Set
+		defer facts.read_set_destroy(&block_rs)
+		leaders: map[u64]bool
+		b, ok := blocks.form_block(&f.store, &fs, &block_rs, BASE, &leaders, assumed)
+		defer blocks.block_destroy(&b)
+		testing.expectf(t, ok, "%s: no block", c.name)
+		testing.expectf(t, slice.equal(b.edges[:], edges), "%s: form_block edges %v, want %v", c.name, b.edges, edges)
+		expect_read_keys(t, &block_rs, want[:], c.name)
+	}
+}

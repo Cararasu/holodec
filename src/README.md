@@ -152,7 +152,9 @@ fact lists them on its edge line as `call 0x....`.
   callee drops a call's `Call_Return` edge, and `Jump_Targets` / `Call_Target` facts add
   jump edges and call targets to computed jumps and calls. `flow_in` applies the
   `No_Return`, `Jump_Targets` and `Call_Target` facts on top of `flow_of` (the seeds come
-  from `Function_Entry` facts in `discover_facts`). The `Store` of lifted instructions is
+  from `Function_Entry` facts in `discover_facts`). It can be given assumed `No_Return`
+  answers (`assumed`), for an analysis that derives them: these win over the facts, and nothing
+  is read or recorded for them. Discovery passes none. The `Store` of lifted instructions is
   never modified, so a changed fact means rerunning discovery over the cached lifted
   instructions; only newly reached addresses are lifted.
 * `form_block` builds one block from a set of leaders (addresses where a block starts) given

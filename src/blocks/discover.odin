@@ -208,7 +208,7 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 	slice.sort(starts[:])
 
 	for start in starts {
-		blk, ok := form_block(s, fs, &d.reads, start, &leaders, allocator)
+		blk, ok := form_block(s, fs, &d.reads, start, &leaders, allocator = allocator)
 		if !ok do continue
 		d.block_at[start] = len(d.blocks)
 		append(&d.blocks, blk)
@@ -247,8 +247,8 @@ add_call_target :: proc(d: ^Discovery, function_at: ^map[u64]int, target: u64) {
 // lifted. ok == false, with nothing allocated, if `start` itself cannot be lifted.
 // The caller decides what a leader is: discovery uses one set for the whole program. The set
 // must hold the targets of every control-flow edge the caller followed, or blocks overlap.
-// Facts are read through flow_in and recorded in `rs`.
-form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64, leaders: ^map[u64]bool, allocator := context.allocator) -> (blk: Block, ok: bool) {
+// Facts are read through flow_in, with `assumed`, and recorded in `rs`.
+form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64, leaders: ^map[u64]bool, assumed: map[u64]bool = nil, allocator := context.allocator) -> (blk: Block, ok: bool) {
 	idx := get(s, start) or_return
 	blk = Block{
 		start        = start,
@@ -258,7 +258,7 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 	}
 	for {
 		append(&blk.instrs, idx)
-		f, jumps, calls := flow_in(s, fs, rs, idx)
+		f, jumps, calls := flow_in(s, fs, rs, idx, assumed)
 		if f.terminates {
 			for e in f.edges[:f.n_edges] do append(&blk.edges, e)
 			// A fact may list a target twice; the block gets it once.
@@ -305,8 +305,9 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 //   target that returns, as the answer does not depend on the targets after it.
 // Facts on instructions without a computed jump or call are not read, as they cannot
 // change the result. Computed conditional branches take no targets (AVR has none).
+// `assumed` answers No_Return for the entries in it, see callee_no_return.
 // The returned slices belong to the fact store and live until store_destroy.
-flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> (f: Flow, jumps: []u64, calls: []u64) {
+flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32, assumed: map[u64]bool = nil) -> (f: Flow, jumps: []u64, calls: []u64) {
 	f = flow_of(s, idx)
 	addr := s.instrs[idx].addr
 	if .Jump in f.computed {
@@ -317,7 +318,7 @@ flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> (
 		}
 	}
 	no_return := false
-	if target, has := f.call.?; has do no_return = callee_no_return(fs, rs, target)
+	if target, has := f.call.?; has do no_return = callee_no_return(fs, rs, target, assumed)
 	if .Call in f.computed {
 		if ct, found := facts.read(fs, rs, facts.make_key(.Call_Target, facts.call_site(addr))); found {
 			t := ct.value.(facts.Targets)
@@ -327,7 +328,7 @@ flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> (
 				// An empty list says nothing about returning, so the call is assumed to return.
 				all := len(calls) > 0
 				for c in calls {
-					if !callee_no_return(fs, rs, c) {
+					if !callee_no_return(fs, rs, c, assumed) {
 						all = false
 						break
 					}
@@ -347,9 +348,14 @@ flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32) -> (
 	return
 }
 
-// Whether the winning No_Return fact says that a call to `entry` does not return. No fact
-// means it is assumed to return; that answer is recorded too.
-callee_no_return :: proc(fs: ^facts.Store, rs: ^facts.Read_Set, entry: u64) -> bool {
+// Whether a call to `entry` does not return: the value in `assumed` (true = does not return)
+// if `entry` is in it, else what the winning No_Return fact says. No fact means it is assumed
+// to return; that answer is recorded too.
+// An assumed answer wins over any fact, and nothing is read or recorded for it. An analysis
+// that derives No_Return facts needs that: it tries out answers for functions that call each
+// other, and add_derived refuses a fact on a key its producer has read.
+callee_no_return :: proc(fs: ^facts.Store, rs: ^facts.Read_Set, entry: u64, assumed: map[u64]bool = nil) -> bool {
+	if no_return, ok := assumed[entry]; ok do return no_return
 	nr, found := facts.read(fs, rs, facts.make_key(.No_Return, facts.function(entry)))
 	return found && nr.value.(facts.No_Return_Info).no_return
 }
