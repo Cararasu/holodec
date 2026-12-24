@@ -80,3 +80,60 @@ jobs:
           fi
           grep -o -m1 'lift+discover took .*budget' build/perf.txt >> "$GITHUB_STEP_SUMMARY" || true
           exit $status
+
+  # Differential tests against simavr and the AVR corpus checks (oracle plan,
+  # decision 18). Pinned to 24.04, not ubuntu-latest, so the apt versions match
+  # the pins in corpus/build.sh.
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # corpus/build.sh checks the versions of the first four packages.
+      # libsimavr-dev only recommends build-essential (named here, for cc and
+      # make) and pkg-config (unused: the Makefile names the paths itself).
+      - name: Install AVR toolchain and simavr library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-avr avr-libc binutils-avr libsimavr-dev libelf-dev build-essential
+
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: dev-2026-10
+
+      - name: Build the simavr harness
+        run: make -C tools/oracle
+
+      - name: Harness self-test
+        run: tools/oracle/selftest.sh
+
+      # Builds corpus/out, builds it again elsewhere and requires identical files.
+      - name: Build the corpus and check it is reproducible
+        run: corpus/build.sh --check
+
+      # Its own limit, so a hung harness fails this step and the logs are
+      # still uploaded well before the job limit.
+      - name: Test with the oracle
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build
+          HOLODEC_ORACLE=build/oracle/avr_oracle odin test tests -vet -strict-style 2>&1 | tee build/oracle-tests.txt
+
+      # The oracle and corpus tests pass when they skip; make sure they ran.
+      - name: Check the oracle tests ran
+        run: tools/oracle/ci_check_log.sh build/oracle-tests.txt
+
+      # cancelled() too: a job that hits its time limit is cancelled, not failed.
+      - name: Upload logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-logs
+          path: |
+            build/oracle-tests.txt
+            build/oracle/stderr.log
+          if-no-files-found: ignore
