@@ -273,7 +273,7 @@ rebuild_matches_fresh_analysis :: proc(t: ^testing.T) {
 	facts.store_init(&x.fs)
 	functions.analysis_init(&x.a, &x.fs)
 	if !testing.expect(t, fixture_init_hex(&x.f, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
-	media_unit_fw_facts(t, &x.f, &x.fs)
+	add_session_entries(t, &x.f, &x.fs)
 	settle(t, &x)
 	testing.expect_value(t, len(x.a.built), len(x.a.fns.list))
 	all := len(x.a.fns.list)

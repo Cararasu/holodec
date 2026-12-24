@@ -7,6 +7,7 @@ import "core:time"
 import "../src/avr"
 import "../src/blocks"
 import "../src/facts"
+import "../src/functions"
 
 // Largest tracked firmware: the input for the lifting and discovery budget (roadmap 1.5).
 MEDIA_UNIT_FW :: #load("../workingdir/media_unit_fw.hex", string)
@@ -32,9 +33,9 @@ LIFT_BUDGET_MS :: #config(HOLODEC_LIFT_BUDGET_MS, 0)
 @(private = "file")
 HANG_LIMIT :: 60 * time.Second
 
-// Adds the entry facts `main` starts from (session_setup): the file's own, the default reset
-// address 0, then the vector heuristic.
-media_unit_fw_facts :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, loc := #caller_location) {
+// Adds the entry facts `main` starts from for any AVR file (session_setup): the file's own, the
+// default reset address 0, then the vector table.
+add_session_entries :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, loc := #caller_location) {
 	_, ferr := facts.add_binary(fs, &f.bin, avr.PMEM)
 	testing.expectf(t, ferr == .None, "cannot add the binary's entries: %v", ferr, loc = loc)
 	_, ferr = facts.add_default_entry(fs, &f.bin, 0)
@@ -54,7 +55,7 @@ media_unit_fw_lifts_each_address_once :: proc(t: ^testing.T) {
 	fs: facts.Store
 	facts.store_init(&fs)
 	defer facts.store_destroy(&fs)
-	media_unit_fw_facts(t, &f, &fs)
+	add_session_entries(t, &f, &fs)
 
 	d := blocks.discover_facts(&f.store, &fs)
 	defer blocks.discovery_destroy(&d)
@@ -102,7 +103,7 @@ media_unit_fw_lift_and_discover_time :: proc(t: ^testing.T) {
 		defer facts.store_destroy(&fs)
 		start := time.tick_now()
 		facts.store_init(&fs)
-		media_unit_fw_facts(t, &f, &fs)
+		add_session_entries(t, &f, &fs)
 		d := blocks.discover_facts(&f.store, &fs)
 		took := time.tick_since(start)
 
@@ -124,6 +125,124 @@ media_unit_fw_lift_and_discover_time :: proc(t: ^testing.T) {
 	}
 }
 
+// The whole function analysis: lifting, discovery, functions, No_Return claims and guesses, in as
+// many passes as it takes.
+@(test)
+media_unit_fw_analysis_time :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, HANG_LIMIT)
+	RUNS :: 3
+	fastest, slowest: time.Duration
+	for run in 0 ..< RUNS {
+		// As in media_unit_fw_lift_and_discover_time, nothing is cached and loading is not timed.
+		x: Claim_Prog
+		defer claim_prog_destroy(&x)
+		if !testing.expect(t, fixture_init_hex(&x.f, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
+		start := time.tick_now()
+		facts.store_init(&x.fs)
+		add_session_entries(t, &x.f, &x.fs)
+		functions.analysis_init(&x.a, &x.fs)
+		err := functions.update(&x.a, &x.f.store, &x.fs)
+		took := time.tick_since(start)
+		testing.expect_value(t, err, functions.Update_Error{})
+		if run == 0 || took < fastest do fastest = took
+		if run == 0 || took > slowest do slowest = took
+		if run < RUNS - 1 do continue
+
+		log.infof("media_unit_fw.hex: %d functions (%d guessed), %d do not return, %d passes with %d discovery runs, full analysis min %.2f ms, max %.2f ms over %d runs",
+			len(x.a.fns.list), len(guess_facts(&x)), count_claims(&x), x.a.passes, x.a.discoveries,
+			time.duration_milliseconds(fastest), time.duration_milliseconds(slowest), RUNS)
+		for b in x.a.discovery.blocks {
+			testing.expectf(t, len(functions.owners(&x.a.fns, b.start)) > 0, "the block at %04x is in no function", b.start)
+		}
+		// Every function that is an entry without the guesses was searched for guesses once.
+		testing.expect_value(t, x.a.proposed, len(x.a.fns.list) - len(guess_facts(&x)))
+		// With an unchanged store update returns at once, so a fact that nobody has read changes.
+		instrs, discoveries := len(x.f.store.instrs), x.a.discoveries
+		_, ferr := facts.set_user(&x.fs, facts.make_key(.Stack_Delta, facts.function(0)), facts.Stack_Delta_Info{})
+		testing.expect_value(t, ferr, facts.Error.None)
+		testing.expect_value(t, functions.update(&x.a, &x.f.store, &x.fs), functions.Update_Error{})
+		testing.expect_value(t, len(x.a.built), 0)
+		testing.expect_value(t, len(x.f.store.instrs), instrs)
+		testing.expect_value(t, x.a.discoveries, discoveries)
+		time_one_change(t, &x)
+	}
+	testing.expectf(t, fastest <= TIME_LIMIT, "the function analysis took at least %.1f ms (limit %.0f ms)",
+		time.duration_milliseconds(fastest), time.duration_milliseconds(TIME_LIMIT))
+}
+
+@(private = "file")
+count_claims :: proc(x: ^Claim_Prog) -> (n: int) {
+	for f in x.fs.facts do if f.producer == x.a.producer && f.state != .Retracted do n += 1
+	return
+}
+
+@(private = "file")
+count_builds :: proc(x: ^Claim_Prog) -> (n: int) {
+	for f in x.a.fns.list do n += f.builds
+	return
+}
+
+// Logs what an update costs after one fact has changed, what one run of discovery in it costs
+// (nothing is lifted any more), and how much of the update is asking every function, solution and
+// proposal whether something it read has changed. An index from facts to their readers would save
+// only that part (roadmap 2.2). The fact is one that nobody has read, or whether a called function
+// returns.
+@(private = "file")
+time_one_change :: proc(t: ^testing.T, x: ^Claim_Prog) {
+	scan :: proc(x: ^Claim_Prog) -> (functions_only, all: time.Duration) {
+		start := time.tick_now()
+		for &f in x.a.fns.list do _ = facts.is_stale(&x.fs, &f.reads)
+		functions_only = time.tick_since(start)
+		for _, &sol in x.a.solutions do _ = facts.is_stale(&x.fs, &sol.reads)
+		for _, &p in x.a.proposals do _ = facts.is_stale(&x.fs, &p.reads)
+		return functions_only, time.tick_since(start)
+	}
+	callee: u64
+	for start in x.a.discovery.functions do if start.call_target do callee = max(callee, start.addr)
+	Change :: struct {
+		what:  string,
+		key:   facts.Key,
+		value: facts.Value,
+	}
+	for c in ([]Change{
+		{"a fact nobody read", facts.make_key(.Stack_Delta, facts.function(callee)), facts.Stack_Delta_Info{}},
+		{"a No_Return fact", no_return_key(callee), facts.No_Return_Info{no_return = true}},
+	}) {
+		id, err := facts.set_user(&x.fs, c.key, c.value)
+		testing.expect_value(t, err, facts.Error.None)
+		testing.expect_value(t, functions.update(&x.a, &x.f.store, &x.fs), functions.Update_Error{})
+
+		// Asking a current read set makes the next time free, so the scan and the update are timed
+		// after different changes.
+		ROUNDS :: 3
+		scan_functions, scan_all, update := max(time.Duration), max(time.Duration), max(time.Duration)
+		discovery := max(time.Duration)
+		discoveries := 0
+		for _ in 0 ..< ROUNDS {
+			facts.disable(&x.fs, id)
+			some, all := scan(x)
+			scan_functions, scan_all = min(scan_functions, some), min(scan_all, all)
+			testing.expect_value(t, functions.update(&x.a, &x.f.store, &x.fs), functions.Update_Error{})
+
+			facts.enable(&x.fs, id)
+			before := x.a.discoveries
+			start := time.tick_now()
+			uerr := functions.update(&x.a, &x.f.store, &x.fs)
+			update = min(update, time.tick_since(start))
+			testing.expect_value(t, uerr, functions.Update_Error{})
+			discoveries = x.a.discoveries - before
+
+			start = time.tick_now()
+			d := blocks.discover_facts(&x.f.store, &x.fs)
+			discovery = min(discovery, time.tick_since(start))
+			blocks.discovery_destroy(&d)
+		}
+		log.infof("media_unit_fw.hex, %s changed: update %.3f ms (%d functions built, %d discovery runs of %.3f ms), is_stale scan %.4f ms for all functions, %.4f ms with solutions and proposals",
+			c.what, time.duration_milliseconds(update), len(x.a.built), discoveries, time.duration_milliseconds(discovery),
+			time.duration_milliseconds(scan_functions), time.duration_milliseconds(scan_all))
+	}
+}
+
 // The synthetic large input: SYNTH_TILES copies of media_unit_fw's flash, built in memory.
 // Ten copies give about 69000 instructions, so a cost that grows with n^2 is 100x slower than
 // on media_unit_fw instead of 10x, which TIME_LIMIT alone cannot see.
@@ -137,21 +256,29 @@ SYNTH_TILES :: 10
 @(private = "file")
 SYNTH_TIME_LIMIT :: 3000 * time.Millisecond
 
-// Copies media_unit_fw's flash SYNTH_TILES times into one segment of `f`, adds the shifted
-// entry facts of every copy to `fs`, and returns the instructions and blocks discovery must
-// find: exactly SYNTH_TILES times those of the original. Relative branches stay inside their
-// copy as they are; reached jmp and call instructions are moved to their own copy. Only
-// reached ones, so data that happens to look like a jump is left alone.
 @(private = "file")
-tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store) -> (want_instrs, want_blocks: int, ok: bool) {
-	orig: Fixture
-	defer fixture_destroy(&orig)
-	if !testing.expect(t, fixture_init_hex(&orig, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
-	orig_fs: facts.Store
-	facts.store_init(&orig_fs)
-	defer facts.store_destroy(&orig_fs)
-	media_unit_fw_facts(t, &orig, &orig_fs)
-	d := blocks.discover_facts(&orig.store, &orig_fs)
+Tiled_Counts :: struct {
+	instrs, blocks:             int, // of discovery alone
+	functions, claims, guesses: int, // of functions.update
+	proposed, builds:           int, // the work functions.update did
+	passes, discoveries:        int, // the same as for one copy, each handles all copies at once
+}
+
+// Copies media_unit_fw's flash SYNTH_TILES times into one segment of `f`, adds the shifted
+// entry facts of every copy to `fs`, and returns what discovery and the function analysis must
+// find: exactly SYNTH_TILES times what they find in the original, with SYNTH_TILES times the work.
+// Relative branches stay inside their copy as they are; reached jmp and call instructions are
+// moved to their own copy. Only reached ones, so data that happens to look like a jump is left
+// alone.
+@(private = "file")
+tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store) -> (want: Tiled_Counts, ok: bool) {
+	x: Claim_Prog
+	defer claim_prog_destroy(&x)
+	orig, orig_fs := &x.f, &x.fs
+	if !testing.expect(t, fixture_init_hex(orig, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
+	facts.store_init(orig_fs)
+	add_session_entries(t, orig, orig_fs)
+	d := blocks.discover_facts(&orig.store, orig_fs)
 	defer blocks.discovery_destroy(&d)
 
 	// Each copy starts on the first 4 KiB boundary at least one word past the end of the
@@ -164,7 +291,7 @@ tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store) -> (wa
 	slice.fill(data, 0xFF)
 	// An unrecorded read is fine here: the seeds are test input, not an artifact that can go
 	// stale.
-	seeds := facts.peek_kind(&orig_fs, .Function_Entry, context.temp_allocator)
+	seeds := facts.peek_kind(orig_fs, .Function_Entry, context.temp_allocator)
 	for tile in u64(0) ..< SYNTH_TILES {
 		base := tile * stride
 		for s in orig.bin.memory.segments do copy(data[base + s.base:], s.data)
@@ -191,7 +318,18 @@ tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store) -> (wa
 	cfg := avr.DEFAULT_CONFIG
 	cfg.profile.pc_bytes = 3
 	fixture_init_bytes(f, data, 0, cfg)
-	return len(orig.store.instrs) * SYNTH_TILES, len(d.blocks) * SYNTH_TILES, true
+
+	want.instrs = len(orig.store.instrs) * SYNTH_TILES
+	want.blocks = len(d.blocks) * SYNTH_TILES
+	functions.analysis_init(&x.a, orig_fs)
+	testing.expect_value(t, functions.update(&x.a, &orig.store, orig_fs), functions.Update_Error{})
+	want.functions = len(x.a.fns.list) * SYNTH_TILES
+	want.claims = count_claims(&x) * SYNTH_TILES
+	want.guesses = len(guess_facts(&x)) * SYNTH_TILES
+	want.proposed = x.a.proposed * SYNTH_TILES
+	want.builds = count_builds(&x) * SYNTH_TILES
+	want.passes, want.discoveries = x.a.passes, x.a.discoveries
+	return want, true
 }
 
 @(test)
@@ -202,7 +340,7 @@ tiled_firmware_lift_and_discover_time :: proc(t: ^testing.T) {
 	fs: facts.Store
 	facts.store_init(&fs)
 	defer facts.store_destroy(&fs)
-	want_instrs, want_blocks, ok := tiled_firmware_init(t, &f, &fs)
+	want, ok := tiled_firmware_init(t, &f, &fs)
 	if !ok do return
 
 	// One run takes ten times as long as on media_unit_fw, so a second runs only when the
@@ -223,14 +361,52 @@ tiled_firmware_lift_and_discover_time :: proc(t: ^testing.T) {
 
 		// Each copy is discovered exactly like the original: ten times the work, no more.
 		if runs == 0 {
-			testing.expect_value(t, len(store.instrs), want_instrs)
-			testing.expect_value(t, len(d.blocks), want_blocks)
+			testing.expect_value(t, len(store.instrs), want.instrs)
+			testing.expect_value(t, len(d.blocks), want.blocks)
 		}
 		if runs == 0 || took < fastest do fastest = took
 		runs += 1
 	}
 	log.infof("%d copies of media_unit_fw.hex: %d instructions, lift+discover min %.2f ms over %d runs",
-		SYNTH_TILES, want_instrs, time.duration_milliseconds(fastest), runs)
+		SYNTH_TILES, want.instrs, time.duration_milliseconds(fastest), runs)
 	testing.expectf(t, fastest <= SYNTH_TIME_LIMIT, "lift+discover took at least %.1f ms (limit %.0f ms)",
 		time.duration_milliseconds(fastest), time.duration_milliseconds(SYNTH_TIME_LIMIT))
+}
+
+// The function analysis of ten copies takes 1.2 s alone in the default test build here, 12x as
+// long as one copy, and up to 3.3 s in a full test run. So the bound leaves 3.6-10x for slower
+// runners. A cost quadratic in the instructions is far over it (a linear scan of Program.members:
+// over 60 s, HANG_LIMIT). One in the 1990 functions is not: running function_open for each of
+// them took 3.1 s.
+@(private = "file")
+SYNTH_ANALYSIS_LIMIT :: 12000 * time.Millisecond
+
+// The copies do not know of each other, so every result, build and search for guesses is there
+// exactly ten times, in as many passes and discovery runs as for the original.
+@(test)
+tiled_firmware_analysis_time :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, HANG_LIMIT)
+	x: Claim_Prog
+	defer claim_prog_destroy(&x)
+	facts.store_init(&x.fs)
+	want, ok := tiled_firmware_init(t, &x.f, &x.fs)
+	if !ok do return
+	functions.analysis_init(&x.a, &x.fs)
+	start := time.tick_now()
+	err := functions.update(&x.a, &x.f.store, &x.fs)
+	took := time.tick_since(start)
+	testing.expect_value(t, err, functions.Update_Error{})
+	testing.expect_value(t, len(x.a.fns.list), want.functions)
+	testing.expect_value(t, count_claims(&x), want.claims)
+	testing.expect_value(t, len(guess_facts(&x)), want.guesses)
+	// More builds or searches than that show here on any machine, also where the time limit is too
+	// wide for them.
+	testing.expect_value(t, x.a.proposed, want.proposed)
+	testing.expect_value(t, count_builds(&x), want.builds)
+	testing.expect_value(t, x.a.passes, want.passes)
+	testing.expect_value(t, x.a.discoveries, want.discoveries)
+	log.infof("%d copies of media_unit_fw.hex: %d functions built %d times, %d proposals, %d passes with %d discovery runs, full analysis %.2f ms",
+		SYNTH_TILES, len(x.a.fns.list), count_builds(&x), x.a.proposed, x.a.passes, x.a.discoveries, time.duration_milliseconds(took))
+	testing.expectf(t, took <= SYNTH_ANALYSIS_LIMIT, "the function analysis took %.1f ms (limit %.0f ms)",
+		time.duration_milliseconds(took), time.duration_milliseconds(SYNTH_ANALYSIS_LIMIT))
 }

@@ -450,6 +450,18 @@ imports it, and it never changes a lifted instruction.
   ten times the instructions and blocks and lift and discover within 3000 ms (measured
   510-660 ms), which the measured quadratic variants exceed. The margin is small: a runner
   more than ~4x slower than the development machine fails it.
+* `media_unit_fw_analysis_time` (same file): `functions.update` from nothing, lifting included,
+  under 2000 ms in the default build (measured ~100 ms alone, up to ~260 ms within the parallel
+  test run; ~30 ms with `-o:speed`). It finds 199 functions, one of them guessed, and 130 that do
+  not return, in 4 passes with 3 discovery runs. Every block of discovery must belong to a
+  function, and an update after a change of a fact that nobody has read must build, lift and
+  discover nothing. The test also logs what an update costs after one fact has changed, and how
+  much of it is discovery and `is_stale` (see "Open questions and risks" in `ROADMAP.md`).
+* `tiled_firmware_analysis_time` (same file): the same on the ten copies, which must give exactly
+  ten times the functions, claims and guesses, within 12 s (measured 1.2-3.3 s). The time limit
+  catches a cost that is quadratic in the instructions, but not one in the functions. The work is
+  counted too: ten times the builds and searches for guesses, in as many passes and discovery
+  runs as for one copy.
 
 Against simavr 1.6 and avr-objdump (roadmap 1.2):
 

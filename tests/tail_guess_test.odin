@@ -1553,7 +1553,7 @@ tail_guess_media_unit_fw :: proc(t: ^testing.T) {
 	facts.store_init(&x.fs)
 	functions.analysis_init(&x.a, &x.fs)
 	if !testing.expect(t, fixture_init_hex(&x.f, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
-	media_unit_fw_facts(t, &x.f, &x.fs)
+	add_session_entries(t, &x.f, &x.fs)
 	settle(t, &x)
 	expect_guess_facts(t, &x, {{0x5658, "tail call from 0x4f96"}})
 	testing.expect(t, 0x5658 in x.a.fns.index)
@@ -1601,7 +1601,7 @@ tail_guesses_on_corpus :: proc(t: ^testing.T) {
 			facts.store_init(&x.fs)
 			functions.analysis_init(&x.a, &x.fs)
 			if !testing.expectf(t, fixture_init_hex(&x.f, string(hex), avr.config_for(profile)), "%s does not load", hex_path) do continue
-			media_unit_fw_facts(t, &x.f, &x.fs) // nothing in it is about that firmware
+			add_session_entries(t, &x.f, &x.fs)
 			testing.expect_value(t, functions.update(&x.a, &x.f.store, &x.fs), functions.Update_Error{})
 			builds += 1
 

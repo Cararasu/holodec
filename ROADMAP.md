@@ -107,7 +107,7 @@ mismatches and no expected ones. Met.)
 - [x] Don't always add address 0 as an entry when the file format says otherwise; add
       `-no-default-entry`.
 - [x] Measure lifting and discovery time on `media_unit_fw.hex`; set a budget (e.g. under
-      50 ms) and keep it in CI. (Done: 6902 instructions, 906 blocks, 211 function entries
+      50 ms) and keep it in CI. (Done: 6902 instructions, 893 blocks, 198 function entries
       from 127 initial entries; ~13-14 ms median with `-o:speed`; in the default build
       ~40 ms alone, up to ~65 ms within the parallel test run. The CI job `lift-budget` runs
       the timing test with `-o:speed` and fails if the fastest of 5 runs exceeds 50 ms; the
@@ -163,7 +163,8 @@ conflict rule and one explanation cover them (a user can override a proven `No_R
 `add_derived` refuses keys the producer read and kinds it enumerated. Mutual cases (F calls
 G, G's `No_Return` depends on F) go through an explicit SCC fixed-point driver, not through
 dirty marking. A reverse index from facts to their readers is built only if 2.2
-measures a need; until then `is_stale` scans each read set.
+measures a need; until then `is_stale` scans each read set. (Measured: no need, see "Reverse
+index" below.)
 
 **Exit (2.2):** function boundaries in the corpus match ELF symbols (report
 precision/recall); setting or removing a `No_Return` fact rebuilds only the affected
@@ -418,11 +419,29 @@ Start only after phase 6 works for AVR.
   10.5-12 s, a pairwise overlap check ran into the 60 s timeout). The margin is only ~3-6x
   each way: a runner more than ~4x slower than the development machine would fail it, and a
   quadratic term that costs less than ~4x at 69020 instructions passes. A 60 s runner timeout
-  fails the three perf tests on a hang (forced thread kill, which in rare cases, e.g. while a
+  fails the five perf tests on a hang (forced thread kill, which in rare cases, e.g. while a
   lock is held, may still not let the runner finish). Other tests have no timeout; the CI job
   timeouts (20 min on `build-and-test`, 15 min on `lift-budget`) are the real backstop. The
   `lift-budget` job checks the 50 ms `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms
   locally), so a much slower shared runner could fail it.
+- **Cost of the function analysis:** `functions.update` from nothing, lifting included, takes
+  ~30 ms on `media_unit_fw.hex` with `-o:speed` (lift and discovery alone ~11 ms; ~100 ms in the
+  default build): 199 functions, 4 passes, 3 discovery runs. Ten copies take ~470 ms (1.2-3.3 s
+  in the default build). A changed `No_Return` fact costs ~7-11 ms and builds 4 functions; about
+  70% of it are two runs of discovery over the whole program, from cached lifts. That grows with
+  the program (~90 ms on ten copies, measured once by hand), so incremental discovery is what to
+  look at if updates get too slow.
+  No test holds these times, only the bounds of 2000 ms and, for ten copies, 12 s in the default
+  build; a cost quadratic in the number of functions passes them. The work on ten copies is
+  counted: it must take as many passes and discovery runs as one copy, and exactly ten times as
+  many builds and searches for guesses.
+- **Reverse index (decided: not built):** an index from facts to their readers would save the
+  `is_stale` scan over all read sets. With `-o:speed` that takes 0.01-0.02 ms for the 199
+  functions and 0.03-0.11 ms with the solutions and proposals. An update after a changed
+  `No_Return` fact scans in each of its two passes, 1-2% of its time. After a fact that nobody
+  has read it is ~13% of 0.25-0.35 ms. On ten copies one scan took 0.8 of ~90 ms (measured once by
+  hand). Measure again (`media_unit_fw_analysis_time` logs it) when SSA and AST artifacts have
+  read sets too, or when discovery is incremental.
 - **AVR external memory (accepted):** generic profiles end RAM at 0xFFFF, and without a
   device RAM is 0x200-0xFFFF. External memory (XMEM/EBI) and the flash that AVRxt maps into
   data space therefore count as non-volatile RAM.

@@ -26,6 +26,7 @@ Analysis :: struct {
 	// code or calls could have changed; sorted, each once. The other functions are the ones
 	// from before that update. Function.builds counts the builds, also several in one update.
 	built:       [dynamic]u64,
+	passes:      int,                // of settle so far
 	discoveries: int,                // discover_facts runs so far
 	proposed:    int,                // propose runs so far, each for one function
 	solutions:   map[u64]Solution,   // per SCC of the last pass, by its lowest entry
@@ -256,6 +257,7 @@ settle :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 		append(&seen, now)
 		if repeated || len(seen) > 2 * (most_functions + 3) do return Update_Error{kind = .Not_Converged}
 
+		a.passes += 1
 		rebuild(a, s, fs)
 		most_functions = max(most_functions, len(a.fns.list))
 		changed, err := solve_all(a, s, fs)
