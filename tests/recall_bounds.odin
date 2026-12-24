@@ -1,11 +1,11 @@
 // Byte-range boundary metrics of the recall evaluation (recall plan, decision 2.10).
 // They compare the bytes of each discovered function (Found_Function.ranges) with
-// the [addr, addr + size) of the truth symbol at its entry. Phase 1 discovery gives
-// no ranges, so recall_score leaves these numbers zero and the log unchanged; the 2.2
-// stream fills the ranges from its functions.
+// the [addr, addr + size) of the truth symbol at its entry. recall_discover takes the
+// ranges from functions.ranges.
 package tests
 
 import "core:fmt"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 
@@ -29,6 +29,21 @@ Recall_Bounds :: struct {
 Recall_Bounds_Function :: struct {
 	tp, fp, fn, shared: int,
 	exact:              bool,
+}
+
+// A matched function that is not exact, for the report.
+Recall_Bounds_Error :: struct {
+	addr:         u64,
+	name:         string,
+	false_ranges: []Recall_Bounds_False, // sorted
+	missed:       [][2]u64,              // sorted
+}
+
+// False bytes [lo, hi) and what they start in, as recall_bucket names it.
+Recall_Bounds_False :: struct {
+	lo, hi: u64,
+	name:   string,
+	offset: u64,
 }
 
 // Sorted, merged [lo, hi) of `ranges`, in any order and possibly overlapping or
@@ -110,8 +125,9 @@ recall_bounds_compare :: proc(truth: ^Recall_Truth, index: int, ranges: [][2]u64
 // duplicate entries the first counts. In a build with ranges, a function without
 // them has no bytes. A missed non-indirect function counts all its bytes as missed;
 // other misses (indirect-only, runtime) are not compared, as recall leaves them out.
-// Scratch arrays use context.temp_allocator.
-recall_bounds_score :: proc(truth: ^Recall_Truth, functions: []Found_Function, failed: []u64) -> (b: Recall_Bounds) {
+// Every matched function that is not exact is appended to `errors` if given, by address,
+// allocated in its allocator. Scratch arrays use context.temp_allocator.
+recall_bounds_score :: proc(truth: ^Recall_Truth, functions: []Found_Function, failed: []u64, errors: ^[dynamic]Recall_Bounds_Error = nil) -> (b: Recall_Bounds) {
 	if !slice.any_of_proc(functions, proc(f: Found_Function) -> bool {return f.ranges != nil}) do return {}
 	b.builds = 1
 	found := make([dynamic]Found_Function, 0, len(functions), context.temp_allocator)
@@ -152,12 +168,37 @@ recall_bounds_score :: proc(truth: ^Recall_Truth, functions: []Found_Function, f
 		b.fn += c.fn
 		b.shared += c.shared
 		if c.exact do b.exact += 1
+		else if errors != nil do append(errors, recall_bounds_error(truth, i, entries[k].ranges, errors.allocator))
 		if non_indirect {
 			b.non_indirect += 1
 			if c.exact do b.non_indirect_exact += 1
 		}
 	}
 	return b
+}
+
+@(private = "file")
+recall_bounds_error :: proc(truth: ^Recall_Truth, index: int, ranges: [][2]u64, allocator: mem.Allocator) -> (e: Recall_Bounds_Error) {
+	t := truth.functions[index]
+	found := recall_ranges_merge(ranges, context.temp_allocator)
+	want := [][2]u64{{t.addr, t.addr + t.size}}
+	false_bytes := recall_ranges_subtract(found, want, context.temp_allocator)
+	e.addr, e.name = t.addr, strings.clone(t.name, allocator)
+	e.false_ranges = make([]Recall_Bounds_False, len(false_bytes), allocator)
+	for r, i in false_bytes {
+		_, name, offset := recall_bucket(truth, r[0])
+		e.false_ranges[i] = {r[0], r[1], strings.clone(name, allocator), offset}
+	}
+	e.missed = recall_ranges_subtract(want, found, allocator)
+	return e
+}
+
+// The lower bound the corpus test holds: 95% of the non-indirect functions exact, compared
+// like recall_meets_threshold. The other numbers are only reported. One large function
+// with an unresolved jump table moves the byte counts a lot, and the F1 counts every false
+// entry against the boundaries too.
+recall_bounds_meets_threshold :: proc(b: Recall_Bounds) -> bool {
+	return b.non_indirect > 0 && b.non_indirect_exact * 100 >= 95 * b.non_indirect
 }
 
 recall_bounds_add :: proc(sum: ^Recall_Bounds, b: Recall_Bounds) {
@@ -201,15 +242,16 @@ recall_bounds_write :: proc(sb: ^strings.Builder, b: Recall_Bounds) {
 }
 
 // The report's boundary table, after the totals: one row per configuration and
-// device that had ranges. Without any, it writes nothing, so the phase 1 report
-// stays as it is.
+// device that had ranges. Without any, it writes nothing.
 recall_bounds_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums) {
 	any_ranges := false
 	for config in Recall_Config do any_ranges ||= sums.total[config].bounds.builds > 0
 	if !any_ranges do return
 	strings.write_string(sb, "\n## Function boundaries\n\n")
 	strings.write_string(sb, "The bytes of each discovered function against `[addr, addr + size)` of its symbol. A function is exact ")
-	strings.write_string(sb, "with no false and no missed byte; boundary F1 counts only exact functions as matched. Shared bytes are ")
+	strings.write_string(sb, "with no false and no missed byte. Compared are the found functions and runtime routines, and the missed ")
+	strings.write_string(sb, "non-indirect functions. Boundary F1 counts only exact functions as matched: its precision is over all ")
+	strings.write_string(sb, "discovered entries that are not structural, its recall over the non-indirect functions. Shared bytes are ")
 	strings.write_string(sb, "false bytes inside another function.\n\n")
 	strings.write_string(sb, "| configuration | scope | builds with ranges | exact / compared | boundary F1 | F1 precision | F1 recall | true bytes | false bytes | shared | missed bytes | byte precision | byte recall |\n")
 	strings.write_string(sb, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
@@ -219,6 +261,45 @@ recall_bounds_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums) {
 			recall_bounds_report_row(sb, recall_config_names[config], corpus_device_names[dev], sums.device[config][dev].bounds)
 		}
 	}
+}
+
+// The report's last section: every function that is not exact, with its false and missed
+// bytes. `results` must be sorted by build. Without any ranges, it writes nothing.
+recall_bounds_write_errors :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: []Recall_Build_Result) {
+	any_ranges := false
+	for config in Recall_Config do any_ranges ||= sums.total[config].bounds.builds > 0
+	if !any_ranges do return
+	strings.write_string(sb, "\n## Boundary errors\n\n")
+	n := 0
+	for config in Recall_Config {
+		for r in results {
+			if r.config != config do continue
+			for e in r.bounds_errors {
+				if n == 0 {
+					strings.write_string(sb, "Found functions that are not exact. False bytes are listed with the place they start in.\n\n")
+					strings.write_string(sb, "| configuration | build | address | function | false bytes | missed bytes |\n|---|---|---:|---|---|---|\n")
+				}
+				n += 1
+				fmt.sbprintf(sb, "| %s | ", recall_config_names[config])
+				recall_write_build(sb, r.build)
+				fmt.sbprintf(sb, " | 0x%x | `%s` | ", e.addr, e.name)
+				if len(e.false_ranges) == 0 do strings.write_string(sb, "-")
+				for f, i in e.false_ranges {
+					fmt.sbprintf(sb, "%s0x%x-0x%x", "" if i == 0 else ", ", f.lo, f.hi)
+					switch {
+					case f.name == "":
+					case f.offset == 0: fmt.sbprintf(sb, " `%s`", f.name)
+					case:               fmt.sbprintf(sb, " `%s+0x%x`", f.name, f.offset)
+					}
+				}
+				strings.write_string(sb, " | ")
+				if len(e.missed) == 0 do strings.write_string(sb, "-")
+				for m, i in e.missed do fmt.sbprintf(sb, "%s0x%x-0x%x", "" if i == 0 else ", ", m[0], m[1])
+				strings.write_string(sb, " |\n")
+			}
+		}
+	}
+	if n == 0 do strings.write_string(sb, "None.\n")
 }
 
 // One row of the boundary table, or nothing for a scope without ranges.

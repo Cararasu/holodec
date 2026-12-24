@@ -3,7 +3,8 @@
 # step 10): the oracle and corpus tests must have run, not skipped. A green
 # test run alone does not show this, because those tests pass when they skip.
 # The discovery-recall evaluation (recall plan, step 4) must have scored every
-# corpus build in both configurations and compared every .hex with its .elf.
+# corpus build in both configurations, function boundaries included, and
+# compared every .hex with its .elf.
 #
 #   tools/oracle/ci_check_log.sh <test log>
 #
@@ -66,9 +67,12 @@ done
 need "objdump" "objdump: $listings listings, [1-9][0-9]* instructions"
 need "corpus" "corpus: $hexes builds, $hexes \\.hex files loaded"
 # tests/recall_test.odin: the totals of both configurations over every build,
-# with a nonzero function count, and the .hex check over every build.
-need "recall device" "recall device: $elfs builds, [1-9]"
-need "recall elf" "recall elf: $elfs builds, [1-9]"
+# with a nonzero function count, the boundaries over every build with a nonzero
+# number of exact functions, and the .hex check over every build.
+for config in device elf; do
+	need "recall $config" "recall $config: $elfs builds, [1-9]"
+	need "boundaries $config" "recall $config: .*; boundaries in $elfs builds: [1-9][0-9]*/[1-9][0-9]* functions exact"
+done
 need "recall hex" "recall: \\.hex matches \\.elf without symbols in $elfs builds([^0-9]|\$)"
 need "result" "All tests were successful"
 

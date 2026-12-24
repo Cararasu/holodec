@@ -5,8 +5,8 @@ assumptions must be explicit and revocable, and later layers must be able to fee
 earlier ones.
 
 Status as of 2026-12-24: phases 0 and 1 (except the optional DWARF item of 1.4), most of 2.1
-(fact store) and 2.2 (function composition, boundaries not measured yet) done; layers 0 to 2
-work for classic AVR (`src/`, 337 tests passing).
+(fact store) and 2.2 (function composition) done; layers 0 to 2 work for classic AVR (`src/`,
+342 tests passing).
 
 ---
 
@@ -121,12 +121,12 @@ mismatches and no expected ones. Met.)
 **Phase 1 exit:** the oracle tests pass, the corpus disassembles identically to objdump, and
 discovered function entries reach ≥95% recall against ELF symbols for non-indirect code.
 (Met. Recall, measured by `tests/recall_test.odin` over the 240 corpus builds without symbol
-seeds: 1326/1335 = 99.3% both with the device profile and with the ELF core only, 442/445 on
-every device. The 9 misses are `is_odd` at -O2/-O3/-Os, reached only by a tail call (`jmp`,
-or `rjmp` on attiny85) and so a block, not an entry. The 90 functions reached only through
-pointers are left out. avr-libc and libgcc routines are reported apart: 327 of the 328 called
-ones are found. Entry precision is reported, not required: 84.1%, 78.7% without `-device`;
-see "Open questions and risks".)
+seeds: 1335/1335 both with the device profile and with the ELF core only. At the end of phase 1
+it was 1326 (99.3%); the 9 misses were `is_odd` at -O2/-O3/-Os, reached only by a tail call,
+which 2.2 now guesses. The 90 functions reached only through pointers are left out. avr-libc
+and libgcc routines are reported apart: 327 of the 328 called ones are found. Entry precision is
+reported, not required: 97.4%, 90.5% without `-device` (84.1% and 78.7% at the end of phase 1,
+before calls to the next instruction stopped making entries); see "Open questions and risks".)
 
 ---
 
@@ -176,11 +176,16 @@ index" below.)
 **Exit (2.2):** function boundaries in the corpus match ELF symbols (report
 precision/recall); setting or removing a `No_Return` fact rebuilds only the affected
 functions (test).
-(Second half met: `no_return_change_rebuilds_only_affected_functions` in
-`tests/rebuild_test.odin`. First half open: the recall evaluation reports boundary
-precision/recall in bytes once its adapter fills `Found_Function.ranges` in
-`tests/recall.odin`. Guessing tail-call targets as entries should turn phase 1's 9 block-only
-misses into entries.)
+(Met. Boundaries, measured by `tests/recall_test.odin` over the 240 corpus builds without
+symbol seeds: 1320 of the 1335 non-indirect functions have exactly the bytes of their symbol
+(98.9%; the test requires 95%, also per device, and allows no other than `dense` to differ).
+Together with the libgcc and avr-libc routines it is 1600 of 1670, with 99.0% byte precision
+and 97.1% byte recall. These numbers are the same with the device profile and with the ELF core
+only. Boundary F1, which also counts false entries, is 96.0% and 92.4%. The 15 C functions that
+do not match are `dense` in switch_dense: its cases lie behind an unresolved jump table. The
+other 55 are libgcc routines; `src/README.md` has the table of causes, and none is a bug in the
+analysis. Rebuilding: `no_return_change_rebuilds_only_affected_functions` in
+`tests/rebuild_test.odin`.)
 
 ### 2.3 Session library and state file
 Comes right after 2.2, so that every later phase builds on it.
@@ -391,7 +396,7 @@ Start only after phase 6 works for AVR.
 - **Calls to the next instruction:** `rcall .+0` is how avr-gcc reserves stack, so such a call
   makes no function entry. A real function that is called only from directly before it is then
   part of its caller unless a symbol or `-entry` names it. None in the corpus (268 such calls
-  reached in 240 builds).
+  reached in 240 builds). The recall evaluation fails if such a call makes an entry again.
 - **Convergence of `functions.update`:** argued, not proven. If claims and guesses come back to
   an earlier state, it falls back to the results without derived facts and warns
   (`.Not_Converged`); known only for facts that contradict each other or the code. Tests with
@@ -410,10 +415,26 @@ Start only after phase 6 works for AVR.
 - **Two guesses for one entry:** if two functions tail-call it, the printed note names the jump
   whose fact is older, so it can depend on earlier changes. Nothing else does.
 - **Shared code makes functions too wide:** a branch or fall-through into another entry is
-  followed, e.g. the startup code of `fibrec.elf` includes `fibonacci`. Not measured yet.
+  followed, e.g. the startup code of `fibrec.elf` includes `fibonacci`. In the corpus this
+  concerns no C function, only libgcc's `__ashrdi3`, which falls through into `__lshrdi3` (15
+  cases, 810 bytes in 240 builds). `__mulsi3` with `__mulsi3_helper` (10 cases on attiny85, 460
+  bytes) looks the same in the numbers but is one function: nothing else enters the helper, only
+  the symbols split them.
 - **Unknown exits:** an unresolved `ijmp` (also `-mcall-prologues`) or a lift failure blocks
-  no-return claims and guesses, and `push; push; ret` counts as a return. That costs claims, it
-  makes no wrong ones.
+  no-return claims and guesses. That costs some, it makes no wrong ones. But a jump through
+  `push; push; ret` counts as a return, so such a function is closed and may guess a tail call
+  to its own code: in `cpi; brcs L; ldi; rjmp D; L: push; push; ret; ...; D: add; ret`, `D`
+  becomes a function. None in the corpus.
+- **Jump tables:** the code behind an unresolved jump table is missing from its function:
+  `dense` in switch_dense lacks its cases in all 15 builds (3856 bytes, table included). Reading
+  the jump table (phase 9) would add the cases. In 10 of the builds `dense` jumps to
+  `__tablejump2__`, which is part of it now, as a function with an unknown exit makes no guess.
+  With the targets known (tried with a complete `Jump_Targets` fact) that holds only at
+  -O0/-O1/-Os. At -O2/-O3 every case returns on its own and the default code lies before the
+  jump, so the routine is guessed as a function and takes all cases with it; `dense` keeps only
+  its head (0xa6-0xbc on atmega328p). So jump-table recovery also needs a rule, e.g. no guess if
+  the code at the target ends in a jump that `Jump_Targets` resolves, and a decision whose code
+  `__tablejump2__` is.
 - **Only "does not return" is claimed:** a function that returns gets no fact, so the analysis
   cannot overrule a wrong "does not return" from a source below `Proven`. None adds one today;
   revisit with an ABI or heuristic producer (`abort`, `exit`).
@@ -501,21 +522,16 @@ Start only after phase 6 works for AVR.
 - **Only typed function symbols seed discovery:** `facts.add_symbols` skips `Object` and
   untyped (`Other`) symbols, so local labels and PROGMEM tables are not entries. avr-libc's
   assembler routines are untyped too; they are found only when something calls them.
-- **False entries from `rcall .+0`:** avr-gcc reserves stack space with a call to the next
-  instruction (mostly at -O0), and discovery takes its target for a function entry. These are
-  268 of the 313 false entries in the recall evaluation with the device profile. To be fixed
-  later in discovery (in or after 2.2); the evaluation counts them in their own bucket, so
-  the fix will show.
 - **libgcc inner labels as entries:** `__divmodhi4_neg1/_neg2` and `__divmodsi4_neg2` are
   real `rcall` targets inside libgcc routines (`__divmodhi4`, `__divmodsi4`), so they become
-  entries: the other 45 false entries. Reported, not fixed.
+  entries: all 45 false entries with the device profile. The `_neg2` parts are then missing
+  from the routine around them (300 bytes in 30 routines). Reported, not fixed.
 - **Trampolines taken for vector slots without `-device`:** on atmega2560 the `.trampolines`
   `jmp` stubs (for `gs()` pointers and jump-table labels in fnptr and switch_dense) lie before
   the reset target, so the generic "jumps before reset" heuristic makes the stubs entries
-  (130 stub entries over the 10 atmega2560 fnptr and switch_dense builds). These plus 4
-  `rcall .+0` in fnptr code reached through them are the whole drop in entry precision from
-  84.1% to 78.7% (134 more false entries). A device profile avoids them; a fix would go into
-  `src/avr/frontend.odin`.
+  (130 stub entries over the 10 atmega2560 fnptr and switch_dense builds). They are the whole
+  drop in entry precision from 97.4% to 90.5%, and in boundary F1 from 96.0% to 92.4%. A device
+  profile avoids them; a fix would go into `src/avr/frontend.odin`.
 - **The recall evaluation copies the seed order:** `recall_discover` (`tests/recall.odin`)
   mirrors `session_setup` (`src/session.odin`) without symbols, project file and flags,
   because that proc lives in package `main` and exits on errors. A seed source added there

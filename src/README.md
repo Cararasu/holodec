@@ -461,8 +461,8 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
   Lists are not shortened. More blocks can be printed for the same code than the line says, because
   discovery also splits them where other functions jump in. `may continue in unknown code` marks a
   function with an `unknown_exit`: an unresolved jump, or code that could not be lifted. Its blocks
-  and calls may be incomplete. A function whose entry cannot be lifted has no blocks, and the line
-  says only that.
+  and calls may be incomplete. A jump through `push; push; ret` counts as a return, so the mark is
+  missing there. A function whose entry cannot be lifted has no blocks, and the line says only that.
 * `.Not_Converged` prints a warning to stderr and the run goes on, exit code 0. `.Fact` is an
   internal error: exit code 1, before anything is printed or saved.
 
@@ -551,8 +551,8 @@ Against simavr 1.6 and avr-objdump (roadmap 1.2):
   checked by its bytes only. Lines we knowingly print differently would be listed there as
   expected mismatches (none today).
 
-Function discovery against the ELF symbols (phase 1 exit: at least 95% of the function
-entries found), without simavr:
+Function entries and boundaries against the ELF symbols (phase 1 exit: at least 95% of the
+function entries found; phase 2.2 exit: the bytes of the functions match), without simavr:
 
 * `discovery_recall_against_elf_symbols` (`tests/recall_test.odin`, harness in
   `tests/recall.odin`) scores every corpus build.
@@ -566,36 +566,55 @@ entries found), without simavr:
     trampolines (`__trampolines_start/_end`), and from code that is itself direct (a fixed
     point that starts from the code outside all functions). The others are listed as
     indirect-only; the test pins them to fnptr's pointer targets.
-  * Discovery runs on the `.elf` without `facts.add_symbols`, otherwise seeded like
+  * `functions.update` runs on the `.elf` without `facts.add_symbols`, otherwise seeded like
     `session_setup` (entry points, reset vector, vector table; `recall_discover` is the
-    only call site). There are two configurations, `device` (as `-device=<mcu>`) and `elf`
-    (the core from `e_flags`, vector heuristic). Each must reach 95% over the corpus and
-    on every device, compared in integers. A miss is either reached as a block only (a
-    tail-call target) or unreached.
+    only call site), so entries guessed from tail calls count as found. Any error of the
+    analysis fails the test, `.Not_Converged` too. There are two configurations, `device` (as
+    `-device=<mcu>`) and `elf` (the core from `e_flags`, vector heuristic). Each must reach 95%
+    over the corpus and on every device, compared in integers. A miss is either reached as a
+    block only (a jump target that is not taken for an entry) or unreached.
   * Discovery lists an entry it cannot lift among its functions. Such an entry has no
     code, so it counts as unreached, not found, and as no entry for precision. Every
     reachable address that fails to lift is counted (`; N lift failures` on each totals
     line) and listed, and there must be none in either configuration.
   * Precision is reported, not required. Each entry is correct (a function or runtime
     routine), structural (the entry point, 0, a real vector slot of the device) or false
-    (in the trampolines, the target of an `rcall .+0`, inside a function, outside).
+    (in the trampolines, the target of an `rcall .+0`, inside a function, outside). There
+    must be no entry at the target of an `rcall .+0` (a call to the next instruction).
   * Boundary metrics (`tests/recall_bounds.odin`) compare each discovered function's bytes
     with `[addr, addr + size)` of its symbol: true, false (shared when inside another
     function) and missed bytes, exact functions, and a boundary F1 that counts only exact
-    functions as matched. They stay unused, and the log and report unchanged, until 2.2
-    fills `Found_Function.ranges`. Its adapter must fill ranges for every function of a
-    build: in a build with ranges, a function without them counts as having no bytes.
-  * Under the device configuration the `.hex` must give the same entries, block starts and
-    lift failures as the `.elf` without symbols: leaving out `add_symbols` equals
-    stripping the file.
+    functions as matched. In each configuration, overall and on every device, 95% of the
+    direct functions must be exact, and the only ones that may not be are `dense` in
+    switch_dense: losing the split at tail calls costs only 18 functions, which 95% would allow.
+    The other numbers are only reported: one large function with a jump table moves the byte
+    counts a lot, and the F1 also counts every false entry.
+  * Under the device configuration the `.hex` must give the same functions (entries and
+    bytes), block starts and lift failures as the `.elf` without symbols: leaving out
+    `add_symbols` equals stripping the file.
   * Known limits: code inside a direct function counts as reached even in a jump-table
     case, so a function called only from a case would count as a miss (none today; the
     one runtime routine like that is `__mulhi3` in attiny85 `switch_dense-Os`). An ISR
     reached only through its vector slot `jmp` would count as direct, but discovery makes
     the slot the entry and the ISR a block (the corpus has no ISRs).
-  * Measured: 1326 of 1335 (99.3%) in both configurations; the misses are `is_odd` at
-    -O2/-O3/-Os, reached only by a tail call. Precision is 84.1% (`device`) and 78.7%
-    (`elf`, which takes atmega2560's trampoline stubs for vectors).
+  * Measured: all 1335 functions found in both configurations, 9 of them (`is_odd` at
+    -O2/-O3/-Os) and 8 runtime routines (`__usmulhisi3_tail`) through a guess. Entry
+    precision is 97.4% (`device`) and 90.5% (`elf`, which takes atmega2560's trampoline
+    stubs for vectors).
+  * Boundaries, the same in both configurations: 1320 of the 1335 functions are exact
+    (98.9%), with runtime routines 1600 of 1670; byte precision 99.0%, byte recall 97.1%.
+    Boundary F1 is 96.0% (`device`) and 92.4% (`elf`). The 70 functions that are not exact:
+
+    | cause | functions | false bytes | missed bytes |
+    |---|---:|---:|---:|
+    | `dense` (switch_dense): the cases behind an unresolved `ijmp`/`eijmp`, or `push; push; ret` at attiny85 -O0, are not reached, nor is the jump table between them | 15 | | 3856 |
+    | the same function on atmega328p and atmega2560: `jmp __tablejump2__` is followed, as a function with an unknown exit makes no guess | (10 of the 15) | 140 | |
+    | `__ashrdi3` falls through into `__lshrdi3`, code that both share | 15 | 810 | |
+    | `__mulsi3` on attiny85 falls through into `__mulsi3_helper`, which nothing else enters: one function with two symbols | 10 | 460 | |
+    | `__divmodhi4`, `__divmodsi4`: a part they `rcall` (`__divmodhi4_neg2`, `__divmodsi4_neg2`) is a function of its own | 30 | | 300 |
+
+    Only `dense` is C code; see "Jump tables" under "Open questions and risks" in `ROADMAP.md`.
+    The libgcc rows are differences between symbols and control flow, not errors of the analysis.
 
 The corpus is C sources only (`corpus/src`, `corpus/manifest.txt`). `corpus/build.sh` builds
 them at -O0/1/2/3/s for atmega328p, atmega2560 and attiny85 into `corpus/out/` (git-ignored).
@@ -618,11 +637,12 @@ HOLODEC_ORACLE="wsl -e build/oracle/avr_oracle" odin test tests -vet -strict-sty
 
 CI runs this in the `oracle` job on ubuntu-24.04 (`.github/workflows/ci.yml`), with
 `corpus/build.sh --check`. `tools/oracle/ci_check_log.sh` then fails the job if an oracle or
-corpus test skipped instead of running, or the recall evaluation did not score every build.
+corpus test skipped instead of running, or the recall evaluation did not score every build
+and its function boundaries.
 With `HOLODEC_RECALL_REPORT=<path>` the recall evaluation also writes its numbers, misses,
-lift failures, indirect-only functions and false entries as Markdown to `<path>` (the
-directory must exist); the `oracle` job writes `build/recall.md`, appends it to the step
-summary and uploads it with the logs on failure.
+lift failures, indirect-only functions, false entries and boundary errors as Markdown to
+`<path>` (the directory must exist); the `oracle` job writes `build/recall.md`, appends it to the
+step summary and uploads it with the logs on failure.
 
 ## AVR modelling assumptions
 

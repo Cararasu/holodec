@@ -3,8 +3,9 @@
 // from its own .elf (bin.symbols, the only source of symbol types and sizes),
 // cross-checked against avr-nm's .sym, and from the direct calls and jumps of its
 // objdump listing, which decide which functions are reachable without a pointer.
-// recall_discover runs discovery without the symbols, recall_score compares its
-// entries with the truth, and recall_add and recall_log_lines sum and print them.
+// recall_discover runs discovery and the function analysis without the symbols,
+// recall_score compares the entries and byte ranges with the truth, and recall_add and
+// recall_log_lines sum and print the counts.
 package tests
 
 import "core:fmt"
@@ -14,6 +15,7 @@ import "core:strings"
 import "../src/avr"
 import "../src/blocks"
 import "../src/facts"
+import "../src/functions"
 import "../src/loader"
 
 // Which kind of truth an address is (decision 2.1).
@@ -46,7 +48,7 @@ Recall_Truth :: struct {
 	vector_count:      u64,
 	entry_points:      []u64, // the file's entry points (bin.entry_points), structural
 	// Targets of an `rcall .+0` (avr-gcc's stack allocation: a call to the next
-	// instruction), sorted and unique: discovery takes them for functions.
+	// instruction), sorted and unique. Such a call must not make its target an entry.
 	next_calls:        []u64,
 	// Every named code address, sorted, one name each (loader.symbol_names), zero-size
 	// symbols included: they only name addresses in the report.
@@ -257,29 +259,41 @@ recall_config_names := [Recall_Config]string {
 	.Elf    = "elf",
 }
 
-// One discovered function (decision 2.10). Phase 1 fills only `entry`; `ranges`, the
-// function's bytes as sorted, merged [lo, hi), stays nil until 2.2 builds functions.
+// One discovered function (decision 2.10): its entry and its bytes as sorted, merged
+// [lo, hi). nil ranges mean no bytes, as for an entry that failed to lift; if no function
+// of a build has any, its boundaries are not measured.
 Found_Function :: struct {
 	entry:  u64,
 	ranges: [][2]u64,
 }
 
-Recall_Discover_Error :: enum u8 {
-	None,
-	Seed,        // the fact store refused a seed
-	Symbol_Seed, // a seed carries symbol information: the settled decision is broken
+recall_found_destroy :: proc(functions: []Found_Function, allocator := context.allocator) {
+	for f in functions do delete(f.ranges, allocator)
+	delete(functions, allocator)
 }
 
-// Discovery as the CLI runs it, without the symbols and without user facts. This is
-// the only place the evaluation touches discovery, so an API change from 2.2 is fixed
-// here alone (risk R1). The seeds mirror session_setup (src/session.odin:64-107, risk
-// R2), minus the project file and the flags: the file's entry points, the reset vector
-// when it gives none, the vector table. It never calls facts.add_symbols (settled
-// decision) and checks that no fact carries a symbol (decision 2.3). Returns the
-// entries, the block starts and the reachable addresses that could not be lifted, each
-// sorted, in `allocator`. An entry that failed to lift is still in `functions`, as
-// discovery lists it; recall_score leaves it out.
-recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := context.allocator) -> (functions: []Found_Function, block_starts: []u64, failed: []u64, err: Recall_Discover_Error) {
+Recall_Discover_Error :: enum u8 {
+	None,
+	Seed,          // the fact store refused a seed
+	Symbol_Seed,   // a fact is no allowed seed and not derived from them either: the settled decision is broken
+	Not_Converged, // functions.update found no stable result; what it falls back to is not what we measure
+	Fact,          // the fact store refused a derived fact
+	No_Function,   // functions.update has no function for an entry of its discovery
+}
+
+// Discovery and function analysis as the CLI runs them, without the symbols and without
+// user facts. This is the only place the evaluation touches them, so an API change is
+// fixed here alone (risk R1). The seeds mirror session_setup (src/session.odin, risk R2),
+// minus the project file and the flags: the file's entry points, the reset vector when it
+// gives none, the vector table. It never calls facts.add_symbols (settled decision) and
+// checks that no fact brings a symbol in (decision 2.3). functions.update adds the entries
+// it guesses from tail calls and drops code behind calls that never return, so the entries,
+// block starts and lift failures are those of its last discovery. Returns the functions
+// with their byte ranges, the block starts and the reachable addresses that could not be
+// lifted, each sorted, in `allocator` (recall_found_destroy frees the functions). An entry
+// that failed to lift is still in `found`, as discovery lists it; recall_score leaves it
+// out.
+recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := context.allocator) -> (found: []Found_Function, block_starts: []u64, failed: []u64, err: Recall_Discover_Error) {
 	cfg := cfg
 	fe := avr.make_frontend(&cfg, &bin.memory)
 	store: blocks.Store
@@ -290,36 +304,59 @@ recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := conte
 	defer facts.store_destroy(&fs)
 
 	if _, ferr := facts.add_entry_points(&fs, bin); ferr != .None do return nil, nil, nil, .Seed
-	if len(bin.entry_points) == 0 {
-		if _, ferr := facts.add_reset_vector(&fs, 0); ferr != .None do return nil, nil, nil, .Seed
-	}
+	if _, ferr := facts.add_default_entry(&fs, bin, 0); ferr != .None do return nil, nil, nil, .Seed
 	vectors, source := avr.vector_table_entries(&bin.memory, &cfg)
 	defer delete(vectors)
 	if _, ferr := facts.add_entries(&fs, vectors[:], source, "vector table"); ferr != .None do return nil, nil, nil, .Seed
-	if !recall_seeds_without_symbols(&fs) do return nil, nil, nil, .Symbol_Seed
+	seeds := len(fs.facts)
+	if !recall_facts_without_symbols(&fs, seeds) do return nil, nil, nil, .Symbol_Seed
 
-	d := blocks.discover_facts(&store, &fs)
-	defer blocks.discovery_destroy(&d)
-	// Again after discovery: once 2.2 derives facts, none may bring a symbol back.
-	if !recall_seeds_without_symbols(&fs) do return nil, nil, nil, .Symbol_Seed
-	functions = make([]Found_Function, len(d.functions), allocator)
-	for f, i in d.functions do functions[i] = {entry = f.addr}
-	slice.sort_by(functions, proc(a, b: Found_Function) -> bool {return a.entry < b.entry})
+	a: functions.Analysis
+	functions.analysis_init(&a, &fs)
+	defer functions.analysis_destroy(&a)
+	switch functions.update(&a, &store, &fs).kind {
+	case .None:
+	case .Not_Converged: return nil, nil, nil, .Not_Converged
+	case .Fact:          return nil, nil, nil, .Fact
+	}
+	// Again, now with the derived facts.
+	if !recall_facts_without_symbols(&fs, seeds, a.producer, a.guesser) do return nil, nil, nil, .Symbol_Seed
+
+	d := &a.discovery
+	for f in d.functions do if f.addr not_in a.fns.index do return nil, nil, nil, .No_Function
+	found = make([]Found_Function, len(d.functions), allocator)
+	for f, i in d.functions {
+		found[i] = {f.addr, functions.ranges(&a.fns.list[a.fns.index[f.addr]], &store, allocator)}
+	}
+	slice.sort_by(found, proc(a, b: Found_Function) -> bool {return a.entry < b.entry})
 	// One block per key of d.block_at, so these are exactly the block starts.
 	block_starts = make([]u64, len(d.blocks), allocator)
 	for b, i in d.blocks do block_starts[i] = b.start
 	slice.sort(block_starts)
 	failed = slice.clone(d.failed[:], allocator) // discover sorts them
-	return functions, block_starts, failed, .None
+	return found, block_starts, failed, .None
 }
 
-// The invariant of decision 2.3: no fact with note "symbol" and no named entry.
-recall_seeds_without_symbols :: proc(fs: ^facts.Store) -> bool {
+// The invariant of decision 2.3. The store holds exactly `seeds` input facts, each an
+// unnamed entry with the note of a seed recall_discover may add. Every other fact is
+// derived from those by one of `producers` and brings no name or size in either.
+recall_facts_without_symbols :: proc(fs: ^facts.Store, seeds: int, producers: ..facts.Producer_Id) -> bool {
+	inputs := 0
 	for f in fs.facts {
-		if f.note == "symbol" do return false
-		if info, ok := f.value.(facts.Entry_Info); ok && info.name != "" do return false
+		info, is_entry := f.value.(facts.Entry_Info)
+		if info.name != "" || info.size != 0 || f.note == "symbol" do return false
+		if f.producer != 0 {
+			if !slice.contains(producers, f.producer) do return false
+			continue
+		}
+		inputs += 1
+		if !is_entry do return false
+		switch f.note {
+		case "entry point", "reset vector", "vector table":
+		case: return false
+		}
 	}
-	return true
+	return inputs == seeds
 }
 
 // Where a discovered entry falls (decision 2.6); the first that applies wins.
@@ -328,7 +365,7 @@ Recall_Bucket :: enum u8 {
 	Runtime,    // at a Runtime-tier address: correct
 	Structural, // the file's entry point, 0 or a real vector slot: left out of precision
 	Trampoline, // inside the trampoline range: false
-	Next_Call,  // the target of an `rcall .+0` at entry-2: false
+	Next_Call,  // the target of an `rcall .+0` at entry-2: false; discovery must give none
 	Inside,     // strictly inside a truth range: false
 	Outside,    // anything else: false
 }
@@ -351,7 +388,7 @@ Recall_Counts :: struct {
 	functions:            int, // direct Function-tier truth: the recall denominator
 	indirect:             int, // indirect-only Function-tier truth, left out of it
 	found:                int,
-	block_only:           int, // missed, but a block starts there (tail-call only)
+	block_only:           int, // missed, but a block starts there (a jump target no rule takes for an entry)
 	unreached:            int, // missed, no block starts there; an entry that failed to lift is one
 	runtime_called:       int,
 	runtime_called_found: int,
@@ -359,7 +396,7 @@ Recall_Counts :: struct {
 	runtime_other_found:  int,
 	entries:              [Recall_Bucket]int, // discovered entries per bucket, lifted ones only
 	failed:               int, // reachable addresses discovery could not lift: must be 0
-	bounds:               Recall_Bounds, // decision 2.10; zero while discovery gives no ranges
+	bounds:               Recall_Bounds, // decision 2.10; zero if no function has ranges
 }
 
 // The build a result or a listed item comes from.
@@ -393,6 +430,7 @@ Recall_Build_Result :: struct {
 	false_entries: []Recall_False_Entry, // by address
 	indirect:      []Recall_Label,       // indirect-only functions, by address
 	failed:        []u64,                // addresses that could not be lifted, sorted
+	bounds_errors: []Recall_Bounds_Error, // found functions with wrong bytes, by address
 }
 
 // Scores one discovery against one truth (decision 2.6). `functions`, `block_starts`
@@ -457,7 +495,9 @@ recall_score :: proc(truth: ^Recall_Truth, functions: []Found_Function, block_st
 			append(&false_entries, Recall_False_Entry{addr, bucket, strings.clone(name, allocator), offset})
 		}
 	}
-	c.bounds = recall_bounds_score(truth, functions, failures)
+	bounds_errors := make([dynamic]Recall_Bounds_Error, allocator)
+	c.bounds = recall_bounds_score(truth, functions, failures, &bounds_errors)
+	r.bounds_errors = bounds_errors[:]
 	r.misses = misses[:]
 	r.false_entries = false_entries[:]
 	r.indirect = indirect[:]
@@ -575,7 +615,7 @@ recall_write_counts :: proc(sb: ^strings.Builder, label: string, c: Recall_Count
 	correct, wrong := recall_correct(c), recall_false(c)
 	recall_write_percent(sb, correct, correct + wrong)
 	fmt.sbprintf(sb, " (%d correct, %d false, %d structural); %d lift failures", correct, wrong, c.entries[.Structural], c.failed)
-	// Only once discovery gives ranges, so the phase 1 lines stay as they are.
+	// A scope without a measured boundary has none to print.
 	if c.bounds.builds > 0 do recall_bounds_write(sb, c.bounds)
 }
 
@@ -712,7 +752,7 @@ RECALL_REPORT_ENV :: "HOLODEC_RECALL_REPORT"
 // The Markdown report of decision 2.7: the totals of each configuration and its
 // devices, the function boundaries when discovery gave ranges, a device x level
 // recall table per configuration, the false entries per bucket, then every miss,
-// lift failure, indirect-only function and false entry.
+// lift failure, indirect-only function, false entry and boundary error.
 // Everything is sorted, so equal sums and results give equal text whatever order
 // the results come in.
 recall_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: []Recall_Build_Result) {
@@ -720,8 +760,8 @@ recall_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: [
 	slice.sort_by(sorted, proc(a, b: Recall_Build_Result) -> bool {return recall_build_less(a.build, b.build)})
 
 	strings.write_string(sb, "# Function-entry recall\n\n")
-	strings.write_string(sb, "Discovery without symbol seeds, scored against the ELF function symbols of the corpus ")
-	strings.write_string(sb, "(`tests/recall_test.odin`). Recall counts the non-indirect functions; precision leaves out ")
+	strings.write_string(sb, "Discovery and function analysis without symbol seeds, scored against the ELF function symbols of the corpus ")
+	strings.write_string(sb, "(`tests/recall_test.odin`). Entries guessed from tail calls count as found. Recall counts the non-indirect functions; precision leaves out ")
 	strings.write_string(sb, "the structural entries (the entry point, 0, the real vector slots).\n")
 
 	strings.write_string(sb, "\n## Totals\n\n")
@@ -734,7 +774,6 @@ recall_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: [
 			if c.builds > 0 do recall_report_totals_row(sb, recall_config_names[config], corpus_device_names[dev], c)
 		}
 	}
-	// Only once discovery gives ranges, so the phase 1 report stays as it is.
 	recall_bounds_write_report(sb, sums)
 
 	for config in Recall_Config {
@@ -834,6 +873,7 @@ recall_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: [
 		}
 	}
 	if n_false == 0 do strings.write_string(sb, "None.\n")
+	recall_bounds_write_errors(sb, sums, sorted)
 }
 
 // One row of the report's totals table.

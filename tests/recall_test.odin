@@ -222,6 +222,7 @@ Recall_Truth_Sums :: struct {
 	runtime_called:    int,
 	unsized:           int,
 	no_trampolines:    int,
+	next_calls:        int, // targets of an rcall .+0
 }
 
 // The pointer targets of fnptr.c, and the functions that reach them.
@@ -261,8 +262,10 @@ recall_truth_matches_corpus :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	log.infof("recall truth: %d builds, %d function addresses (%d indirect-only, %d unsized function symbols), %d runtime routines (%d called), %d builds without a trampoline range",
-		sums.builds, sums.functions, sums.indirect, sums.unsized, sums.runtime, sums.runtime_called, sums.no_trampolines)
+	log.infof("recall truth: %d builds, %d function addresses (%d indirect-only, %d unsized function symbols), %d runtime routines (%d called), %d targets of a call to the next instruction, %d builds without a trampoline range",
+		sums.builds, sums.functions, sums.indirect, sums.unsized, sums.runtime, sums.runtime_called, sums.next_calls, sums.no_trampolines)
+	// Without any, the check that none of them is an entry (discovery_recall_against_elf_symbols) shows nothing.
+	testing.expect(t, sums.next_calls > 0, "no rcall .+0 in the corpus")
 }
 
 // The inputs of one corpus build, allocated in context.allocator.
@@ -326,6 +329,7 @@ recall_truth_check_build :: proc(t: ^testing.T, sums: ^Recall_Truth_Sums, dev: C
 	sums.builds += 1
 	sums.unsized += truth.unsized_functions
 	if !truth.has_trampolines do sums.no_trampolines += 1
+	sums.next_calls += len(truth.next_calls)
 	for f in truth.functions {
 		switch f.tier {
 		case .Function:
@@ -437,7 +441,8 @@ recall_score_buckets_in_priority_order :: proc(t: ^testing.T) {
 	testing.expect(t, bucket == .Outside && name == "__bad_interrupt" && offset == 0)
 }
 
-// The format of the totals line, with the plan's measured numbers and with nothing.
+// The format of the totals line, with the numbers measured in phase 1 (not today's) and with
+// nothing.
 @(test)
 recall_counts_line_format :: proc(t: ^testing.T) {
 	sb := strings.builder_make()
@@ -573,7 +578,7 @@ recall_report_golden :: proc(t: ^testing.T) {
 	defer strings.builder_destroy(&sb)
 	recall_write_report(&sb, &sums, results[:])
 	want := "# Function-entry recall\n\n" +
-		"Discovery without symbol seeds, scored against the ELF function symbols of the corpus (`tests/recall_test.odin`). Recall counts the non-indirect functions; precision leaves out the structural entries (the entry point, 0, the real vector slots).\n" +
+		"Discovery and function analysis without symbol seeds, scored against the ELF function symbols of the corpus (`tests/recall_test.odin`). Entries guessed from tail calls count as found. Recall counts the non-indirect functions; precision leaves out the structural entries (the entry point, 0, the real vector slots).\n" +
 		"\n## Totals\n\n" +
 		"| configuration | scope | builds | non-indirect functions | found | recall | block only | unreached | indirect-only | runtime called found | runtime not called found | precision | correct | false | structural | lift failures |\n" +
 		"|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n" +
@@ -722,10 +727,10 @@ recall_discover_ignores_symbols :: proc(t: ^testing.T) {
 
 	fns, starts, failed, err := recall_discover(&bin, avr.DEFAULT_CONFIG)
 	testing.expect_value(t, err, Recall_Discover_Error.None)
-	testing.expectf(t, len(fns) == 1 && fns[0].entry == 0 && fns[0].ranges == nil, "functions %v", fns)
+	testing.expectf(t, len(fns) == 1 && fns[0].entry == 0 && slice.equal(fns[0].ranges, [][2]u64{{0, 2}}), "functions %v", fns)
 	testing.expectf(t, slice.equal(starts, []u64{0}), "block starts %v", starts)
 	testing.expectf(t, len(failed) == 0, "lift failures %v", failed)
-	delete(fns)
+	recall_found_destroy(fns)
 	delete(starts)
 	delete(failed)
 
@@ -735,10 +740,41 @@ recall_discover_ignores_symbols :: proc(t: ^testing.T) {
 	testing.expectf(t, len(fns) == 1 && fns[0].entry == 2, "functions %v", fns)
 	testing.expectf(t, slice.equal(starts, []u64{2}), "block starts %v", starts)
 	testing.expectf(t, len(failed) == 0, "lift failures %v", failed)
-	delete(fns)
+	recall_found_destroy(fns)
 	delete(starts)
 	delete(failed)
 	free_all(context.temp_allocator)
+}
+
+// A function that only a tail call reaches is found through the analysis's guess, and the
+// bytes are split there. The guess is a derived fact, which the symbol check lets pass.
+@(test)
+recall_discover_finds_guessed_entries :: proc(t: ^testing.T) {
+	bin: loader.Binary
+	defer loader.binary_destroy(&bin)
+	words := [?]u16 {
+		0xD001, // 0x0  rcall 0x4
+		0xCFFF, // 0x2  rjmp 0x2
+		0x0000, // 0x4  nop
+		0xC001, // 0x6  rjmp 0xa
+		0x9508, // 0x8  ret, unreached
+		0x0000, // 0xa  nop
+		0x9508, // 0xc  ret
+	}
+	data := make([]u8, 2 * len(words))
+	for w, i in words do data[2 * i], data[2 * i + 1] = u8(w), u8(w >> 8)
+	loader.add_segment(&bin.memory, loader.Segment{space = avr.PMEM, base = 0, data = data, perms = {.Read, .Exec}})
+
+	fns, starts, failed, err := recall_discover(&bin, avr.DEFAULT_CONFIG)
+	defer recall_found_destroy(fns)
+	defer delete(starts)
+	defer delete(failed)
+	testing.expect_value(t, err, Recall_Discover_Error.None)
+	want := [?]Found_Function{{0, {{0, 4}}}, {0x4, {{0x4, 0x8}}}, {0xa, {{0xa, 0xe}}}}
+	if !testing.expectf(t, len(fns) == len(want), "functions %v, want %v", fns, want) do return
+	for w, i in want {
+		testing.expectf(t, fns[i].entry == w.entry && slice.equal(fns[i].ranges, w.ranges), "function %d: %v, want %v", i, fns[i], w)
+	}
 }
 
 // Discovery lists an entry it cannot lift among its functions and in its failures.
@@ -753,7 +789,7 @@ recall_score_leaves_out_lift_failures :: proc(t: ^testing.T) {
 	loader.add_segment(&bin.memory, loader.Segment{space = avr.PMEM, base = 0, data = data, perms = {.Read, .Exec}})
 	append(&bin.entry_points, 0, 0x10) // 0x10 lies outside the image
 	fns, starts, failed, err := recall_discover(&bin, avr.DEFAULT_CONFIG)
-	defer delete(fns)
+	defer recall_found_destroy(fns)
 	defer delete(starts)
 	defer delete(failed)
 	defer free_all(context.temp_allocator)
@@ -770,7 +806,9 @@ recall_score_leaves_out_lift_failures :: proc(t: ^testing.T) {
 		entry_points = []u64{0, 0x10},
 	}
 	r := recall_score(&truth, fns, starts, failed, context.temp_allocator)
-	want := Recall_Counts{builds = 1, functions = 2, found = 1, unreached = 1, entries = #partial {.Function = 1}, failed = 1}
+	want := Recall_Counts{builds = 1, functions = 2, found = 1, unreached = 1, entries = #partial {.Function = 1}, failed = 1,
+		// main is exact; both bytes of lost are missed.
+		bounds = {builds = 1, compared = 2, exact = 1, non_indirect = 2, non_indirect_exact = 1, discovered = 1, tp = 2, fn = 2}}
 	testing.expectf(t, r.counts == want, "counts %v, want %v", r.counts, want)
 	want_misses := [?]Recall_Miss{{addr = 0x10, name = "lost", lift_failed = true}}
 	testing.expectf(t, slice.equal(r.misses, want_misses[:]), "misses %v", r.misses)
@@ -791,7 +829,8 @@ recall_score_leaves_out_lift_failures :: proc(t: ^testing.T) {
 	testing.expectf(t, len(r.false_entries) == 0, "false entries %v", r.false_entries)
 }
 
-// The invariant of decision 2.3 catches a symbol fact and a named entry.
+// The invariant of decision 2.3 catches a symbol fact and a named entry, given or derived,
+// any input fact that is no seed, and a fact of an unknown producer.
 @(test)
 recall_seed_invariant :: proc(t: ^testing.T) {
 	bin: loader.Binary
@@ -806,22 +845,49 @@ recall_seed_invariant :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, facts.Error.None)
 	_, err = facts.add_reset_vector(&fs, 0)
 	testing.expect_value(t, err, facts.Error.None)
-	testing.expect(t, recall_seeds_without_symbols(&fs))
+	testing.expect(t, recall_facts_without_symbols(&fs, 2))
+	testing.expect(t, !recall_facts_without_symbols(&fs, 1)) // one more than was seeded
+
+	// Derived facts pass if their producer is known, and do not count as seeds.
+	producer := facts.new_producer(&fs)
+	key := facts.make_key(.Function_Entry, facts.code(0x200))
+	_, err = facts.add(&fs, key, facts.Entry_Info{is_entry = true}, .Heuristic, "tail call from 0x0104", producer)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect(t, recall_facts_without_symbols(&fs, 2, producer))
+	testing.expect(t, !recall_facts_without_symbols(&fs, 2))
+	derived: facts.Fact_Id
+	derived, err = facts.add(&fs, key, facts.Entry_Info{is_entry = true, name = "main"}, .Heuristic, "", producer)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect(t, !recall_facts_without_symbols(&fs, 2, producer))
+	testing.expect_value(t, facts.retract(&fs, derived), facts.Error.None)
 	_, err = facts.add_symbols(&fs, &bin, avr.PMEM)
 	testing.expect_value(t, err, facts.Error.None)
-	testing.expect(t, !recall_seeds_without_symbols(&fs))
+	testing.expect(t, !recall_facts_without_symbols(&fs, 3, producer)) // three input facts, one a symbol
+
+	// An unnamed entry that is no seed: from the user, or a No_Return fact.
+	other: facts.Store
+	facts.store_init(&other)
+	defer facts.store_destroy(&other)
+	_, err = facts.add(&other, facts.make_key(.Function_Entry, facts.code(0x100)), facts.Entry_Info{is_entry = true}, .User, "command line")
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect(t, !recall_facts_without_symbols(&other, 1))
 
 	named: facts.Store
 	facts.store_init(&named)
 	defer facts.store_destroy(&named)
 	_, err = facts.add(&named, facts.make_key(.Function_Entry, facts.code(0x100)), facts.Entry_Info{is_entry = true, name = "main"}, .User, "command line")
 	testing.expect_value(t, err, facts.Error.None)
-	testing.expect(t, !recall_seeds_without_symbols(&named))
+	testing.expect(t, !recall_facts_without_symbols(&named, 1))
 }
+
+// The functions that may have other bytes than their symbol, all in switch_dense: their cases
+// lie behind an unresolved jump table.
+@(private = "file")
+recall_jump_table_functions := [?]string{"dense"}
 
 // The phase 1 exit (decisions 2.3-2.7): discovery without the symbols, scored against
 // the truth of every corpus build in both configurations, the .hex check, and the
-// thresholds.
+// thresholds. And that of 2.2: the boundaries of the found functions.
 @(test)
 discovery_recall_against_elf_symbols :: proc(t: ^testing.T) {
 	if !os.is_dir(CORPUS_OUT) {
@@ -876,10 +942,16 @@ discovery_recall_against_elf_symbols :: proc(t: ^testing.T) {
 		// A lift failure would hide a function's code from every later layer, even when
 		// its entry still counts as listed.
 		testing.expectf(t, c.failed == 0, "recall %s: %d addresses could not be lifted", name, c.failed)
+		// avr-gcc's stack allocation is straight-line code, no function.
+		testing.expectf(t, c.entries[.Next_Call] == 0, "recall %s: %d entries from a call to the next instruction", name, c.entries[.Next_Call])
+		testing.expectf(t, c.bounds.builds == builds, "recall %s: boundaries measured in %d of %d builds", name, c.bounds.builds, builds)
+		testing.expectf(t, recall_bounds_meets_threshold(c.bounds), "recall %s: boundaries of %d of %d functions exact, below 95%%", name, c.bounds.non_indirect_exact, c.bounds.non_indirect)
 		for dev in Corpus_Device {
 			d := sums.device[config][dev]
 			if d.builds == 0 do continue // every program skipped on this device
 			testing.expectf(t, recall_meets_threshold(d), "recall %s %s: %d of %d found, below 95%%", name, corpus_device_names[dev], d.found, d.functions)
+			testing.expectf(t, recall_bounds_meets_threshold(d.bounds), "recall %s %s: boundaries of %d of %d functions exact, below 95%%",
+				name, corpus_device_names[dev], d.bounds.non_indirect_exact, d.bounds.non_indirect)
 		}
 	}
 	log.infof("recall: %d builds evaluated in %.2f s", builds, time.duration_seconds(time.tick_since(start)))
@@ -910,10 +982,28 @@ recall_eval_build :: proc(t: ^testing.T, sums: ^Recall_Sums, results: ^[dynamic]
 		if !testing.expectf(t, cfg_ok, "%s, %s configuration: %s", input.elf_path, name, note) do return false
 		fns, starts, failed, err := recall_discover(&input.bin, cfg)
 		if !testing.expectf(t, err == .None, "%s, %s configuration: %v", input.elf_path, name, err) do return false
+		// Only what cannot be lifted has no bytes.
+		for f in fns {
+			_, lift_failed := slice.binary_search(failed, f.entry)
+			testing.expectf(t, (len(f.ranges) == 0) == lift_failed, "%s, %s configuration: the function at 0x%x has the ranges %v", input.elf_path, name, f.entry, f.ranges)
+		}
 		r := recall_score(&truth, fns, starts, failed, outer)
 		r.config, r.build = config, build
 		recall_add(sums, r)
 		append(results, r)
+		// A few functions can go wrong without missing the 95%: all of the corpus that need the
+		// split at a tail call are only 18. A miss is one with no right byte.
+		wrong := make([dynamic]Recall_Label, context.temp_allocator)
+		for m in r.misses do append(&wrong, Recall_Label{m.addr, m.name})
+		for e in r.bounds_errors {
+			i, _ := recall_truth_find(&truth, e.addr)
+			if truth.functions[i].tier == .Function && truth.functions[i].direct do append(&wrong, Recall_Label{e.addr, e.name})
+		}
+		for w in wrong {
+			known := build.program == "switch_dense" && slice.contains(recall_jump_table_functions[:], w.name)
+			testing.expectf(t, known, "%s, %s configuration: %s at 0x%x does not have the bytes of its symbol, and only jump-table functions (%v) may differ; the recall report lists the bytes",
+				input.elf_path, name, w.name, w.addr, recall_jump_table_functions)
+		}
 		if config == .Device do elf_fns, elf_starts, elf_failed = fns, starts, failed
 	}
 
@@ -934,8 +1024,8 @@ recall_eval_build :: proc(t: ^testing.T, sums: ^Recall_Sums, results: ^[dynamic]
 	return true
 }
 
-// "" when both discoveries have the same entries, block starts and lift failures (all
-// sorted), else the first difference, in context.temp_allocator.
+// "" when both discoveries have the same functions (entries and bytes), block starts and
+// lift failures (all sorted), else the first difference, in context.temp_allocator.
 @(private = "file")
 recall_discovery_difference :: proc(a_fns: []Found_Function, a_starts, a_failed: []u64, b_fns: []Found_Function, b_starts, b_failed: []u64) -> string {
 	a_entries := make([]u64, len(a_fns), context.temp_allocator)
@@ -952,6 +1042,9 @@ recall_discovery_difference :: proc(a_fns: []Found_Function, a_starts, a_failed:
 		return ""
 	}
 	if d := first("entry", a_entries, b_entries); d != "" do return d
+	for f, i in a_fns {
+		if !slice.equal(f.ranges, b_fns[i].ranges) do return fmt.tprintf("bytes of 0x%x: %v vs %v", f.entry, f.ranges, b_fns[i].ranges)
+	}
 	if d := first("block start", a_starts, b_starts); d != "" do return d
 	return first("lift failure", a_failed, b_failed)
 }

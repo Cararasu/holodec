@@ -1,5 +1,5 @@
 // Unit tests of the boundary metrics (recall plan, decision 2.10), on synthetic
-// ranges. Discovery gives no ranges yet, so nothing here needs the corpus.
+// ranges, so nothing here needs the corpus.
 package tests
 
 import "core:slice"
@@ -108,6 +108,12 @@ recall_bounds_score_build :: proc(t: ^testing.T) {
 
 	r := recall_score(&truth, found, nil, failed, context.temp_allocator)
 	testing.expectf(t, r.counts.bounds == want, "recall_score bounds %v, want %v", r.counts.bounds, want)
+	// The two functions that are not exact. The missed d is in r.misses.
+	if testing.expectf(t, len(r.bounds_errors) == 2, "errors %v", r.bounds_errors) {
+		b, c := r.bounds_errors[0], r.bounds_errors[1]
+		testing.expectf(t, b.addr == 0x120 && b.name == "b" && slice.equal(b.false_ranges, []Recall_Bounds_False{{0x118, 0x120, "a", 0x18}}) && len(b.missed) == 0, "b %v", b)
+		testing.expectf(t, c.addr == 0x140 && c.name == "c" && len(c.false_ranges) == 0 && slice.equal(c.missed, [][2]u64{{0x148, 0x150}}), "c %v", c)
+	}
 	sums: Recall_Sums
 	recall_add(&sums, r)
 	recall_add(&sums, r)
@@ -126,7 +132,18 @@ recall_bounds_score_build :: proc(t: ^testing.T) {
 		"; boundaries in 1 builds: 2/5 functions exact; boundary F1 30.8% (precision 2/5 = 40.0%, recall 1/4 = 25.0%); bytes 88 true, 8 false (8 shared), 24 missed: precision 91.7%, recall 78.6%")
 }
 
-// Without ranges nothing is measured and the totals line keeps its phase 1 form.
+// 95% of the non-indirect functions exact, in integers; nothing measured fails.
+@(test)
+recall_bounds_threshold_at_exactly_95_percent :: proc(t: ^testing.T) {
+	testing.expect(t, recall_bounds_meets_threshold({non_indirect = 20, non_indirect_exact = 19}))
+	testing.expect(t, recall_bounds_meets_threshold({non_indirect = 1000, non_indirect_exact = 950}))
+	testing.expect(t, !recall_bounds_meets_threshold({non_indirect = 1000, non_indirect_exact = 949}))
+	// Runtime routines do not make up for it.
+	testing.expect(t, !recall_bounds_meets_threshold({non_indirect = 20, non_indirect_exact = 18, compared = 100, exact = 98}))
+	testing.expect(t, !recall_bounds_meets_threshold({}))
+}
+
+// Without ranges nothing is measured, and the totals line does not mention boundaries.
 @(test)
 recall_bounds_without_ranges :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -171,8 +188,8 @@ recall_bounds_f1_formula :: proc(t: ^testing.T) {
 }
 
 // The report's boundary table on two builds: a row for each configuration and device
-// that had ranges, none for the elf atmega328p build without them, and the rest of the
-// report as without ranges.
+// that had ranges, none for the elf atmega328p build without them. Then the list of
+// errors, and the rest of the report as without ranges.
 @(test)
 recall_bounds_report_golden :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -182,7 +199,11 @@ recall_bounds_report_golden :: proc(t: ^testing.T) {
 	y := Recall_Bounds{builds = 1, compared = 3, exact = 3, non_indirect = 3, non_indirect_exact = 3, discovered = 4, tp = 100}
 	results := [?]Recall_Build_Result {
 		{config = .Device, build = b, counts = {builds = 1, functions = 3, found = 3, entries = #partial {.Function = 3}, bounds = y}},
-		{config = .Device, build = a, counts = {builds = 1, functions = 4, found = 3, unreached = 1, entries = #partial {.Function = 3, .Inside = 1}, bounds = x}},
+		{config = .Device, build = a, counts = {builds = 1, functions = 4, found = 3, unreached = 1, entries = #partial {.Function = 3, .Inside = 1}, bounds = x},
+			bounds_errors = []Recall_Bounds_Error {
+				{0x120, "b", {{0x118, 0x120, "a", 0x18}, {0x140, 0x142, "c", 0}}, nil},
+				{0x140, "c", {{0x300, 0x302, "", 0x300}}, {{0x144, 0x146}, {0x148, 0x150}}},
+			}},
 		{config = .Elf, build = a, counts = {builds = 1, functions = 4, found = 3, unreached = 1, entries = #partial {.Function = 3}}},
 		{config = .Elf, build = b, counts = {builds = 1, functions = 3, found = 3, entries = #partial {.Function = 3}, bounds = y}},
 	}
@@ -195,7 +216,7 @@ recall_bounds_report_golden :: proc(t: ^testing.T) {
 	// Device: exact 5/8, precision 5/9, recall 4/7, F1 2*5*4 / (5*7 + 4*9) = 40/71;
 	// bytes 188 true, 8 false, 24 missed. Attiny85: F1 2*3*3 / (3*3 + 3*4) = 18/21.
 	want := "\n## Function boundaries\n\n" +
-		"The bytes of each discovered function against `[addr, addr + size)` of its symbol. A function is exact with no false and no missed byte; boundary F1 counts only exact functions as matched. Shared bytes are false bytes inside another function.\n\n" +
+		"The bytes of each discovered function against `[addr, addr + size)` of its symbol. A function is exact with no false and no missed byte. Compared are the found functions and runtime routines, and the missed non-indirect functions. Boundary F1 counts only exact functions as matched: its precision is over all discovered entries that are not structural, its recall over the non-indirect functions. Shared bytes are false bytes inside another function.\n\n" +
 		"| configuration | scope | builds with ranges | exact / compared | boundary F1 | F1 precision | F1 recall | true bytes | false bytes | shared | missed bytes | byte precision | byte recall |\n" +
 		"|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n" +
 		"| device | all | 2 | 5/8 | 56.3% | 5/9 (55.6%) | 4/7 (57.1%) | 188 | 8 | 8 | 24 | 95.9% | 88.7% |\n" +
@@ -209,11 +230,26 @@ recall_bounds_report_golden :: proc(t: ^testing.T) {
 	testing.expect_value(t, got[start:end], want)
 	testing.expectf(t, strings.index(got, "\n## Totals\n") < start, "boundary table before the totals:\n%s", got)
 
-	// Without ranges, the report is the same text minus the boundary table.
+	errors_start := strings.index(got, "\n## Boundary errors\n")
+	if !testing.expectf(t, errors_start > end, "no boundary errors at the end:\n%s", got) do return
+	testing.expect_value(t, got[errors_start:], "\n## Boundary errors\n\n" +
+		"Found functions that are not exact. False bytes are listed with the place they start in.\n\n" +
+		"| configuration | build | address | function | false bytes | missed bytes |\n" +
+		"|---|---|---:|---|---|---|\n" +
+		"| device | atmega328p a-O0 | 0x120 | `b` | 0x118-0x120 `a+0x18`, 0x140-0x142 `c` | - |\n" +
+		"| device | atmega328p a-O0 | 0x140 | `c` | 0x300-0x302 | 0x144-0x146, 0x148-0x150 |\n")
+
+	// Without errors the section says so.
+	for &r in results do r.bounds_errors = nil
+	sb1 := strings.builder_make(context.temp_allocator)
+	recall_write_report(&sb1, &sums, results[:])
+	testing.expect_value(t, strings.to_string(sb1), strings.concatenate({got[:errors_start], "\n## Boundary errors\n\nNone.\n"}, context.temp_allocator))
+
+	// Without ranges, the report is the same text minus the two sections.
 	for &r in results do r.counts.bounds = {}
 	plain: Recall_Sums
 	for r in results do recall_add(&plain, r)
 	sb2 := strings.builder_make(context.temp_allocator)
 	recall_write_report(&sb2, &plain, results[:])
-	testing.expect_value(t, strings.to_string(sb2), strings.concatenate({got[:start], got[end:]}, context.temp_allocator))
+	testing.expect_value(t, strings.to_string(sb2), strings.concatenate({got[:start], got[end:errors_start]}, context.temp_allocator))
 }
