@@ -4,8 +4,9 @@ Working plan for the Odin rewrite. It builds on what the thesis taught: accuracy
 assumptions must be explicit and revocable, and later layers must be able to feed facts back to
 earlier ones.
 
-Status as of 2026-12-24: phases 0 and 1 (except the optional DWARF item of 1.4) and most of
-2.1 (fact store) done; layers 0 and 1 work for classic AVR (`src/`, 204 tests passing).
+Status as of 2026-12-24: phases 0 and 1 (except the optional DWARF item of 1.4), most of 2.1
+(fact store) and 2.2 (function composition, boundaries not measured yet) done; layers 0 to 2
+work for classic AVR (`src/`, 337 tests passing).
 
 ---
 
@@ -141,22 +142,28 @@ see "Open questions and risks".)
 - [ ] Dependency tracking: every derived artifact (function CFG, SSA, AST) records the fact
       ids it read. Changing a fact marks exactly those artifacts dirty. Start simple: a
       generation counter per function plus a read set.
-      (Read sets with winner ids, per-kind versions and a generation fast path exist, and
-      discovery records one. Not ticked: the function, SSA and AST artifacts that should
-      record them come with 2.2 and later.)
+      (Read sets with winner ids, per-kind versions and a generation fast path exist.
+      Discovery and every function record one, and only the functions a change affects are
+      built again. Not ticked: the SSA and AST artifacts come with later phases.)
 - [x] Serialization: user facts are saved in a project file next to the binary, so
       decisions survive restarts.
 
 ### 2.2 Function composition
-- [ ] A function = entry plus the blocks reachable from it without crossing a call edge.
-- [ ] Blocks reachable from two entries (shared epilogues, code after a `jmp` into another
+- [x] A function = entry plus the blocks reachable from it without crossing a call edge.
+- [x] Blocks reachable from two entries (shared epilogues, code after a `jmp` into another
       function): detect tail calls (a jump to a known entry), otherwise allow a block to belong
       to several functions.
-- [ ] No-return detection: a function with no reachable return (e.g. `_exit`'s infinite loop)
+      (Done. A constant unconditional jump to an address that is no known entry can be a tail
+      call too: `functions.update` then guesses an entry there, a `Heuristic` fact that
+      `-noentry=ADDR` or `-no-heuristic` turns off. The jump must be the only way in, and the
+      code there must lie outside the function, never come back and release no stack it did not
+      push. Exact rules: `propose` in `src/functions/tail_guess.odin`.)
+- [x] No-return detection: a function with no reachable return (e.g. `_exit`'s infinite loop)
       produces a `No_Return` fact (Proven), which removes the assumed `Call_Return` edges at its
       call sites, which can remove blocks. This is the first real feedback loop: test it.
-- [ ] Call graph plus strongly connected components (needed for recursion in phase 4).
-- [ ] Re-run discovery from new facts without lifting again (L1 cache).
+      (Done: `tests/no_return_test.odin`.)
+- [x] Call graph plus strongly connected components (needed for recursion in phase 4).
+- [x] Re-run discovery from new facts without lifting again (L1 cache).
 
 Decided in 2.1: the fact store also holds derived facts, tagged with their producer, so one
 conflict rule and one explanation cover them (a user can override a proven `No_Return`).
@@ -169,9 +176,11 @@ index" below.)
 **Exit (2.2):** function boundaries in the corpus match ELF symbols (report
 precision/recall); setting or removing a `No_Return` fact rebuilds only the affected
 functions (test).
-(The recall evaluation reports boundary precision/recall in bytes once 2.2 fills
-`Found_Function.ranges` in `tests/recall.odin`. Guessing tail-call targets as entries
-(planned for 2.2) should turn phase 1's 9 block-only misses into entries.)
+(Second half met: `no_return_change_rebuilds_only_affected_functions` in
+`tests/rebuild_test.odin`. First half open: the recall evaluation reports boundary
+precision/recall in bytes once its adapter fills `Found_Function.ranges` in
+`tests/recall.odin`. Guessing tail-call targets as entries should turn phase 1's 9 block-only
+misses into entries.)
 
 ### 2.3 Session library and state file
 Comes right after 2.2, so that every later phase builds on it.
@@ -383,6 +392,33 @@ Start only after phase 6 works for AVR.
   makes no function entry. A real function that is called only from directly before it is then
   part of its caller unless a symbol or `-entry` names it. None in the corpus (268 such calls
   reached in 240 builds).
+- **Convergence of `functions.update`:** argued, not proven. If claims and guesses come back to
+  an earlier state, it falls back to the results without derived facts and warns
+  (`.Not_Converged`); known only for facts that contradict each other or the code. Tests with
+  random programs and fact changes, and one on `media_unit_fw.hex`, compare each update with a
+  fresh analysis.
+- **Contradicting facts in a long session:** while a `User` fact contradicts another
+  (`-noreturn` plus `-noentry` on one address) or a no-return claim is suppressed, every update
+  after a fact change retracts all derived facts and adds them again. Retracted facts stay in
+  the store, so it keeps growing; this matters for a GUI that runs for hours.
+- **Wrong tail-call guesses:** code outside the function that only one jump reaches and that
+  restores nothing (an epilogue that is only `ret`) looks like a function. All 17 guesses in the
+  240 corpus builds are symbols; hand-written assembly is untested.
+- **Missed tail calls:** no guess for a target that sets up a frame through SP (needs the stack
+  analysis of phase 4), for `brXX .+2; rjmp T`, or from functions that start with a jump or can
+  leave to an unknown address.
+- **Two guesses for one entry:** if two functions tail-call it, the printed note names the jump
+  whose fact is older, so it can depend on earlier changes. Nothing else does.
+- **Shared code makes functions too wide:** a branch or fall-through into another entry is
+  followed, e.g. the startup code of `fibrec.elf` includes `fibonacci`. Not measured yet.
+- **Unknown exits:** an unresolved `ijmp` (also `-mcall-prologues`) or a lift failure blocks
+  no-return claims and guesses, and `push; push; ret` counts as a return. That costs claims, it
+  makes no wrong ones.
+- **Only "does not return" is claimed:** a function that returns gets no fact, so the analysis
+  cannot overrule a wrong "does not return" from a source below `Proven`. None adds one today;
+  revisit with an ABI or heuristic producer (`abort`, `exit`).
+- **Copies of shared code:** each function builds its own blocks for the code it shares. The
+  vector slots of one table often share their target's code, so there is a copy per slot.
 - **Self-modifying code / `spm`:** out of scope; `spm` is an opaque intrinsic and the output
   should say so.
 - **simavr 1.6 as the oracle:** old (2018), but it is what Ubuntu 24.04 ships; not built from
@@ -460,8 +496,8 @@ Start only after phase 6 works for AVR.
   `-functions`. In a note from a project file a `)` makes the label ambiguous, and a newline in
   a note or a name breaks the line it is printed on.
 - **Coarse enumeration versions:** any change to a fact of one kind dirties every reader that
-  enumerated that kind (today: all of discovery). Fine for whole-program artifacts; 2.2
-  per-function artifacts should use point reads.
+  enumerated that kind (today: all of discovery). Fine for whole-program artifacts; the
+  functions of 2.2 use point reads only.
 - **Only typed function symbols seed discovery:** `facts.add_symbols` skips `Object` and
   untyped (`Other`) symbols, so local labels and PROGMEM tables are not entries. avr-libc's
   assembler routines are untyped too; they are found only when something calls them.

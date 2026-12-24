@@ -1,7 +1,7 @@
 # holodec (Odin rewrite)
 
-Layered decompiler. Layers 0 and 1 exist for classic AVR, plus the start of layer 2: the fact
-store and function composition.
+Layered decompiler. Layers 0 to 2 exist for classic AVR; layer 2 is the fact store and function
+composition.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -196,8 +196,8 @@ functions beyond that is described at the end of "Functions".
 ## Facts
 
 Package `facts` holds statements about the program that analyses read instead of hard-coding
-assumptions (ROADMAP guiding rules 2 and 3). It imports only `arch` and `loader`; discovery in
-`blocks` imports it, never the other way. A fact is a key (kind plus subject: global, code
+assumptions (ROADMAP guiding rules 2 and 3). It imports only `arch` and `loader`; `blocks`
+and `functions` import it, never the other way. A fact is a key (kind plus subject: global, code
 address, function or call site, plus a register or memory location for `Location_Value`), a
 value, a source, a note saying where it came from, and an id. Kinds: `Function_Entry`,
 `No_Return`, `Jump_Targets`, `Call_Target`, `Location_Value`, `Stack_Delta`; `Call_Contract`
@@ -238,8 +238,8 @@ looks up its own facts this way, as `add_derived` refuses a key that was read.
 (`.Self_Dependency`) a key the producer read or a kind it enumerated, because the producer
 would be stale the moment it finished. `retract_by_producer` clears a producer's old output.
 So far only `functions.update` derives facts, with two producers: `Proven` `No_Return` facts and
-`Heuristic` `Function_Entry` facts for guessed entries (see "Functions"). holodec.exe does not
-call it yet.
+`Heuristic` `Function_Entry` facts for guessed entries (see "Functions"). holodec.exe calls it
+once per run.
 
 **Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`)
 into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
