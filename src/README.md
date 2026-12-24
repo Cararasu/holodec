@@ -153,6 +153,10 @@ fact lists them on its edge line as `call 0x....`.
   from `Function_Entry` facts in `discover_facts`). The `Store` of lifted instructions is
   never modified, so a changed fact means rerunning discovery over the cached lifted
   instructions; only newly reached addresses are lifted.
+* `form_block` builds one block from a set of leaders (addresses where a block starts) given
+  by its caller, so discovery and later layers with their own leaders share one definition of
+  a block. `Block.unresolved` says which computed targets the facts do not fully give: after
+  an unresolved jump control can be anywhere, an unresolved call is assumed to return.
 * Overlapping instructions (a jump into the second word of a two-word instruction) are both
   kept, since the store is keyed by address. `Discovery.overlaps` lists each pair (outer start,
   inner start) and the output prints one line per pair. Blocks are not split for it, so when
