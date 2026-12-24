@@ -9,7 +9,6 @@ import "../src/blocks"
 import "../src/facts"
 
 // Largest tracked firmware: the input for the lifting and discovery budget (roadmap 1.5).
-@(private = "file")
 MEDIA_UNIT_FW :: #load("../workingdir/media_unit_fw.hex", string)
 
 // The default (unoptimised) test build takes about 40-65 ms here, so this bound fails only on
@@ -35,7 +34,6 @@ HANG_LIMIT :: 60 * time.Second
 
 // Adds the entry facts `main` starts from (session_setup): the file's own, the default reset
 // address 0, then the vector heuristic.
-@(private = "file")
 media_unit_fw_facts :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, loc := #caller_location) {
 	_, ferr := facts.add_binary(fs, &f.bin, avr.PMEM)
 	testing.expectf(t, ferr == .None, "cannot add the binary's entries: %v", ferr, loc = loc)

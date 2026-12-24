@@ -35,7 +35,9 @@ Function :: struct {
 	// give or give no target for, or a followed address that could not be lifted. Unresolved
 	// calls do not count, they are assumed to return.
 	unknown_exit: bool,
-	reads:        facts.Read_Set, // every fact the build read; set by compose, see build
+	reads:        facts.Read_Set, // every fact the build read; set by recompose, see build
+	// Times recompose has built the function at this entry; starts again when it is dropped.
+	builds:       int,
 }
 
 function_destroy :: proc(f: ^Function) {
@@ -92,7 +94,7 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 // The walk of build, by the rules given there: fills everything but the blocks, with instrs,
 // calls and jumps in no useful order. `leaders` is what blocks.form_block needs and lives in
 // context.temp_allocator, like all scratch.
-@(private = "package")
+@(private)
 walk :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, allocator := context.allocator) -> (f: Function, leaders: map[u64]bool) {
 	f = Function{
 		entry  = entry,
@@ -158,7 +160,7 @@ call_less :: proc(a, b: Call) -> bool {
 	return !a.tail && b.tail
 }
 
-@(private = "package")
+@(private)
 sort_unique :: proc(list: ^[dynamic]$T, less: proc(a, b: T) -> bool) {
 	slice.sort_by(list[:], less)
 	resize(list, len(slice.unique(list[:])))
@@ -212,22 +214,53 @@ known_entries :: proc(d: ^blocks.Discovery, allocator := context.allocator) -> (
 // Scratch, also that of every build, goes to context.temp_allocator and is not freed here: the
 // caller frees it.
 compose :: proc(d: ^blocks.Discovery, s: ^blocks.Store, fs: ^facts.Store, allocator := context.allocator) -> (p: Program) {
-	p.list = make([dynamic]Function, 0, len(d.functions), allocator)
-	p.index = make(map[u64]int, allocator)
-	p.members = make([dynamic]Member, allocator)
+	recompose(&p, d, s, fs, nil, allocator)
+	return
+}
 
+// Makes `p` what compose would give now, but builds only the functions that are new or out of
+// date. The others move to the new list as they are. Their instruction indices stay right, as
+// the block store only grows. `p` must be empty or from compose or recompose with the same
+// stores and allocator.
+// The entries of the functions built are appended to `built`, if it is given, in address order.
+// changed == false: `p` was current and has not been touched.
+recompose :: proc(p: ^Program, d: ^blocks.Discovery, s: ^blocks.Store, fs: ^facts.Store, built: ^[dynamic]u64, allocator := context.allocator) -> (changed: bool) {
 	entries := known_entries(d, context.temp_allocator)
 	order := make([dynamic]u64, 0, len(d.functions), context.temp_allocator)
 	for start in d.functions do append(&order, start.addr)
 	slice.sort(order[:]) // d.functions lists each address once
 
-	for entry in order {
+	keep := make([]bool, len(order), context.temp_allocator)
+	changed = len(order) != len(p.list)
+	for entry, i in order {
+		at, known := p.index[entry]
+		keep[i] = known && is_up_to_date(&p.list[at], fs, p.index, entries)
+		if !keep[i] do changed = true
+	}
+	if !changed do return
+
+	old := p^
+	defer program_destroy(&old)
+	p^ = Program{
+		list    = make([dynamic]Function, 0, len(order), allocator),
+		index   = make(map[u64]int, allocator),
+		members = make([dynamic]Member, allocator),
+	}
+	for entry, i in order {
+		p.index[entry] = len(p.list)
+		at, known := old.index[entry]
+		if keep[i] {
+			append(&p.list, old.list[at])
+			old.list[at] = {} // `p` owns its memory now
+			continue
+		}
 		reads: facts.Read_Set
 		facts.read_set_init(&reads, allocator)
 		f := build(s, fs, entry, entries, &reads, allocator = allocator)
 		f.reads = reads
-		p.index[entry] = len(p.list)
+		f.builds = known ? old.list[at].builds + 1 : 1
 		append(&p.list, f)
+		if built != nil do append(built, entry)
 	}
 
 	for f, fn in p.list {
@@ -237,6 +270,15 @@ compose :: proc(d: ^blocks.Discovery, s: ^blocks.Store, fs: ^facts.Store, alloca
 		return a.addr < b.addr || (a.addr == b.addr && a.fn < b.fn)
 	})
 	return
+}
+
+// Whether building `f` again would give the same function: no fact it read has changed, and no
+// jump in it has become a tail call or stopped being one. `old_entries` has the entries it was
+// checked against last as keys.
+@(private = "file")
+is_up_to_date :: proc(f: ^Function, fs: ^facts.Store, old_entries: map[u64]int, entries: map[u64]bool) -> bool {
+	for target in f.jumps do if (target in old_entries) != (target in entries) do return false
+	return !facts.is_stale(fs, &f.reads)
 }
 
 // The functions that contain the instruction at `addr`, sorted by entry; empty if none does.

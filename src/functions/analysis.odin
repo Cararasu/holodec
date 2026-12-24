@@ -2,6 +2,7 @@ package functions
 
 import "core:mem"
 import "core:mem/virtual"
+import "core:slice"
 import "../blocks"
 import "../facts"
 
@@ -13,13 +14,20 @@ import "../facts"
 // somebody else retracts or suppresses is noticed by the next update.
 Analysis :: struct {
 	discovery:   blocks.Discovery,
-	discovered:  bool, // false before the first update and after an error: discovery is empty
+	discovered:  bool, // false before the first update and after .Fact: discovery is empty
 	fns:         Program,
 	graph:       Graph,
 	producer:    facts.Producer_Id, // of the No_Return claims
-	discoveries: int,               // discover_facts runs so far
-	// Set after .Not_Converged: the fs.generation the fallback results belong to.
-	fallback_at: Maybe(u64),
+	// Entries of the functions in `fns` that the last update built, new ones and old ones whose
+	// code or calls could have changed; sorted, each once. The other functions are the ones
+	// from before that update. Function.builds counts the builds, also several in one update.
+	built:       [dynamic]u64,
+	discoveries: int,                // discover_facts runs so far
+	solutions:   map[u64]Solution,   // per SCC of the last pass, by its lowest entry
+	// The result of the last update and the fs.generation it belongs to; nil if the next update
+	// must run even though no fact has changed.
+	outcome:     Update_Error,
+	updated_at:  Maybe(u64),
 	allocator:   mem.Allocator,
 }
 
@@ -35,10 +43,13 @@ Update_Error :: struct {
 	entry: u64,
 }
 
-// The results are empty until the first update. An Analysis belongs to one fact store.
+// The results are empty until the first update. An Analysis belongs to one fact store and one
+// block store.
 analysis_init :: proc(a: ^Analysis, fs: ^facts.Store, allocator := context.allocator) {
 	a^ = {}
 	a.allocator = allocator
+	a.built = make([dynamic]u64, allocator)
+	a.solutions = make(map[u64]Solution, allocator)
 	a.producer = facts.new_producer(fs)
 }
 
@@ -46,38 +57,47 @@ analysis_init :: proc(a: ^Analysis, fs: ^facts.Store, allocator := context.alloc
 // with facts.retract_by_producer(fs, a.producer) first: to the new one they are foreign facts.
 analysis_destroy :: proc(a: ^Analysis) {
 	clear_results(a)
+	delete(a.solutions)
+	delete(a.built)
 	a^ = {}
 }
 
 // Brings the claims in `fs` and the results in `a` up to date with the facts. Call it again
-// after any change to the facts. On success nothing in `a` is stale; the old results are freed,
-// so pointers into them are invalid.
+// after any change to the facts. On success nothing in `a` is stale; replaced results are
+// freed, so pointers into them are invalid, also those to functions that were kept.
+//
+// The results are always the ones a new Analysis would give for the same input facts, whatever
+// the facts were before. Only the work done differs: a function is built again only if a fact it
+// read or the entry status of one of its jump targets has changed (see recompose), and an SCC is
+// solved again only if something its solution depends on has (see Solution). If no fact has
+// changed since the last update, this one does nothing and a.built is empty.
 //
 // .Not_Converged is a warning: the facts contradict each other or the code, and no set of claims
 // was found that agrees with them. The results are then what the input facts alone give: all
 // claims are retracted, and discovery, functions and graph are current for the store without
-// them. They depend on nothing else. Until the facts change, update returns them again without
-// a new search; after that it starts from nothing.
+// them. a.built and a.discoveries count what it took to find that out, too. Until the facts
+// change, update returns the same again without a new search.
 //
 // After .Fact there are no results: discovery, functions and graph are empty and the claims are
 // retracted, because claims from an unfinished run are not proven.
 update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error {
-	if at, ok := a.fallback_at.?; ok && at == fs.generation do return Update_Error{kind = .Not_Converged}
-	a.fallback_at = nil
+	clear(&a.built)
+	if at, ok := a.updated_at.?; ok && at == fs.generation do return a.outcome
 
 	// The steps leave their scratch in context.temp_allocator, and there are many of them. With
 	// an arena of its own, update can free it after each step without touching the caller's
-	// temporary memory.
+	// temporary memory. Nothing that outlives a step may be allocated there.
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
 
-	from_claims := has_claims(fs, a.producer)
+	// With several possible answers the old claims would decide which one is found.
+	from_nothing := claims_decide_what_counts(fs, a.producer)
+	if from_nothing do retract_active(a, fs)
 	err := settle(a, s, fs)
-	if err.kind == .Not_Converged && from_claims {
-		// The old claims may be what keeps it going. Without them the outcome depends on the
-		// facts alone.
-		retract_derived(a, fs)
+	if err.kind == .Not_Converged && !from_nothing {
+		// Not known to happen, but the old claims could be what keeps it going.
+		retract_active(a, fs)
 		err = settle(a, s, fs)
 	}
 	switch err.kind {
@@ -85,11 +105,24 @@ update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 	case .Not_Converged:
 		retract_derived(a, fs)
 		rebuild(a, s, fs)
-		a.fallback_at = fs.generation
 	case .Fact:
 		clear_results(a)
 		retract_derived(a, fs)
 	}
+
+	a.outcome = err
+	a.updated_at = nil
+	if err.kind != .Fact do a.updated_at = fs.generation
+
+	// Several passes can build a function, or build one that a later pass drops.
+	sort_unique(&a.built, proc(a, b: u64) -> bool { return a < b })
+	n := 0
+	for entry in a.built {
+		if entry not_in a.fns.index do continue
+		a.built[n] = entry
+		n += 1
+	}
+	resize(&a.built, n)
 	return err
 }
 
@@ -97,6 +130,27 @@ update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 @(private = "file")
 retract_derived :: proc(a: ^Analysis, fs: ^facts.Store) {
 	facts.retract_by_producer(fs, a.producer) // cannot fail, the producer is ours
+}
+
+// Retracts the facts of the analysis that count for anything. A claim that is switched off does
+// not, so it can stay and keep its id, which is what its reader needs to switch it on again.
+@(private = "file")
+retract_active :: proc(a: ^Analysis, fs: ^facts.Store) {
+	for f in fs.facts {
+		if f.producer == a.producer && f.state == .Active do facts.retract(fs, f.id) // cannot fail
+	}
+}
+
+// The keys of the facts the analysis has in the store, disabled ones included, sorted. That is
+// all there is to know about them, as their values are always the same.
+@(private = "file")
+derived_keys :: proc(a: ^Analysis, fs: ^facts.Store, allocator: mem.Allocator) -> []facts.Key {
+	keys := make([dynamic]facts.Key, allocator)
+	for f in fs.facts {
+		if f.producer == a.producer && f.state != .Retracted do append(&keys, f.key)
+	}
+	slice.sort_by(keys[:], facts.key_less)
+	return keys[:]
 }
 
 // Brings discovery, functions and graph up to date with the facts as they are, claims included.
@@ -109,55 +163,87 @@ rebuild :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) {
 		a.discoveries += 1
 		free_all(context.temp_allocator)
 	}
-	program_destroy(&a.fns)
-	a.fns = compose(&a.discovery, s, fs, a.allocator)
+	changed := recompose(&a.fns, &a.discovery, s, fs, &a.built, a.allocator)
 	free_all(context.temp_allocator)
+	if !changed && len(a.graph.first) > 0 do return // empty before the first update
 	graph_destroy(&a.graph)
 	a.graph = graph_build(&a.fns, a.allocator)
 	free_all(context.temp_allocator)
 }
 
 // Repeats discovery, composition and the No_Return solver until a pass changes no claim. All
-// three have then seen the same facts.
+// three have then seen the same facts. What a pass does depends only on the facts, claims
+// included: keeping functions and solutions that are current saves work and changes nothing.
 //
 // Whatever the claims were before, the ones left at the end are right. In the last pass no claim
 // changed, so every claim agrees with the winning facts and with the other claims. That is
 // enough: the first claimed function to return would need a claimed callee that had returned
-// before it.
+// before it. None is missing either, as every SCC of the final graph has been solved as a whole.
 //
-// Usually two to four passes do. The bound is there because this can go in circles: whether a
-// jump target is an entry can depend on a claim, and an answer that contradicts its code counts
-// only while it is one. A User No_Return fact makes its address an entry for that reason, so
-// it takes a User "not an entry" fact on the same address to get there.
-//
-// In the same situation there can be several answers that agree with themselves, and the old
-// claims decide which one is found. The answer need not come from the user: while the claim on
-// a jump target is suppressed, the target counts as returning, but again only while it is an
-// entry. The rule above holds for each of the answers.
+// Usually two to four passes do. But it can go in circles: whether a jump target is an entry can
+// depend on a claim, and an answer that contradicts its code counts only while it is one (see
+// claims_decide_what_counts). The claims are all that differs between passes, so once a pass
+// starts with claims that an earlier one started with, there is no end. The bound on the number
+// of passes should never be needed.
 @(private = "file")
 settle :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error {
-	most_functions := 0
-	for pass := 1; ; pass += 1 {
-		rebuild(a, s, fs)
-		entries := known_entries(&a.discovery, a.allocator)
-		defer delete(entries)
-		changed := drop_claims(fs, a.producer, entries)
-		// Bottom-up, so a claim is there before the functions that depend on it are solved. What
-		// a changed claim does to the graph is left to the next pass.
-		for scc in a.graph.sccs {
-			scc_changed, err := solve_no_return(a, s, fs, entries, scc_members(&a.graph, scc))
-			if err.kind != .None do return err
-			changed ||= scc_changed
-		}
-		if !changed do return {}
-
-		most_functions = max(most_functions, len(a.fns.list))
-		if pass >= most_functions + 3 do return Update_Error{kind = .Not_Converged}
+	seen := make([dynamic][]facts.Key, a.allocator) // the claims each pass started with
+	defer {
+		for keys in seen do delete(keys, a.allocator)
+		delete(seen)
 	}
+	most_functions := 0
+	for {
+		claims := derived_keys(a, fs, a.allocator)
+		repeated := false
+		for keys in seen do if slice.equal(keys, claims) do repeated = true
+		append(&seen, claims)
+		if repeated || len(seen) > most_functions + 3 do return Update_Error{kind = .Not_Converged}
+
+		rebuild(a, s, fs)
+		most_functions = max(most_functions, len(a.fns.list))
+		changed, err := solve_all(a, s, fs)
+		if err.kind != .None do return err
+		if !changed do return {}
+	}
+}
+
+// Brings the claims up to date, bottom-up, so a claim is there before the functions that depend
+// on it are solved. What a changed claim does to discovery, functions and graph is left to the
+// next pass.
+@(private = "file")
+solve_all :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> (changed: bool, err: Update_Error) {
+	entries := known_entries(&a.discovery, a.allocator)
+	defer delete(entries)
+	changed = drop_claims(fs, a.producer, entries)
+
+	// Solutions of SCCs that are gone stay in `old`.
+	old := a.solutions
+	a.solutions = make(map[u64]Solution, a.allocator)
+	defer {
+		for _, &sol in old do solution_destroy(&sol)
+		delete(old)
+	}
+	for scc in a.graph.sccs {
+		members := scc_members(&a.graph, scc)
+		lowest := a.fns.list[members[0]].entry
+		if sol, found := &old[lowest]; found && is_solved(a, fs, entries, members, sol) {
+			a.solutions[lowest] = sol^
+			sol^ = {}
+			continue
+		}
+		sol, scc_changed, scc_err := solve_no_return(a, s, fs, entries, members)
+		a.solutions[lowest] = sol
+		if scc_err.kind != .None do return changed, scc_err
+		changed ||= scc_changed
+	}
+	return
 }
 
 @(private = "file")
 clear_results :: proc(a: ^Analysis) {
+	for _, &sol in a.solutions do solution_destroy(&sol)
+	clear(&a.solutions)
 	graph_destroy(&a.graph)
 	program_destroy(&a.fns)
 	blocks.discovery_destroy(&a.discovery)

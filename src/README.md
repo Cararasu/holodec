@@ -203,17 +203,20 @@ ids on every run, so the pair is what can be saved and applied to facts added la
 `set_source_enabled` hides a whole source (`-no-heuristic`). `retract` is permanent, for
 replaced user facts and producer output.
 
-**Read sets and staleness.** Analyses read facts only through `read` and `read_kind`, which
-record what they saw in a `Read_Set`; `is_stale` then says whether a rerun could change the
-result. A point read records the winner id, 0 for "no fact" (adding the first `No_Return`
-for a callee must dirty its caller). Ids name immutable values, so a losing fact added under
-the winner does not dirty the reader. An enumeration (`read_kind`, how discovery gets every
-entry) records a per-kind version, so any change to that kind dirties it: coarse, but only
-whole-program artifacts enumerate. If the store's generation has not moved since the last
-clean check, `is_stale` answers without looking at the reads. `read_user_kind` enumerates only
-the `User` facts of a kind and records a version that only they bump, so derived facts of that
-kind neither dirty the reader nor are refused. `peek`, `peek_kind`, `winner`,
-`get` and `facts_of` record nothing and are only for output, saving and the UI.
+**Read sets and staleness.** Analyses read facts through `read`, `read_kind` and
+`read_user_kind`, which record what they saw in a `Read_Set`; `is_stale` then says whether a
+rerun could change the result. A point read records the winner id, 0 for "no fact" (adding the
+first `No_Return` for a callee must dirty its caller). Ids name immutable values, so a losing
+fact added under the winner does not dirty the reader. An enumeration (`read_kind`, how
+discovery gets every entry) records a per-kind version, so any change to that kind dirties it:
+coarse, but only whole-program artifacts enumerate. If the store's generation has not moved
+since the last clean check, `is_stale` answers without looking at the reads. `read_user_kind`
+enumerates only the `User` facts of a kind and records a version that only they bump, so
+derived facts of that kind neither dirty the reader nor are refused. `peek`, `peek_kind`,
+`winner`, `get` and `facts_of` record nothing and are for output, saving and the UI. An
+analysis may use them only if it tracks the dependency itself: `Solution.fixed` in `functions`
+keeps the answer it saw and compares it before the solution is used again, and an analysis
+looks up its own facts this way, as `add_derived` refuses a key that was read.
 
 **Derived facts.** `add_derived` adds a fact tagged with its producer and refuses
 (`.Self_Dependency`) a key the producer read or a kind it enumerated, because the producer
@@ -283,7 +286,9 @@ imports it, and it never changes a lifted instruction.
 * A function depends only on the lifted instructions, the facts in `Function.reads` (read by
   key, never enumerated) and which of `Function.jumps` are entries. The entry set is a
   parameter, not a fact read, so `is_stale` does not notice a changed entry; the caller has to
-  compare `jumps` with the entries.
+  compare `jumps` with the entries. `recompose` does both and brings a `Program` up to date: it
+  builds only the functions that are new or out of date and keeps the others as they are. `update`
+  uses `recompose`; `compose` is for a `Program` that is built once and not kept up to date.
 * `returns` covers the function's own code only, not what it tail-calls. `unknown_exit` means
   control can go somewhere unknown: a computed jump or branch that facts do not fully give, or
   an address that could not be lifted. An empty `Jump_Targets` list, even a complete one, says
@@ -309,10 +314,21 @@ imports it, and it never changes a lifted instruction.
   keeps its fact id; a function that is gone loses its claim. A `User` fact on a function
   counts instead of the analysis's own answer, which stays visible as the overruled fact. A
   claim that is switched off (`disable`, or the whole `Proven` source) supports no other claim.
+* **Incremental updates.** The results of `update` are always those of a new `Analysis` with the
+  same input facts, whatever the facts were before; only the work differs. Functions that are up
+  to date are kept (see `recompose`), and since an unchanged claim keeps its id, a change stops
+  spreading where the answer stays the same. `Analysis.built` lists the functions the last
+  update built, `Function.builds` counts the builds. If no fact has changed, `update` does nothing.
+  Discovery always runs over the whole program, but only if a fact it read has changed.
+* An SCC is solved again only if something its last `Solution` depends on has changed: the
+  members, their claims, the answers fixed by the user or by switching claims off, the facts the
+  solver read, or whether a jump target is an entry. The read sets of the functions do not tell
+  all of that. For example nobody has to have read a claim that somebody retracts.
 * `update` returns errors as `Update_Error`. `.Not_Converged` is a warning with valid results: no
   set of claims was found that agrees with the facts, so all claims are retracted, and
   discovery, functions and graph are what the other facts give without them. The next `update`
-  returns the same without a new search until something in the store changes. After `.Fact`
+  returns the same without a new search until something in the store changes. `update` gives up
+  as soon as a pass starts with the same claims as an earlier one. After `.Fact`
   (the store refused a claim) the `Analysis` is empty and its claims are retracted.
 * A `User` `No_Return` fact that contradicts the code of its function is not a problem in itself:
   it also makes the address an entry (see "Rules for layer 1"), so it always counts, and the
@@ -321,14 +337,18 @@ imports it, and it never changes a lifted instruction.
   address that the user also says is not an entry (`-noreturn=T -noentry=T`), if T is called. The
   fact counts only while the call makes T an entry, and claims that depend on it can decide
   whether the call is reached. With "returns" instead, or with two such addresses, there can
-  be several consistent answers. Which one `update` finds, or whether it finds one, then
-  depends on the claims it starts from, so on the order of fact changes and updates. A first
-  `update` depends on the facts alone.
+  be several consistent answers. The same goes for a `No_Return` fact of a lower source than
+  `User`, which does not make its address an entry (nothing adds one today). With one on a member
+  of an SCC, a claim may also not match the final code: the solver uses the member's own answer.
 * Two answers are also possible if the claim on a function is suppressed (`disable`) and the
   function is an entry only through a call: it then counts as returning, but only while it is
-  an entry. For G `rcall A; rcall T; ret`, A `rjmp T`, T `rjmp T` with T's claim suppressed: if A
-  is already claimed, G never gets to T, so T is no entry and its loop is part of A, which
-  does not return. Without that claim T is an entry, and A tail-calls it and returns.
+  an entry. For G `rcall A; rcall T; ret`, A `rjmp T`, T `rjmp T` with T's claim suppressed: with a
+  claim on A, G never gets to T, so T is no entry and its loop is part of A, which does not
+  return. Without that claim T is an entry, and A tail-calls it and returns.
+* While the store holds one of these cases, an `update` after a fact change first retracts all
+  claims that are not switched off and starts from nothing. So the result is still that of a new
+  `Analysis` (here the second answer). The price is that the claims get new ids and every
+  function that read one is built again.
 * **Guessed entries.** A function that is only reached by tail calls (`jmp is_odd`) is no known
   entry, so its code looks like a part of the caller. `propose` finds such jumps in one
   function; it only returns them and adds no facts yet. A constant unconditional jump counts if

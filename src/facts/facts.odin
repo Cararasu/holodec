@@ -447,8 +447,9 @@ is_suppressed :: proc(fs: ^Store, key: Key, source: Source) -> bool {
 }
 
 // --- reading the store ------------------------------------------------------------------
-// These do not record reads. Analyses use the recording reads in reads.odin; these are for
-// printing, saving and the UI.
+// These do not record reads; they are for printing, saving and the UI. Analyses use the recording
+// reads in reads.odin. The exception: an analysis may look without recording if it keeps track
+// itself of what the answer was, as functions.Solution.fixed does.
 
 // The fact that holds for `key`: among active facts of enabled sources the highest source
 // wins, ties go to the first added. 0 if there is none.

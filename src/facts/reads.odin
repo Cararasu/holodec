@@ -2,8 +2,8 @@ package facts
 
 import "core:slice"
 
-// Read sets: what an artifact (discovery, later a function) read from the store, so it can
-// tell later whether it is stale and must be rebuilt.
+// Read sets: what an artifact (discovery, a function, a No_Return solution) read from the store,
+// so it can tell later whether it is stale and must be rebuilt.
 //
 // - A point read records the winner id it saw, 0 if there was none. Fact values never
 //   change, so the same winner id means the same answer. A losing fact added or removed
@@ -81,7 +81,7 @@ read_user_kind :: proc(fs: ^Store, rs: ^Read_Set, kind: Kind, allocator := conte
 	return out[:]
 }
 
-// read_kind without recording, for printing and the UI only.
+// read_kind without recording, see "reading the store" in facts.odin.
 peek_kind :: proc(fs: ^Store, kind: Kind, allocator := context.allocator) -> []Fact {
 	ks := keys_of_kind(fs, kind, allocator)
 	defer delete(ks, allocator)

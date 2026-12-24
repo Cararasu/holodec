@@ -2,6 +2,7 @@ package tests
 
 import "core:fmt"
 import "core:math/rand"
+import "core:reflect"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -13,7 +14,6 @@ import "../src/functions"
 // Proven No_Return facts derived by functions.update: hand-assembled programs at BASE (0x100),
 // the compiled fibonacci programs, and random programs against a brute-force solution.
 
-@(private = "file")
 Claim_Prog :: struct {
 	f:  Fixture,
 	fs: facts.Store,
@@ -21,7 +21,6 @@ Claim_Prog :: struct {
 }
 
 // `x` must not move afterwards: the fixture's store points into it.
-@(private = "file")
 claim_prog_init :: proc(t: ^testing.T, x: ^Claim_Prog, words: []u16, seeds: []u64, loc := #caller_location) {
 	fixture_init(&x.f, words)
 	facts.store_init(&x.fs)
@@ -32,7 +31,6 @@ claim_prog_init :: proc(t: ^testing.T, x: ^Claim_Prog, words: []u16, seeds: []u6
 	}
 }
 
-@(private = "file")
 claim_prog_destroy :: proc(x: ^Claim_Prog) {
 	functions.analysis_destroy(&x.a)
 	facts.store_destroy(&x.fs)
@@ -57,12 +55,10 @@ rjmp :: proc(at, to: u64) -> u16 { return 0xC000 | u16((i64(to) - i64(at) - 2) /
 @(private = "file")
 brne :: proc(at, to: u64) -> u16 { return 0xF401 | (u16((i64(to) - i64(at) - 2) / 2) & 0x7F) << 3 }
 
-@(private = "file")
 no_return_key :: proc(entry: u64) -> facts.Key {
 	return facts.make_key(.No_Return, facts.function(entry))
 }
 
-@(private = "file")
 user_says :: proc(t: ^testing.T, x: ^Claim_Prog, entry: u64, no_return: bool, loc := #caller_location) -> facts.Fact_Id {
 	id, err := facts.set_user(&x.fs, no_return_key(entry), facts.No_Return_Info{no_return = no_return})
 	testing.expect_value(t, err, facts.Error.None, loc = loc)
@@ -76,7 +72,6 @@ wins_no_return :: proc(fs: ^facts.Store, entry: u64) -> bool {
 }
 
 // The id of the analysis's claim on `entry`, disabled ones included; 0 if there is none.
-@(private = "file")
 claim_id :: proc(x: ^Claim_Prog, entry: u64) -> facts.Fact_Id {
 	for id in facts.facts_of(&x.fs, no_return_key(entry)) {
 		f, _ := facts.get(&x.fs, id)
@@ -85,17 +80,25 @@ claim_id :: proc(x: ^Claim_Prog, entry: u64) -> facts.Fact_Id {
 	return 0
 }
 
-// update succeeds, and everything it leaves behind agrees with the facts (update_checked).
-@(private = "file")
+// update succeeds, and everything it leaves behind is right (update_checked).
 settle :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) {
 	testing.expect_value(t, update_checked(t, x, loc), functions.Update_Error{}, loc = loc)
 }
 
-// An update that may fail to converge. Its results must be sound either way.
-@(private = "file")
+// An update that may fail to converge. Either way its results must agree with the facts and be
+// what a new analysis of the same input facts gives, and `built` must say what was built.
 update_checked :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) -> functions.Update_Error {
+	before := make(map[u64]int, context.temp_allocator)
+	for f in x.a.fns.list do before[f.entry] = f.builds
 	err := functions.update(&x.a, &x.f.store, &x.fs)
 	if err.kind == .Fact do return err
+	built := make([dynamic]u64, context.temp_allocator)
+	for f in x.a.fns.list {
+		// Dropped and added again within the update, a function starts at 1 again.
+		again := f.builds <= before[f.entry] && slice.contains(x.a.built[:], f.entry)
+		if again || f.entry not_in before || f.builds != before[f.entry] do append(&built, f.entry)
+	}
+	testing.expectf(t, slice.equal(x.a.built[:], built[:]), "built is %x, but %x were built", x.a.built[:], built[:], loc = loc)
 	testing.expect(t, !facts.is_stale(&x.fs, &x.a.discovery.reads), "discovery is stale", loc = loc)
 	testing.expect_value(t, len(x.a.fns.list), len(x.a.discovery.functions), loc = loc)
 	testing.expect_value(t, len(x.a.graph.scc_of), len(x.a.fns.list), loc = loc)
@@ -107,50 +110,163 @@ update_checked :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) -
 		if err.kind == .Not_Converged do testing.expectf(t, !claimed, "function 0x%x has a claim", f.entry, loc = loc)
 		else do testing.expectf(t, claimed == !can_return, "function 0x%x: claimed is %v, but can return is %v", f.entry, claimed, can_return, loc = loc)
 	}
+
+	fresh: Claim_Prog
+	defer claim_prog_destroy(&fresh)
+	blocks.store_init(&fresh.f.store, &x.f.fe)
+	copy_input_facts(t, &fresh.fs, &x.fs, loc)
+	functions.analysis_init(&fresh.a, &fresh.fs)
+	testing.expect_value(t, functions.update(&fresh.a, &fresh.f.store, &fresh.fs), err, loc = loc)
+	expect_same_results(t, x, &fresh, loc)
 	return err
+}
+
+// Fills the new store `to` with everything in `from` that no analysis derived.
+@(private = "file")
+copy_input_facts :: proc(t: ^testing.T, to, from: ^facts.Store, loc := #caller_location) {
+	facts.store_init(to)
+	for source in facts.Source do facts.set_source_enabled(to, source, facts.source_enabled(from, source))
+	for f in from.facts {
+		if f.producer != 0 || f.state == .Retracted do continue
+		id, err := facts.add(to, f.key, f.value, f.source, f.note)
+		testing.expect_value(t, err, facts.Error.None, loc = loc)
+		if f.source == .User && f.state == .Disabled do facts.disable(to, id)
+	}
+	for sup in facts.suppressions(from, context.temp_allocator) do facts.suppress(to, sup.key, sup.source)
 }
 
 // update does not converge: the results are valid and without claims, and the next update
 // returns them again without a new search.
-@(private = "file")
 expect_fallback :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) {
 	testing.expect_value(t, update_checked(t, x, loc), functions.Update_Error{kind = .Not_Converged}, loc = loc)
 	expect_claims(t, x, {}, loc)
-	discoveries, generation, functions_at := x.a.discoveries, x.fs.generation, raw_data(x.a.fns.list)
+	discoveries, generation := x.a.discoveries, x.fs.generation
 	testing.expect_value(t, update_checked(t, x, loc), functions.Update_Error{kind = .Not_Converged}, loc = loc)
 	testing.expect_value(t, x.a.discoveries, discoveries, loc = loc)
 	testing.expect_value(t, x.fs.generation, generation, loc = loc)
-	testing.expect(t, raw_data(x.a.fns.list) == functions_at, "the functions were built again", loc = loc)
+	testing.expect_value(t, len(x.a.built), 0, loc = loc)
 }
 
-// Two programs with the same instructions have the same results. Instructions are compared by
-// address: the stores may have lifted them in a different order.
+// Whether two analyses have the same results, compared as expect_same_results says.
 @(private = "file")
+same_results :: proc(x, y: ^Claim_Prog) -> bool {
+	same_instrs :: proc(x, y: ^Claim_Prog, a, b: []u32) -> bool {
+		if len(a) != len(b) do return false
+		for idx, i in a do if x.f.store.instrs[idx].addr != y.f.store.instrs[b[i]].addr do return false
+		return true
+	}
+	same_blocks :: proc(x, y: ^Claim_Prog, a, b: []blocks.Block) -> bool {
+		if len(a) != len(b) do return false
+		for p, i in a {
+			q := b[i]
+			if p.start != q.start || p.call != q.call || p.unresolved != q.unresolved do return false
+			if p.is_return != q.is_return || p.lift_failed != q.lift_failed do return false
+			if !slice.equal(p.edges[:], q.edges[:]) || !slice.equal(p.call_targets[:], q.call_targets[:]) do return false
+			if !same_instrs(x, y, p.instrs[:], q.instrs[:]) do return false
+		}
+		return true
+	}
+	same_reads :: proc(x, y: ^Claim_Prog, a, b: ^facts.Read_Set) -> bool {
+		if a.kinds != b.kinds || a.user_kinds != b.user_kinds || len(a.points) != len(b.points) do return false
+		for key, id in a.points {
+			other := b.points[key] or_return
+			f, _ := facts.get(&x.fs, id)
+			g, _ := facts.get(&y.fs, other)
+			// reflect.equal does not look into a union that has a slice in it.
+			v, w := reflect.get_union_variant(f.value), reflect.get_union_variant(g.value)
+			if f.source != g.source || !reflect.equal(v, w, including_indirect_array_recursion = true) do return false
+		}
+		return true
+	}
+
+	d, e := &x.a.discovery, &y.a.discovery
+	if !same_blocks(x, y, d.blocks[:], e.blocks[:]) || !same_reads(x, y, &d.reads, &e.reads) do return false
+	if !slice.equal(d.failed[:], e.failed[:]) || !slice.equal(d.overlaps[:], e.overlaps[:]) do return false
+	if len(d.functions) != len(e.functions) do return false
+	for start, i in d.functions {
+		if start.addr != e.functions[i].addr || start.call_target != e.functions[i].call_target do return false
+	}
+
+	p, q := &x.a.fns, &y.a.fns
+	if len(p.list) != len(q.list) || !slice.equal(p.members[:], q.members[:]) do return false
+	for &f, fn in p.list {
+		g := &q.list[fn]
+		if f.entry != g.entry || f.returns != g.returns || f.unknown_exit != g.unknown_exit do return false
+		if (claim_id(x, f.entry) != 0) != (claim_id(y, f.entry) != 0) do return false
+		if !slice.equal(f.calls[:], g.calls[:]) || !slice.equal(f.jumps[:], g.jumps[:]) do return false
+		if !same_instrs(x, y, f.instrs[:], g.instrs[:]) || !same_blocks(x, y, f.blocks[:], g.blocks[:]) do return false
+		if !same_reads(x, y, &f.reads, &g.reads) do return false
+		for program in ([]^functions.Program{p, q}) {
+			at, indexed := program.index[f.entry]
+			if !indexed || at != fn do return false
+			for b, i in f.blocks do if program.list[fn].block_at[b.start] != i do return false
+		}
+	}
+
+	g, h := &x.a.graph, &y.a.graph
+	return slice.equal(g.edges[:], h.edges[:]) && slice.equal(g.first[:], h.first[:]) &&
+		slice.equal(g.scc_of[:], h.scc_of[:]) && slice.equal(g.sccs[:], h.sccs[:]) && slice.equal(g.members[:], h.members[:])
+}
+
+// Two analyses of the same instructions have the same results. Instructions are compared by
+// address: the stores may have lifted them in a different order. A fact read is compared by what
+// it says, as the ids of claims differ.
 expect_same_results :: proc(t: ^testing.T, x, y: ^Claim_Prog, loc := #caller_location) {
+	// The text is only for the message: the random tests compare thousands of results.
+	if same_results(x, y) do return
 	describe :: proc(x: ^Claim_Prog) -> string {
 		sb := strings.builder_make(context.temp_allocator)
 		write_blocks :: proc(sb: ^strings.Builder, x: ^Claim_Prog, list: []blocks.Block) {
 			for b in list {
 				fmt.sbprintf(sb, "  block 0x%x:", b.start)
 				for idx in b.instrs do fmt.sbprintf(sb, " 0x%x", x.f.store.instrs[idx].addr)
-				fmt.sbprintfln(sb, " %v call %v %x", b.edges[:], b.call, b.call_targets[:])
+				fmt.sbprintfln(sb, " %v call %v %x %v %v %v", b.edges[:], b.call, b.call_targets[:], b.unresolved, b.is_return, b.lift_failed)
 			}
 		}
-		write_blocks(&sb, x, x.a.discovery.blocks[:])
-		fmt.sbprintfln(&sb, "failed %x, overlaps %x", x.a.discovery.failed[:], x.a.discovery.overlaps[:])
-		for f in x.a.fns.list {
-			fmt.sbprintfln(&sb, "function 0x%x: calls %v, returns %v, unknown exit %v, claimed %v", f.entry, f.calls[:], f.returns, f.unknown_exit, claim_id(x, f.entry) != 0)
-			write_blocks(&sb, x, f.blocks[:])
+		write_reads :: proc(sb: ^strings.Builder, x: ^Claim_Prog, rs: ^facts.Read_Set) {
+			keys := make([dynamic]facts.Key, context.temp_allocator)
+			for key in rs.points do append(&keys, key)
+			slice.sort_by(keys[:], facts.key_less)
+			fmt.sbprintf(sb, "  reads %v %v", rs.kinds, rs.user_kinds)
+			for key in keys {
+				f, _ := facts.get(&x.fs, rs.points[key])
+				fmt.sbprintf(sb, ", %v 0x%x: %v %v", key.kind, key.subject.addr, f.source, f.value)
+			}
+			fmt.sbprintln(sb)
 		}
-		fmt.sbprintfln(&sb, "graph %v %v %v", x.a.graph.edges[:], x.a.graph.sccs[:], x.a.graph.members[:])
+		d := &x.a.discovery
+		write_blocks(&sb, x, d.blocks[:])
+		write_reads(&sb, x, &d.reads)
+		for start in d.functions do fmt.sbprintf(&sb, "0x%x %v, ", start.addr, start.call_target)
+		fmt.sbprintfln(&sb, "failed %x, overlaps %x", d.failed[:], d.overlaps[:])
+		for &f, fn in x.a.fns.list {
+			at, indexed := x.a.fns.index[f.entry]
+			fmt.sbprintfln(&sb, "function 0x%x: calls %v, jumps %x, returns %v, unknown exit %v, claimed %v, index %v", f.entry, f.calls[:], f.jumps[:], f.returns, f.unknown_exit, claim_id(x, f.entry) != 0, indexed && at == fn)
+			fmt.sbprint(&sb, "  members")
+			for idx in f.instrs do fmt.sbprintf(&sb, " 0x%x", x.f.store.instrs[idx].addr)
+			fmt.sbprintln(&sb)
+			for b, i in f.blocks do if f.block_at[b.start] != i do fmt.sbprintfln(&sb, "  block_at is wrong for 0x%x", b.start)
+			write_blocks(&sb, x, f.blocks[:])
+			write_reads(&sb, x, &f.reads)
+		}
+		fmt.sbprintfln(&sb, "members %v", x.a.fns.members[:])
+		g := &x.a.graph
+		fmt.sbprintfln(&sb, "graph %v %v %v %v %v", g.edges[:], g.first[:], g.scc_of[:], g.sccs[:], g.members[:])
 		return strings.to_string(sb)
 	}
 	a, b := describe(x), describe(y)
-	testing.expectf(t, a == b, "the results differ:\n%s\n%s", a, b, loc = loc)
+	// The whole text can be long, so only the first line that differs is shown.
+	lines_b := strings.split_lines(b, context.temp_allocator)
+	for line, i in strings.split_lines(a, context.temp_allocator) {
+		other := i < len(lines_b) ? lines_b[i] : ""
+		if line == other do continue
+		testing.expectf(t, false, "the results differ in line %d:\n%s\n%s", i + 1, line, other, loc = loc)
+		return
+	}
+	testing.expect(t, false, "the results differ in length or in something that is not printed", loc = loc)
 }
 
 // The analysis claims exactly the functions in `want` (sorted), whether or not the claims win.
-@(private = "file")
 expect_claims :: proc(t: ^testing.T, x: ^Claim_Prog, want: []u64, loc := #caller_location) {
 	got := make([dynamic]u64, context.temp_allocator)
 	for f in x.fs.facts {
@@ -164,7 +280,6 @@ expect_claims :: proc(t: ^testing.T, x: ^Claim_Prog, want: []u64, loc := #caller
 	testing.expectf(t, slice.equal(got[:], want), "claims on %x, want %x", got, want, loc = loc)
 }
 
-@(private = "file")
 expect_entries :: proc(t: ^testing.T, x: ^Claim_Prog, want: []u64, loc := #caller_location) {
 	got := make([dynamic]u64, context.temp_allocator)
 	for f in x.a.fns.list do append(&got, f.entry)
@@ -279,6 +394,64 @@ no_return_recursion_without_exit_calls_itself :: proc(t: ^testing.T) {
 	defer claim_prog_destroy(&x)
 	settle(t, &x)
 	expect_claims(t, &x, {0x100})
+}
+
+// A ring of functions that each call the next one, and only the last one returns without that. The
+// answer has to go all the way around, in either direction, but no function may be walked more
+// than twice for it: once at first and once when its callee turns out to return.
+//   f(i): nop; rcall f(i +- 1); ret     the last one: brne over the rcall
+@(test)
+no_return_long_ring_is_walked_twice :: proc(t: ^testing.T) {
+	N :: 500
+	for forward in ([?]bool{true, false}) {
+		last := forward ? N - 1 : 0
+		words: [3 * N]u16
+		for i in 0 ..< N {
+			at := BASE + 6 * u64(i)
+			callee := (forward ? i + 1 : i + N - 1) % N
+			words[3 * i] = i == last ? brne(at, at + 4) : NOP
+			words[3 * i + 1] = rcall(at + 2, BASE + 6 * u64(callee))
+			words[3 * i + 2] = RET
+		}
+		x: Claim_Prog
+		claim_prog_init(t, &x, words[:], {BASE})
+		defer claim_prog_destroy(&x)
+		testing.expect_value(t, functions.update(&x.a, &x.f.store, &x.fs), functions.Update_Error{})
+		expect_claims(t, &x, {})
+		testing.expect_value(t, len(x.a.fns.list), N)
+		testing.expect_value(t, len(x.a.solutions), 1)
+		for _, sol in x.a.solutions do testing.expectf(t, sol.walks <= 2 * N, "forward %v: %d walks for %d functions", forward, sol.walks, N)
+	}
+}
+
+// One function with many callees in its SCC is walked again once for each of them, however often
+// it has waited for the same ones. H never returns, all f(i) do.
+//   H:    N times: brne over the next two; rcall f(i); rjmp .     then: rjmp .
+//   f(i): brne over the rcall; rcall H; ret
+@(test)
+no_return_many_callees_are_walked_once_each :: proc(t: ^testing.T) {
+	N :: 16
+	words: [6 * N + 1]u16
+	h := BASE + 6 * N // behind the f(i): the solver starts with the highest address
+	for i in 0 ..< N {
+		f := BASE + 6 * u64(i)
+		words[3 * i] = brne(f, f + 4)
+		words[3 * i + 1] = rcall(f + 2, h)
+		words[3 * i + 2] = RET
+		at := h + 6 * u64(i)
+		words[3 * (N + i)] = brne(at, at + 6)
+		words[3 * (N + i) + 1] = rcall(at + 2, f)
+		words[3 * (N + i) + 2] = rjmp(at + 4, at + 4)
+	}
+	words[6 * N] = rjmp(h + 6 * N, h + 6 * N)
+	x: Claim_Prog
+	claim_prog_init(t, &x, words[:], {h})
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	expect_claims(t, &x, {h})
+	testing.expect_value(t, len(x.a.solutions), 1)
+	// H once and once more per callee; each f(i) once, as H does not return.
+	for _, sol in x.a.solutions do testing.expectf(t, sol.walks <= 2 * N + 1, "%d walks for %d functions", sol.walks, N + 1)
 }
 
 @(test)
@@ -535,7 +708,6 @@ contradiction :: proc(t_returns: bool) -> [7]u16 {
 	return {rcall(0x100, 0x106), rcall(0x102, 0x10a), RET, rjmp(0x106, 0x108), rjmp(0x108, 0x10a), t_returns ? RET : rjmp(0x10a, 0x10a), rjmp(0x10c, 0x10c)}
 }
 
-@(private = "file")
 user_denies_entry :: proc(t: ^testing.T, x: ^Claim_Prog, addr: u64, loc := #caller_location) -> facts.Fact_Id {
 	id, err := facts.set_user(&x.fs, facts.make_key(.Function_Entry, facts.code(addr)), facts.Entry_Info{is_entry = false})
 	testing.expect_value(t, err, facts.Error.None, loc = loc)
@@ -637,11 +809,12 @@ no_return_fallback_ends_with_a_suppression :: proc(t: ^testing.T) {
 	expect_fallback(t, &x)
 }
 
-// Documented behaviour, not a goal. T counts as returning, against its code, but only while it
-// is an entry, and it is one only while G gets past the call of A. Both answers agree with
-// themselves (settle checks that); the claims from before decide.
+// T counts as returning, against its code, but only while it is an entry, and it is one only
+// while G gets past the call of A. With a claim on A left from before, G would stop there, T's
+// loop would be a part of A, and that would agree with all facts as well. So update must not
+// start from the old claims here.
 @(test)
-no_return_two_answers_if_entry_depends_on_claims :: proc(t: ^testing.T) {
+no_return_old_claims_do_not_choose_the_answer :: proc(t: ^testing.T) {
 	// 0x100  G: rcall A
 	// 0x102     rcall T
 	// 0x104     ret
@@ -656,7 +829,11 @@ no_return_two_answers_if_entry_depends_on_claims :: proc(t: ^testing.T) {
 		x: Claim_Prog
 		claim_prog_init(t, &x, words[:], {G})
 		defer claim_prog_destroy(&x)
-		if settle_first do settle(t, &x)
+		if settle_first {
+			settle(t, &x)
+			expect_entries(t, &x, {G, A})
+			expect_claims(t, &x, {G, A})
+		}
 		switch why {
 		case .Claim_Suppressed:
 			testing.expect_value(t, facts.suppress(&x.fs, no_return_key(T), .Proven), facts.Error.None)
@@ -665,15 +842,15 @@ no_return_two_answers_if_entry_depends_on_claims :: proc(t: ^testing.T) {
 			user_denies_entry(t, &x, T)
 		}
 		settle(t, &x)
-		if settle_first {
-			// The claim on A was there: G stops at the call, and T's loop is part of A.
-			expect_entries(t, &x, {G, A})
-			expect_claims(t, &x, {G, A})
-		} else {
-			// A tail-calls T and so returns. T's own claim is there, but it does not count.
-			expect_entries(t, &x, {G, A, T})
-			expect_claims(t, &x, {T})
-		}
+		// A tail-calls T and so returns. T's own claim is there, but it does not count.
+		expect_entries(t, &x, {G, A, T})
+		expect_claims(t, &x, {T})
+
+		// Without a change nothing is dropped and derived again.
+		generation := x.fs.generation
+		settle(t, &x)
+		testing.expect_value(t, x.fs.generation, generation)
+		testing.expect_value(t, len(x.a.built), 0)
 	}
 }
 
@@ -717,11 +894,12 @@ no_return_old_claims_do_not_cause_a_fallback :: proc(t: ^testing.T) {
 	for &x in progs do claim_prog_destroy(&x)
 }
 
-// Documented behaviour, not a goal. Each of T and U is called only while the other is no entry,
-// so one of them is. From nothing update does not find that; it does if the facts on T were
-// there first.
+// Each of T and U is called only while the other is no entry, so one of them is. From nothing
+// update does not find that. Then it must not either if the facts on T were there first,
+// although the claims from that update lead to an answer. A fact of a lower source than User
+// does not name an entry either, so it does the same as a User one on a denied entry.
 @(test)
-no_return_two_contradictions_depend_on_order :: proc(t: ^testing.T) {
+no_return_two_contradictions_do_not_depend_on_order :: proc(t: ^testing.T) {
 	// 0x100  G: rcall A     0x10a  H: rcall B
 	// 0x102     rcall U     0x10c     rcall T
 	// 0x104     ret         0x10e     ret
@@ -732,23 +910,26 @@ no_return_two_contradictions_depend_on_order :: proc(t: ^testing.T) {
 		rcall(G, A), rcall(0x102, U), RET, rjmp(A, T), RET,
 		rcall(H, B), rcall(0x10c, T), RET, rjmp(B, U), RET,
 	}
-	for update_between in ([]bool{false, true}) {
+	for by_user in ([]bool{false, true}) do for update_between in ([]bool{false, true}) {
 		x: Claim_Prog
 		claim_prog_init(t, &x, words[:], {G, H})
 		defer claim_prog_destroy(&x)
 		for addr in ([]u64{T, U}) {
-			user_says(t, &x, addr, true)
-			user_denies_entry(t, &x, addr)
-			if addr == T && update_between do settle(t, &x)
+			if by_user {
+				user_says(t, &x, addr, true)
+				user_denies_entry(t, &x, addr)
+			} else {
+				_, err := facts.add(&x.fs, no_return_key(addr), facts.No_Return_Info{no_return = true}, .Heuristic)
+				testing.expect_value(t, err, facts.Error.None)
+			}
+			if addr == T && update_between {
+				settle(t, &x)
+				expect_entries(t, &x, {G, A, T, H, B})
+				expect_claims(t, &x, {G, A, H}) // H calls T
+			}
 		}
-		if update_between {
-			settle(t, &x)
-			expect_entries(t, &x, {G, A, T, H, B})
-			expect_claims(t, &x, {G, A, H}) // H calls T
-		} else {
-			expect_fallback(t, &x)
-			expect_entries(t, &x, {G, A, T, H, B, U})
-		}
+		expect_fallback(t, &x)
+		expect_entries(t, &x, {G, A, T, H, B, U})
 	}
 }
 
@@ -1133,82 +1314,88 @@ no_return_random_programs_with_changing_entries :: proc(t: ^testing.T) {
 	}
 }
 
-// What the user says about each instruction of a program, kept apart from the store.
-@(private = "file")
-User_Says :: struct {
-	no_return: [FN_COUNT * FN_SIZE]enum { Nothing, Returns, No_Return },
-	entry:     [FN_COUNT * FN_SIZE]enum { Nothing, Entry, Not_Entry },
-}
-
-@(private = "file")
-tell :: proc(t: ^testing.T, x: ^Claim_Prog, u: ^User_Says, i: int) {
-	keys := [2]facts.Key{no_return_key(addr_of(i)), facts.make_key(.Function_Entry, facts.code(addr_of(i)))}
-	values: [2]facts.Value
-	if u.no_return[i] != .Nothing do values[0] = facts.No_Return_Info{no_return = u.no_return[i] == .No_Return}
-	if u.entry[i] != .Nothing do values[1] = facts.Entry_Info{is_entry = u.entry[i] == .Entry}
-	for key, k in keys {
-		old, found := facts.peek(&x.fs, key)
-		if values[k] != nil {
-			_, err := facts.set_user(&x.fs, key, values[k])
-			testing.expect_value(t, err, facts.Error.None)
-		} else if found && old.source == .User {
-			testing.expect_value(t, facts.retract(&x.fs, old.id), facts.Error.None)
-		}
-	}
-}
-
-// User facts anywhere, also in the middle of functions. An analysis that has seen every change
-// gives the same as a new one that sees only the final facts. The exception is an address with
-// both a No_Return fact and "not an entry" (see no_return_two_answers_if_entry_depends_on_claims):
-// then the results only have to agree with themselves, and where the first one falls back, the
-// new one must do so too.
+// Facts anywhere, also in the middle of functions, and claims switched off anywhere. They can
+// contradict the code and each other. update_checked compares every result with that of a new
+// analysis that sees only the facts as they are then.
 @(test)
-no_return_random_user_facts_anywhere :: proc(t: ^testing.T) {
+no_return_random_facts_anywhere :: proc(t: ^testing.T) {
 	state := rand.create(3)
 	context.random_generator = rand.default_random_generator(&state)
+	converged, fell_back := 0, 0
 	for n in 0 ..< RANDOM_PROGRAMS {
 		p := random_prog()
+		// Half of the programs get no suppressions and no address with both a No_Return fact and
+		// "not an entry". There update must always converge, and it keeps the old claims.
+		wild := n % 2 == 0
+		// Half of the wild ones get the shape of `contradiction`, which chance hardly ever makes:
+		// function 0 calls A and then T, A jumps to T, and T returns. If the user says that T does
+		// not return and is no entry, there is no answer.
+		T := 2 + rand.int_max(FN_COUNT - 2)
+		if n % 4 == 0 {
+			A := 1 + (T + rand.int_max(FN_COUNT - 2)) % (FN_COUNT - 1)
+			p[0] = Op{kind = .Call, a = A}
+			p[1] = Op{kind = .Call, a = T}
+			p[A * FN_SIZE] = Op{kind = .Jump, a = T * FN_SIZE}
+			p[T * FN_SIZE] = Op{kind = .Ret}
+		}
 		x: Claim_Prog
 		random_prog_init(t, &x, &p, {0, 1})
 		defer claim_prog_destroy(&x)
-		u: User_Says
-		u.entry[0], u.entry[FN_SIZE] = .Entry, .Entry
 		for step in 0 ..= 2 * RANDOM_CHANGES {
 			err := update_checked(t, &x)
-
-			y: Claim_Prog
-			random_prog_init(t, &y, &p, {})
-			defer claim_prog_destroy(&y)
-			for i in 0 ..< len(p) do tell(t, &y, &u, i)
-			fresh_err := update_checked(t, &y)
-
-			mixed := false
-			for i in 0 ..< len(p) do if u.no_return[i] != .Nothing && u.entry[i] == .Not_Entry do mixed = true
-			if !mixed {
-				testing.expect_value(t, err, functions.Update_Error{})
-				testing.expect_value(t, fresh_err, functions.Update_Error{})
-				expect_same_results(t, &x, &y)
-			} else if err.kind != .None {
-				testing.expect_value(t, fresh_err, err)
-				expect_same_results(t, &x, &y)
-			}
+			if err.kind == .None do converged += 1
+			else do fell_back += 1
+			if !wild do testing.expect_value(t, err, functions.Update_Error{})
 			if testing.failed(t) {
-				fmt.eprintfln("program %d, step %d: %v, the user says %v", n, step, p, u)
+				fmt.eprintfln("program %d, step %d: %v", n, step, p)
+				for key in facts.keys(&x.fs, context.temp_allocator) {
+					sb := strings.builder_make(context.temp_allocator)
+					facts.explain(&x.fs, key, &sb)
+					fmt.eprintln(strings.to_string(sb))
+				}
 				return
 			}
 
+			what := rand.int_max(wild ? 11 : 6)
 			i := rand.int_max(len(p))
 			if rand.int_max(2) == 0 do i -= i % FN_SIZE
-			switch rand.int_max(8) {
-			case 0: u.no_return[i] = .Returns
-			case 1: u.no_return[i] = .No_Return
-			case 2: u.no_return[i] = .Nothing
-			case 3: u.entry[i] = .Entry
-			case 4: u.entry[i] = .Not_Entry
-			case 5: u.entry[i] = .Nothing
-			case 6 ..< 8: u.no_return[i], u.entry[i] = .No_Return, .Not_Entry
+			// Contradictions matter most on a function that is only an entry if it is called.
+			if what > 5 do i = FN_SIZE * (2 + rand.int_max(FN_COUNT - 2))
+			if what == 6 do i = FN_SIZE * T
+			addr := addr_of(i)
+			no_return, entry := no_return_key(addr), facts.make_key(.Function_Entry, facts.code(addr))
+			switch what {
+			case 0:
+				if !wild do unsay(&x.fs, entry)
+				user_says(t, &x, addr, false)
+			case 1:
+				if !wild do unsay(&x.fs, entry)
+				user_says(t, &x, addr, true)
+			case 2:
+				unsay(&x.fs, no_return)
+			case 3:
+				facts.set_user(&x.fs, entry, facts.Entry_Info{is_entry = true})
+			case 4:
+				if !wild do unsay(&x.fs, no_return)
+				user_denies_entry(t, &x, addr)
+			case 5:
+				unsay(&x.fs, entry)
+			case 6, 7:
+				user_says(t, &x, addr, true)
+				user_denies_entry(t, &x, addr)
+			case 8, 9:
+				if facts.is_suppressed(&x.fs, no_return, .Proven) do facts.unsuppress(&x.fs, no_return, .Proven)
+				else do facts.suppress(&x.fs, no_return, .Proven)
+			case 10:
+				facts.set_source_enabled(&x.fs, .Proven, !facts.source_enabled(&x.fs, .Proven))
 			}
-			tell(t, &x, &u, i)
 		}
 	}
+	testing.expectf(t, converged > 1000 && fell_back > 30, "%d updates converged and %d fell back: too few of one kind", converged, fell_back)
+}
+
+// Retracts the user's fact on `key`, if there is one.
+@(private = "file")
+unsay :: proc(fs: ^facts.Store, key: facts.Key) {
+	if f, ok := facts.peek(fs, key); ok && f.source == .User do facts.retract(fs, f.id)
 }
