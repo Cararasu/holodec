@@ -4,9 +4,8 @@ Working plan for the Odin rewrite. It builds on what the thesis taught: accuracy
 assumptions must be explicit and revocable, and later layers must be able to feed facts back to
 earlier ones.
 
-Status as of 2026-12-24: phase 0 done; phase 1 partly (ELF loader, device profiles, perf
-budget, simavr oracle and objdump cross-check) and most of 2.1 (fact store) done; layers 0
-and 1 work for classic AVR (`src/`, 182 tests passing).
+Status as of 2026-12-24: phases 0 and 1 (except the optional DWARF item of 1.4) and most of
+2.1 (fact store) done; layers 0 and 1 work for classic AVR (`src/`, 204 tests passing).
 
 ---
 
@@ -120,6 +119,13 @@ mismatches and no expected ones. Met.)
 
 **Phase 1 exit:** the oracle tests pass, the corpus disassembles identically to objdump, and
 discovered function entries reach ≥95% recall against ELF symbols for non-indirect code.
+(Met. Recall, measured by `tests/recall_test.odin` over the 240 corpus builds without symbol
+seeds: 1326/1335 = 99.3% both with the device profile and with the ELF core only, 442/445 on
+every device. The 9 misses are `is_odd` at -O2/-O3/-Os, reached only by a tail call (`jmp`,
+or `rjmp` on attiny85) and so a block, not an entry. The 90 functions reached only through
+pointers are left out. avr-libc and libgcc routines are reported apart: 327 of the 328 called
+ones are found. Entry precision is reported, not required: 84.1%, 78.7% without `-device`;
+see "Open questions and risks".)
 
 ---
 
@@ -162,6 +168,9 @@ measures a need; until then `is_stale` scans each read set.
 **Exit (2.2):** function boundaries in the corpus match ELF symbols (report
 precision/recall); setting or removing a `No_Return` fact rebuilds only the affected
 functions (test).
+(The recall evaluation reports boundary precision/recall in bytes once 2.2 fills
+`Found_Function.ranges` in `tests/recall.odin`. Guessing tail-call targets as entries
+(planned for 2.2) should turn phase 1's 9 block-only misses into entries.)
 
 ### 2.3 Session library and state file
 Comes right after 2.2, so that every later phase builds on it.
@@ -432,6 +441,26 @@ Start only after phase 6 works for AVR.
 - **Only typed function symbols seed discovery:** `facts.add_symbols` skips `Object` and
   untyped (`Other`) symbols, so local labels and PROGMEM tables are not entries. avr-libc's
   assembler routines are untyped too; they are found only when something calls them.
+- **False entries from `rcall .+0`:** avr-gcc reserves stack space with a call to the next
+  instruction (mostly at -O0), and discovery takes its target for a function entry. These are
+  268 of the 313 false entries in the recall evaluation with the device profile. To be fixed
+  later in discovery (in or after 2.2); the evaluation counts them in their own bucket, so
+  the fix will show.
+- **libgcc inner labels as entries:** `__divmodhi4_neg1/_neg2` and `__divmodsi4_neg2` are
+  real `rcall` targets inside libgcc routines (`__divmodhi4`, `__divmodsi4`), so they become
+  entries: the other 45 false entries. Reported, not fixed.
+- **Trampolines taken for vector slots without `-device`:** on atmega2560 the `.trampolines`
+  `jmp` stubs (for `gs()` pointers and jump-table labels in fnptr and switch_dense) lie before
+  the reset target, so the generic "jumps before reset" heuristic makes the stubs entries
+  (130 stub entries over the 10 atmega2560 fnptr and switch_dense builds). These plus 4
+  `rcall .+0` in fnptr code reached through them are the whole drop in entry precision from
+  84.1% to 78.7% (134 more false entries). A device profile avoids them; a fix would go into
+  `src/avr/frontend.odin`.
+- **The recall evaluation copies the seed order:** `recall_discover` (`tests/recall.odin`)
+  mirrors `session_setup` (`src/session.odin`) without symbols, project file and flags,
+  because that proc lives in package `main` and exits on errors. A seed source added there
+  is not seen by the evaluation, and its numbers drift from the CLI. The session library
+  (2.3) gives both the same proc.
 - **Odin `core:encoding/json` quirks:** the project parser works around an unchecked integer
   parse (wraps on overflow), the missing nesting depth limit and lax `\u` escape handling.
   Recheck these workarounds whenever the Odin version changes.
