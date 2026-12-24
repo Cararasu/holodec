@@ -3,11 +3,17 @@
 // from its own .elf (bin.symbols, the only source of symbol types and sizes),
 // cross-checked against avr-nm's .sym, and from the direct calls and jumps of its
 // objdump listing, which decide which functions are reachable without a pointer.
+// recall_discover runs discovery without the symbols, recall_score compares its
+// entries with the truth, and recall_add and recall_log_lines sum and print them.
 package tests
 
 import "core:fmt"
+import "core:mem"
 import "core:slice"
+import "core:strings"
 import "../src/avr"
+import "../src/blocks"
+import "../src/facts"
 import "../src/loader"
 
 // Which kind of truth an address is (decision 2.1).
@@ -38,20 +44,38 @@ Recall_Truth :: struct {
 	// The device's real vector table, from its profile; 0 when the profile has none.
 	vector_bytes:      u64,
 	vector_count:      u64,
+	entry_points:      []u64, // the file's entry points (bin.entry_points), structural
+	// Targets of an `rcall .+0` (avr-gcc's stack allocation: a call to the next
+	// instruction), sorted and unique: discovery takes them for functions.
+	next_calls:        []u64,
+	// Every named code address, sorted, one name each (loader.symbol_names), zero-size
+	// symbols included: they only name addresses in the report.
+	labels:            []Recall_Label,
+}
+
+Recall_Label :: struct {
+	addr: u64,
+	name: string,
 }
 
 recall_truth_destroy :: proc(truth: ^Recall_Truth, allocator := context.allocator) {
 	delete(truth.functions, allocator)
+	delete(truth.entry_points, allocator)
+	delete(truth.next_calls, allocator)
+	delete(truth.labels, allocator)
 	truth^ = {}
 }
 
 // The truth of one build (decisions 2.1 and 2.2): Function and Runtime tiers from
 // the code-space symbols of `bin`, the trampoline range, the direct/indirect-only
 // fixed point over `branches` (lst_direct_branches of the build's listing), and the
-// vector table of `profile` (avr.find_profile of the build's device).
+// vector table of `profile` (avr.find_profile of the build's device). Names are
+// slices of bin's symbols. Scratch arrays use context.temp_allocator, which the
+// caller frees with free_all.
 recall_truth :: proc(bin: ^loader.Binary, branches: []Lst_Branch, profile: avr.Profile, allocator := context.allocator) -> (truth: Recall_Truth) {
 	truth.vector_bytes = u64(profile.vector_bytes)
 	truth.vector_count = u64(profile.vector_count)
+	truth.entry_points = slice.clone(bin.entry_points[:], allocator)
 
 	Candidate :: struct {
 		addr, size: u64,
@@ -98,6 +122,21 @@ recall_truth :: proc(bin: ^loader.Binary, branches: []Lst_Branch, profile: avr.P
 		append(&fns, Recall_Truth_Function{addr = c.addr, size = c.size, name = names[c.addr], tier = c.tier})
 	}
 	truth.functions = fns[:]
+	labels := make([]Recall_Label, len(names), allocator)
+	n_labels := 0
+	for addr, name in names {
+		labels[n_labels] = {addr, name}
+		n_labels += 1
+	}
+	slice.sort_by(labels, proc(a, b: Recall_Label) -> bool {return a.addr < b.addr})
+	truth.labels = labels
+
+	next_calls := make([dynamic]u64, allocator)
+	for b in branches {
+		if b.mnemonic == .Rcall && b.target == b.at + 2 do append(&next_calls, b.target)
+	}
+	slice.sort(next_calls[:])
+	truth.next_calls = next_calls[:len(slice.unique(next_calls[:]))]
 
 	// The branches into each truth address, grouped by function.
 	Hit :: struct {
@@ -205,4 +244,459 @@ recall_check_symbols :: proc(bin: ^loader.Binary, syms: []Corpus_Symbol, allocat
 		return nil
 	}
 	return problems[:]
+}
+
+// The two configurations of decision 2.4, both thresholded on recall.
+Recall_Config :: enum u8 {
+	Device, // resolve_config(mcu, e_flags): as `-device=<mcu>`, the primary one
+	Elf,    // resolve_config("", e_flags): as the CLI without -device, vector heuristic
+}
+
+recall_config_names := [Recall_Config]string {
+	.Device = "device",
+	.Elf    = "elf",
+}
+
+// One discovered function (decision 2.10). Phase 1 fills only `entry`; `ranges`, the
+// function's bytes as sorted, merged [lo, hi), stays nil until 2.2 builds functions.
+Found_Function :: struct {
+	entry:  u64,
+	ranges: [][2]u64,
+}
+
+Recall_Discover_Error :: enum u8 {
+	None,
+	Seed,        // the fact store refused a seed
+	Symbol_Seed, // a seed carries symbol information: the settled decision is broken
+}
+
+// Discovery as the CLI runs it, without the symbols and without user facts. This is
+// the only place the evaluation touches discovery, so an API change from 2.2 is fixed
+// here alone (risk R1). The seeds mirror session_setup (src/session.odin:64-107, risk
+// R2), minus the project file and the flags: the file's entry points, the reset vector
+// when it gives none, the vector table. It never calls facts.add_symbols (settled
+// decision) and checks that no fact carries a symbol (decision 2.3). Returns the
+// entries, the block starts and the reachable addresses that could not be lifted, each
+// sorted, in `allocator`. An entry that failed to lift is still in `functions`, as
+// discovery lists it; recall_score leaves it out.
+recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := context.allocator) -> (functions: []Found_Function, block_starts: []u64, failed: []u64, err: Recall_Discover_Error) {
+	cfg := cfg
+	fe := avr.make_frontend(&cfg, &bin.memory)
+	store: blocks.Store
+	blocks.store_init(&store, &fe)
+	defer blocks.store_destroy(&store)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	if _, ferr := facts.add_entry_points(&fs, bin); ferr != .None do return nil, nil, nil, .Seed
+	if len(bin.entry_points) == 0 {
+		if _, ferr := facts.add_reset_vector(&fs, 0); ferr != .None do return nil, nil, nil, .Seed
+	}
+	vectors := avr.vector_table_entries(&bin.memory, &cfg)
+	defer delete(vectors)
+	if eerr := blocks.add_entry_facts(&fs, vectors[:], "vector table"); eerr.kind != .None do return nil, nil, nil, .Seed
+	if !recall_seeds_without_symbols(&fs) do return nil, nil, nil, .Symbol_Seed
+
+	d := blocks.discover(&store, &fs)
+	defer blocks.discovery_destroy(&d)
+	// Again after discovery: once 2.2 derives facts, none may bring a symbol back.
+	if !recall_seeds_without_symbols(&fs) do return nil, nil, nil, .Symbol_Seed
+	functions = make([]Found_Function, len(d.functions), allocator)
+	for f, i in d.functions do functions[i] = {entry = f.addr}
+	slice.sort_by(functions, proc(a, b: Found_Function) -> bool {return a.entry < b.entry})
+	// One block per key of d.block_at, so these are exactly the block starts.
+	block_starts = make([]u64, len(d.blocks), allocator)
+	for b, i in d.blocks do block_starts[i] = b.start
+	slice.sort(block_starts)
+	failed = slice.clone(d.failed[:], allocator) // discover sorts them
+	return functions, block_starts, failed, .None
+}
+
+// The invariant of decision 2.3: no fact with note "symbol" and no named entry.
+recall_seeds_without_symbols :: proc(fs: ^facts.Store) -> bool {
+	for f in fs.facts {
+		if f.note == "symbol" do return false
+		if info, ok := f.value.(facts.Entry_Info); ok && info.name != "" do return false
+	}
+	return true
+}
+
+// Where a discovered entry falls (decision 2.6); the first that applies wins.
+Recall_Bucket :: enum u8 {
+	Function,   // at a Function-tier address: correct
+	Runtime,    // at a Runtime-tier address: correct
+	Structural, // the file's entry point, 0 or a real vector slot: left out of precision
+	Trampoline, // inside the trampoline range: false
+	Next_Call,  // the target of an `rcall .+0` at entry-2: false
+	Inside,     // strictly inside a truth range: false
+	Outside,    // anything else: false
+}
+
+recall_bucket_names := [Recall_Bucket]string {
+	.Function   = "function",
+	.Runtime    = "runtime",
+	.Structural = "structural",
+	.Trampoline = "trampoline",
+	.Next_Call  = "call to next instruction",
+	.Inside     = "inside a function",
+	.Outside    = "outside",
+}
+
+RECALL_FALSE_BUCKETS :: bit_set[Recall_Bucket]{.Trampoline, .Next_Call, .Inside, .Outside}
+
+// Counts of one build, or a sum of builds.
+Recall_Counts :: struct {
+	builds:               int,
+	functions:            int, // direct Function-tier truth: the recall denominator
+	indirect:             int, // indirect-only Function-tier truth, left out of it
+	found:                int,
+	block_only:           int, // missed, but a block starts there (tail-call only)
+	unreached:            int, // missed, no block starts there; an entry that failed to lift is one
+	runtime_called:       int,
+	runtime_called_found: int,
+	runtime_other:        int, // runtime routines no call reaches (fall-through, jmp)
+	runtime_other_found:  int,
+	entries:              [Recall_Bucket]int, // discovered entries per bucket, lifted ones only
+	failed:               int, // reachable addresses discovery could not lift: must be 0
+}
+
+// The build a result or a listed item comes from.
+Recall_Build :: struct {
+	device:  Corpus_Device,
+	program: string,
+	level:   int, // index into corpus_levels
+}
+
+Recall_Miss :: struct {
+	addr:        u64,
+	name:        string,
+	block_only:  bool, // a block starts there; else unreached
+	lift_failed: bool, // unreached because discovery reached it but could not lift it
+}
+
+Recall_False_Entry :: struct {
+	addr:   u64,
+	bucket: Recall_Bucket,
+	// The truth function the entry is inside, else the nearest label at or below it;
+	// "" (and offset = addr) without one.
+	name:   string,
+	offset: u64,
+}
+
+Recall_Build_Result :: struct {
+	config:        Recall_Config,
+	build:         Recall_Build,
+	counts:        Recall_Counts,
+	misses:        []Recall_Miss,        // by address
+	false_entries: []Recall_False_Entry, // by address
+	indirect:      []Recall_Label,       // indirect-only functions, by address
+	failed:        []u64,                // addresses that could not be lifted, sorted
+}
+
+// Scores one discovery against one truth (decision 2.6). `functions`, `block_starts`
+// and `failed` (the addresses discovery could not lift) may come in any order. An
+// entry that failed to lift has no code: it is neither found nor scored for precision,
+// a truth function there is an unreached miss, and every failure is counted. The
+// result and its names are allocated in `allocator`, so it outlives the Binary and the
+// truth; config and build are left for the caller to fill.
+recall_score :: proc(truth: ^Recall_Truth, functions: []Found_Function, block_starts: []u64, failed: []u64, allocator := context.allocator) -> (r: Recall_Build_Result) {
+	failures := slice.clone(failed, allocator)
+	slice.sort(failures)
+	failures = failures[:len(slice.unique(failures))]
+	entries := make([dynamic]u64, 0, len(functions), context.temp_allocator)
+	for f in functions {
+		if _, bad := slice.binary_search(failures, f.entry); !bad do append(&entries, f.entry)
+	}
+	slice.sort(entries[:])
+	starts := slice.clone(block_starts, context.temp_allocator)
+	slice.sort(starts)
+
+	c := &r.counts
+	c.builds = 1
+	c.failed = len(failures)
+	r.failed = failures
+	misses := make([dynamic]Recall_Miss, allocator)
+	indirect := make([dynamic]Recall_Label, allocator)
+	for f in truth.functions {
+		_, found := slice.binary_search(entries[:], f.addr)
+		switch f.tier {
+		case .Function:
+			if !f.direct {
+				c.indirect += 1
+				append(&indirect, Recall_Label{f.addr, strings.clone(f.name, allocator)})
+				continue
+			}
+			c.functions += 1
+			if found {
+				c.found += 1
+				continue
+			}
+			_, block_only := slice.binary_search(starts, f.addr)
+			_, lift_failed := slice.binary_search(failures, f.addr)
+			if block_only do c.block_only += 1
+			else do c.unreached += 1
+			append(&misses, Recall_Miss{f.addr, strings.clone(f.name, allocator), block_only, lift_failed})
+		case .Runtime:
+			if f.called {
+				c.runtime_called += 1
+				if found do c.runtime_called_found += 1
+			} else {
+				c.runtime_other += 1
+				if found do c.runtime_other_found += 1
+			}
+		}
+	}
+
+	false_entries := make([dynamic]Recall_False_Entry, allocator)
+	for addr in slice.unique(entries[:]) {
+		bucket, name, offset := recall_bucket(truth, addr)
+		c.entries[bucket] += 1
+		if bucket in RECALL_FALSE_BUCKETS {
+			append(&false_entries, Recall_False_Entry{addr, bucket, strings.clone(name, allocator), offset})
+		}
+	}
+	r.misses = misses[:]
+	r.false_entries = false_entries[:]
+	r.indirect = indirect[:]
+	return r
+}
+
+// The bucket of an entry at `addr` and what names it: the truth function it is in,
+// else the nearest label at or below it.
+recall_bucket :: proc(truth: ^Recall_Truth, addr: u64) -> (bucket: Recall_Bucket, name: string, offset: u64) {
+	if i, ok := recall_truth_find(truth, addr); ok {
+		f := truth.functions[i]
+		return .Function if f.tier == .Function else .Runtime, f.name, 0
+	}
+	inside := -1
+	for f, i in truth.functions {
+		if recall_in_function(f, addr) {
+			inside = i
+			break
+		}
+	}
+	if inside >= 0 {
+		name, offset = truth.functions[inside].name, addr - truth.functions[inside].addr
+	} else {
+		n, _ := slice.binary_search_by(truth.labels, addr, proc(l: Recall_Label, addr: u64) -> slice.Ordering {
+			return slice.cmp(l.addr, addr)
+		})
+		// binary_search_by gives the insertion point when not found; step back to the
+		// label below, but keep an exact hit.
+		if n < len(truth.labels) && truth.labels[n].addr == addr {
+			name, offset = truth.labels[n].name, 0
+		} else if n > 0 {
+			name, offset = truth.labels[n - 1].name, addr - truth.labels[n - 1].addr
+		} else {
+			name, offset = "", addr
+		}
+	}
+	_, next_call := slice.binary_search(truth.next_calls, addr)
+	switch {
+	case addr == 0 || slice.contains(truth.entry_points, addr) || recall_is_vector_slot(truth, addr):
+		bucket = .Structural
+	case recall_in_trampolines(truth, addr):
+		bucket = .Trampoline
+	case next_call:
+		bucket = .Next_Call
+	case inside >= 0:
+		bucket = .Inside
+	case:
+		bucket = .Outside
+	}
+	return
+}
+
+recall_counts_add :: proc(sum: ^Recall_Counts, c: Recall_Counts) {
+	sum.builds += c.builds
+	sum.functions += c.functions
+	sum.indirect += c.indirect
+	sum.found += c.found
+	sum.block_only += c.block_only
+	sum.unreached += c.unreached
+	sum.runtime_called += c.runtime_called
+	sum.runtime_called_found += c.runtime_called_found
+	sum.runtime_other += c.runtime_other
+	sum.runtime_other_found += c.runtime_other_found
+	for n, b in c.entries do sum.entries[b] += n
+	sum.failed += c.failed
+}
+
+// The breakdown of decision 2.7: per configuration, per (configuration, device) and
+// per (configuration, device, level).
+Recall_Sums :: struct {
+	total:  [Recall_Config]Recall_Counts,
+	device: [Recall_Config][Corpus_Device]Recall_Counts,
+	level:  [Recall_Config][Corpus_Device][len(corpus_levels)]Recall_Counts,
+}
+
+recall_add :: proc(sums: ^Recall_Sums, r: Recall_Build_Result) {
+	recall_counts_add(&sums.total[r.config], r.counts)
+	recall_counts_add(&sums.device[r.config][r.build.device], r.counts)
+	recall_counts_add(&sums.level[r.config][r.build.device][r.build.level], r.counts)
+}
+
+// The 95% of the phase 1 exit, in integers so rounding cannot matter. An empty
+// denominator measured nothing and fails.
+recall_meets_threshold :: proc(c: Recall_Counts) -> bool {
+	return c.functions > 0 && c.found * 100 >= 95 * c.functions
+}
+
+recall_correct :: proc(c: Recall_Counts) -> int {
+	return c.entries[.Function] + c.entries[.Runtime]
+}
+
+recall_false :: proc(c: Recall_Counts) -> (n: int) {
+	for b in RECALL_FALSE_BUCKETS do n += c.entries[b]
+	return n
+}
+
+// "99.3%" to one decimal, rounded half up in integers; "n/a" for an empty denominator.
+recall_write_percent :: proc(sb: ^strings.Builder, num, den: int) {
+	if den == 0 {
+		strings.write_string(sb, "n/a")
+		return
+	}
+	permille := (num * 1000 + den / 2) / den
+	fmt.sbprintf(sb, "%d.%d%%", permille / 10, permille % 10)
+}
+
+// One totals line of decision 2.7, after "recall <label>: ".
+recall_write_counts :: proc(sb: ^strings.Builder, label: string, c: Recall_Counts) {
+	fmt.sbprintf(sb, "recall %s: %d builds, %d non-indirect functions (%d indirect-only left out), %d found (",
+		label, c.builds, c.functions, c.indirect, c.found)
+	recall_write_percent(sb, c.found, c.functions)
+	fmt.sbprintf(sb, "), %d as block only, %d unreached; runtime %d/%d called found; precision ",
+		c.block_only, c.unreached, c.runtime_called_found, c.runtime_called)
+	correct, wrong := recall_correct(c), recall_false(c)
+	recall_write_percent(sb, correct, correct + wrong)
+	fmt.sbprintf(sb, " (%d correct, %d false, %d structural); %d lift failures", correct, wrong, c.entries[.Structural], c.failed)
+}
+
+// "atmega328p evenodd-O2".
+recall_write_build :: proc(sb: ^strings.Builder, b: Recall_Build) {
+	fmt.sbprintf(sb, "%s %s-%s", corpus_device_names[b.device], b.program, corpus_levels[b.level])
+}
+
+recall_build_less :: proc(a, b: Recall_Build) -> bool {
+	if a.device != b.device do return a.device < b.device
+	if a.program != b.program do return a.program < b.program
+	return a.level < b.level
+}
+
+Recall_Listed_Miss :: struct {
+	build: Recall_Build,
+	miss:  Recall_Miss,
+}
+
+Recall_Listed_False :: struct {
+	build: Recall_Build,
+	entry: Recall_False_Entry,
+}
+
+// The misses of one configuration over all results, by device, program, level and
+// address, whatever order the results come in.
+recall_list_misses :: proc(results: []Recall_Build_Result, config: Recall_Config, allocator := context.allocator) -> []Recall_Listed_Miss {
+	out := make([dynamic]Recall_Listed_Miss, allocator)
+	for r in results {
+		if r.config != config do continue
+		for m in r.misses do append(&out, Recall_Listed_Miss{r.build, m})
+	}
+	slice.sort_by(out[:], proc(a, b: Recall_Listed_Miss) -> bool {
+		if a.build != b.build do return recall_build_less(a.build, b.build)
+		return a.miss.addr < b.miss.addr
+	})
+	return out[:]
+}
+
+// The false entries of one configuration, sorted like recall_list_misses.
+recall_list_false :: proc(results: []Recall_Build_Result, config: Recall_Config, allocator := context.allocator) -> []Recall_Listed_False {
+	out := make([dynamic]Recall_Listed_False, allocator)
+	for r in results {
+		if r.config != config do continue
+		for e in r.false_entries do append(&out, Recall_Listed_False{r.build, e})
+	}
+	slice.sort_by(out[:], proc(a, b: Recall_Listed_False) -> bool {
+		if a.build != b.build do return recall_build_less(a.build, b.build)
+		return a.entry.addr < b.entry.addr
+	})
+	return out[:]
+}
+
+RECALL_LOG_FALSE :: 5 // false entries shown in the log per configuration; the report has all
+
+// The log of decision 2.7, deterministic: per configuration the totals, each device
+// with its levels, the false entries per bucket with the first few, every miss and
+// every lift failure; then the indirect-only functions per build. Lines and their
+// text are allocated in `allocator`.
+recall_log_lines :: proc(sums: ^Recall_Sums, results: []Recall_Build_Result, allocator := context.allocator) -> []string {
+	lines := make([dynamic]string, allocator)
+	sb := strings.builder_make(context.temp_allocator)
+	emit :: proc(lines: ^[dynamic]string, sb: ^strings.Builder, allocator: mem.Allocator) {
+		append(lines, strings.clone(strings.to_string(sb^), allocator))
+		strings.builder_reset(sb)
+	}
+	sorted := slice.clone(results, context.temp_allocator)
+	slice.sort_by(sorted, proc(a, b: Recall_Build_Result) -> bool {return recall_build_less(a.build, b.build)})
+	for config in Recall_Config {
+		name := recall_config_names[config]
+		recall_write_counts(&sb, name, sums.total[config])
+		emit(&lines, &sb, allocator)
+		for dev in Corpus_Device {
+			if sums.device[config][dev].builds == 0 do continue
+			recall_write_counts(&sb, fmt.tprintf("%s %s", name, corpus_device_names[dev]), sums.device[config][dev])
+			emit(&lines, &sb, allocator)
+			for level, li in corpus_levels {
+				c := sums.level[config][dev][li]
+				if c.builds == 0 do continue
+				recall_write_counts(&sb, fmt.tprintf("%s %s %s", name, corpus_device_names[dev], level), c)
+				emit(&lines, &sb, allocator)
+			}
+		}
+
+		total := sums.total[config]
+		fmt.sbprintf(&sb, "recall %s false entries: %d", name, recall_false(total))
+		sep := " ("
+		for b in RECALL_FALSE_BUCKETS {
+			fmt.sbprintf(&sb, "%s%d %s", sep, total.entries[b], recall_bucket_names[b])
+			sep = ", "
+		}
+		strings.write_byte(&sb, ')')
+		falses := recall_list_false(results, config, context.temp_allocator)
+		for e, i in falses[:min(len(falses), RECALL_LOG_FALSE)] {
+			strings.write_string(&sb, "; first: " if i == 0 else ", ")
+			recall_write_build(&sb, e.build)
+			fmt.sbprintf(&sb, " 0x%x %s (%s+0x%x)", e.entry.addr, recall_bucket_names[e.entry.bucket], e.entry.name, e.entry.offset)
+		}
+		emit(&lines, &sb, allocator)
+
+		for m in recall_list_misses(results, config, context.temp_allocator) {
+			fmt.sbprintf(&sb, "recall %s miss: ", name)
+			recall_write_build(&sb, m.build)
+			kind := "block only" if m.miss.block_only else "unreached, lift failed" if m.miss.lift_failed else "unreached"
+			fmt.sbprintf(&sb, " 0x%x %s (%s)", m.miss.addr, m.miss.name, kind)
+			emit(&lines, &sb, allocator)
+		}
+		for r in sorted {
+			if r.config != config do continue
+			for addr in r.failed {
+				fmt.sbprintf(&sb, "recall %s lift failure: ", name)
+				recall_write_build(&sb, r.build)
+				fmt.sbprintf(&sb, " 0x%x", addr)
+				emit(&lines, &sb, allocator)
+			}
+		}
+	}
+
+	// The truth does not depend on the configuration: list it from the device
+	// configuration.
+	for r in sorted {
+		if r.config != Recall_Config.Device || len(r.indirect) == 0 do continue
+		strings.write_string(&sb, "recall indirect-only: ")
+		recall_write_build(&sb, r.build)
+		for l, i in r.indirect do fmt.sbprintf(&sb, "%s%s", ": " if i == 0 else ", ", l.name)
+		emit(&lines, &sb, allocator)
+	}
+	return lines[:]
 }

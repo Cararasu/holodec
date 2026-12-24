@@ -207,8 +207,9 @@ into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_en
 the file's entry points (note "entry point"), and `add_reset_vector` address 0 (note "reset
 vector"). `add_binary` calls the first
 two, symbols first, so the named fact wins a tie. Symbols seed discovery by default. The
-discovery-recall evaluation measures discovery against the symbols, so it must not call
-`add_symbols`; it keeps the other two instead of disabling all of `Binary_Metadata`. Entry
+discovery-recall evaluation (`discovery_recall_against_elf_symbols`, see "How the semantics
+are checked") measures discovery against the symbols, so it must not call `add_symbols`; it
+keeps the other two instead of disabling all of `Binary_Metadata`. Entry
 lists from a frontend become facts through `blocks.add_entry_facts` (the vector-table guess
 is `Heuristic`).
 
@@ -312,6 +313,46 @@ Against simavr 1.6 and avr-objdump (roadmap 1.2):
   `Zero_Target` and `Data_Dump`. PROGMEM data that objdump dumps instead of disassembling is
   checked by its bytes only. Lines we knowingly print differently would be listed there as
   expected mismatches (none today).
+
+Function discovery against the ELF symbols (phase 1 exit: at least 95% of the function
+entries found), without simavr:
+
+* `discovery_recall_against_elf_symbols` (`tests/recall_test.odin`, harness in
+  `tests/recall.odin`) scores every corpus build.
+  * Truth comes from the build's `.elf`, cross-checked against avr-nm's `.sym`
+    (`recall_truth_matches_corpus`). Scored: sized `STT_FUNC` symbols in code, one per
+    address, static ones included. Reported apart: sized global untyped symbols (avr-libc
+    and libgcc routines), split into called and not called. Zero-size symbols, local labels
+    and objects only name addresses.
+  * Only direct functions count. A function is direct when the objdump listing has a
+    `call`, `rcall`, `jmp` or `rjmp` to it from outside its own range, outside the
+    trampolines (`__trampolines_start/_end`), and from code that is itself direct (a fixed
+    point that starts from the code outside all functions). The others are listed as
+    indirect-only; the test pins them to fnptr's pointer targets.
+  * Discovery runs on the `.elf` without `facts.add_symbols`, otherwise seeded like
+    `session_setup` (entry points, reset vector, vector table; `recall_discover` is the
+    only call site). There are two configurations, `device` (as `-device=<mcu>`) and `elf`
+    (the core from `e_flags`, vector heuristic). Each must reach 95% over the corpus and
+    on every device, compared in integers. A miss is either reached as a block only (a
+    tail-call target) or unreached.
+  * Discovery lists an entry it cannot lift among its functions. Such an entry has no
+    code, so it counts as unreached, not found, and as no entry for precision. Every
+    reachable address that fails to lift is counted (`; N lift failures` on each totals
+    line) and listed, and there must be none in either configuration.
+  * Precision is reported, not required. Each entry is correct (a function or runtime
+    routine), structural (the entry point, 0, a real vector slot of the device) or false
+    (in the trampolines, the target of an `rcall .+0`, inside a function, outside).
+  * Under the device configuration the `.hex` must give the same entries, block starts and
+    lift failures as the `.elf` without symbols: leaving out `add_symbols` equals
+    stripping the file.
+  * Known limits: code inside a direct function counts as reached even in a jump-table
+    case, so a function called only from a case would count as a miss (none today; the
+    one runtime routine like that is `__mulhi3` in attiny85 `switch_dense-Os`). An ISR
+    reached only through its vector slot `jmp` would count as direct, but discovery makes
+    the slot the entry and the ISR a block (the corpus has no ISRs).
+  * Measured: 1326 of 1335 (99.3%) in both configurations; the misses are `is_odd` at
+    -O2/-O3/-Os, reached only by a tail call. Precision is 84.1% (`device`) and 78.7%
+    (`elf`, which takes atmega2560's trampoline stubs for vectors).
 
 The corpus is C sources only (`corpus/src`, `corpus/manifest.txt`). `corpus/build.sh` builds
 them at -O0/1/2/3/s for atmega328p, atmega2560 and attiny85 into `corpus/out/` (git-ignored).
