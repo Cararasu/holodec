@@ -104,7 +104,6 @@ session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binar
 			os.exit(1)
 		}
 	}
-
 }
 
 // With -save, writes the user facts, suppressions and disabled sources to the project file;

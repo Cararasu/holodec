@@ -336,8 +336,8 @@ Start only after phase 6 works for AVR.
   quadratic term that costs less than ~4x at 69020 instructions passes. A 60 s runner timeout
   fails the three perf tests on a hang (forced thread kill, which in rare cases, e.g. while a
   lock is held, may still not let the runner finish). Other tests have no timeout; the CI job
-  timeouts (20 min on `build-and-test`, 15 min on `lift-budget`) are the real backstop. That job
-  checks the 50 ms `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms
+  timeouts (20 min on `build-and-test`, 15 min on `lift-budget`) are the real backstop. The
+  `lift-budget` job checks the 50 ms `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms
   locally), so a much slower shared runner could fail it.
 - **AVR external memory (accepted):** generic profiles end RAM at 0xFFFF, and without a
   device RAM is 0x200-0xFFFF. External memory (XMEM/EBI) and the flash that AVRxt maps into

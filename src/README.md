@@ -202,9 +202,10 @@ would be stale the moment it finished. `retract_by_producer` clears a producer's
 before a rerun. Both are built and tested, but nothing produces facts until roadmap 2.2
 (proven `No_Return`).
 
-**Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`) into
-a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points` the file's entry points (note "entry
-point"), and `add_reset_vector` address 0 (note "reset vector"). `add_binary` calls the first
+**Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`)
+into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
+the file's entry points (note "entry point"), and `add_reset_vector` address 0 (note "reset
+vector"). `add_binary` calls the first
 two, symbols first, so the named fact wins a tie. Symbols seed discovery by default. The
 discovery-recall evaluation measures discovery against the symbols, so it must not call
 `add_symbols`; it keeps the other two instead of disabling all of `Binary_Metadata`. Entry
@@ -227,9 +228,10 @@ because a silent default would quietly change the analysis. `project_save` write
 
 **Command line.** `src/session.odin` builds the store in this order: project file, binary
 metadata, reset vector (only when the file gives no entry point and without
-`-no-default-entry`), vector-table heuristic, command-line flags. `-save` writes only after
-discovery found at least one entry, so a run that exits with "no entry points" changes no file. So saved suppressions
-apply to the recomputed facts, and flags replace saved user facts on the same key.
+`-no-default-entry`), vector-table heuristic, command-line flags. So saved suppressions
+apply to the recomputed facts, and flags replace saved user facts on the same key. `-save`
+writes only after discovery found at least one entry, so a run that exits with "no entry
+points" changes no file.
 `-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
 and `-noreturn=ADDR` add `User` facts with note "command line"; `-no-heuristic` disables the
 `Heuristic` source; `-facts` prints every key with its winner and the other facts;
