@@ -194,7 +194,7 @@ discovery_disabling_binary_metadata_removes_symbol_entries :: proc(t: ^testing.T
 	setup(&s)
 	defer teardown(&s)
 	add_entry(t, &s.fs, 0x100, .User)
-	append(&s.f.bin.symbols, loader.Symbol{name = "spare", space = avr.PMEM, addr = 0x108})
+	append(&s.f.bin.symbols, loader.Symbol{name = "spare", space = avr.PMEM, addr = 0x108, kind = .Function})
 	_, err := facts.add_binary(&s.fs, &s.f.bin, avr.PMEM)
 	testing.expect_value(t, err, facts.Error.None)
 

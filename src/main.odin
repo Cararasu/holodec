@@ -178,7 +178,7 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store,
 		}
 	}
 
-	// Symbols only label the output; they are not discovery entries (that comes as facts).
+	// Symbol names label the output; function symbols also seeded discovery as facts.
 	names := loader.symbol_names(bin, avr.PMEM)
 	defer delete(names)
 	if len(bin.symbols) > 0 {

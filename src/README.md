@@ -59,12 +59,14 @@ prints the options (see below).
   windows are dropped. In the output a block start with a symbol gets its name (one per
   address: `Function`, `Object`, `Other`, then sized, then global, then the earlier one in
   `.symtab`), and a header line counts how many function symbols discovery found as
-  entries. **Symbols do not seed discovery yet**; they become `Binary_Metadata`
-  facts with the fact store.
+  entries. Function symbols (`kind == .Function`) also seed discovery, as `Binary_Metadata`
+  `Function_Entry` facts with their name and size (see "Facts"); `Object` and `Other`
+  symbols only label the output.
 * Known limitation: ELFs linked without a vector table whose `e_entry` is 0 although data is
   there (`notes.elf`, `prime.elf` start with the PROGMEM table `__c.2224`) decode that data as
   code and stop at "could not lift 0x000a". holodec follows `e_entry` as given; the functions
-  are found once symbols seed discovery, or with `-entry=`.
+  themselves are found from their symbols (all 26 in `notes.elf`), and `-noentry=0` drops the
+  bogus seed.
 `holodec.exe` with no arguments prints the options: `-ir`, `-device=NAME`, `-no-isa-check`,
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-no-heuristic`, `-facts`,

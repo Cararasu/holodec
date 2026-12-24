@@ -907,8 +907,8 @@ code_symbols_become_named_entries :: proc(t: ^testing.T) {
 	// stored name that still points at them reads "Xib" (or freed memory), not "fib".
 	fib := strings.clone("fib")
 	buf := strings.clone("buf")
-	append(&bin.symbols, loader.Symbol{name = fib, space = avr.PMEM, addr = 0x28})
-	append(&bin.symbols, loader.Symbol{name = buf, space = avr.DMEM, addr = 0x100})
+	append(&bin.symbols, loader.Symbol{name = fib, space = avr.PMEM, addr = 0x28, kind = .Function})
+	append(&bin.symbols, loader.Symbol{name = buf, space = avr.DMEM, addr = 0x100, kind = .Object})
 	fs: facts.Store
 	facts.store_init(&fs)
 	defer facts.store_destroy(&fs)
@@ -935,9 +935,9 @@ code_symbols_become_named_entries :: proc(t: ^testing.T) {
 binary_entry_points_without_symbols_are_unnamed :: proc(t: ^testing.T) {
 	bin: loader.Binary
 	defer loader.binary_destroy(&bin)
-	append(&bin.symbols, loader.Symbol{name = "__vectors", space = avr.PMEM, addr = 0})
-	append(&bin.symbols, loader.Symbol{name = "main", space = avr.PMEM, addr = 0x100})
-	append(&bin.symbols, loader.Symbol{name = "fib", space = avr.PMEM, addr = 0x28})
+	append(&bin.symbols, loader.Symbol{name = "__vectors", space = avr.PMEM, addr = 0, kind = .Function})
+	append(&bin.symbols, loader.Symbol{name = "main", space = avr.PMEM, addr = 0x100, kind = .Function})
+	append(&bin.symbols, loader.Symbol{name = "fib", space = avr.PMEM, addr = 0x28, kind = .Function})
 	append(&bin.entry_points, 0x100)
 	fs: facts.Store
 	facts.store_init(&fs)
@@ -977,7 +977,7 @@ binary_reset_vector_entry :: proc(t: ^testing.T) {
 	// order (symbols, entry points, then the reset vector) makes the named one win.
 	bin: loader.Binary
 	defer loader.binary_destroy(&bin)
-	append(&bin.symbols, loader.Symbol{name = "__vectors", space = avr.PMEM, addr = 0})
+	append(&bin.symbols, loader.Symbol{name = "__vectors", space = avr.PMEM, addr = 0, kind = .Function})
 	append(&bin.entry_points, 0)
 	fs: facts.Store
 	facts.store_init(&fs)
@@ -1138,4 +1138,29 @@ cli_no_heuristic_disables_the_source :: proc(t: ^testing.T) {
 	testing.expect_value(t, facts.winner(&fs, entry_key(0)), meta)
 	// A source toggle, not a fact: nothing was added.
 	testing.expect_value(t, len(fs.facts), 2)
+}
+
+// Only function symbols seed discovery: an Object (PROGMEM table) or an untyped label in code
+// space gives no fact, and the function's size is kept.
+@(test)
+binary_symbols_only_functions_become_entries :: proc(t: ^testing.T) {
+	bin: loader.Binary
+	defer loader.binary_destroy(&bin)
+	append(&bin.symbols, loader.Symbol{name = "fib", space = avr.PMEM, addr = 0x28, size = 64, kind = .Function})
+	append(&bin.symbols, loader.Symbol{name = "__c.2224", space = avr.PMEM, addr = 0x68, size = 10, kind = .Object})
+	append(&bin.symbols, loader.Symbol{name = ".do_clear_bss_loop", space = avr.PMEM, addr = 0x20, kind = .Other})
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	n, err := facts.add_symbols(&fs, &bin, avr.PMEM)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 1)
+	expect_entry(t, &fs, 0x28, .Binary_Metadata, "symbol", "fib")
+	if ids := facts.facts_of(&fs, entry_key(0x28)); len(ids) == 1 {
+		f, _ := facts.get(&fs, ids[0])
+		testing.expect_value(t, f.value.(facts.Entry_Info).size, u64(64))
+	}
+	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0x68))), 0)
+	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0x20))), 0)
 }

@@ -87,8 +87,8 @@ matches `avr-objdump` for every corpus binary.
 ### 1.4 ELF loader
 - [x] Small ELF32 reader: program headers to segments, section headers, `.symtab`.
       (AVR ELFs map `.data` to 0x800000+; translate to `dmem` and the load address in flash.)
-      (Done: `.data` is in both; symbols label the output but do not seed discovery yet.)
-- [ ] Symbols become `Binary_Metadata` facts (function names and sizes). This is the ground
+      (Done: `.data` is in both.)
+- [x] Symbols become `Binary_Metadata` facts (function names and sizes). This is the ground
       truth for evaluating function discovery.
 - [ ] Optional: read DWARF just enough for function parameters/return types, as ground truth
       for phase 4. Keep it test-only; the decompiler itself must not depend on it.
@@ -357,9 +357,9 @@ Start only after phase 6 works for AVR.
 - **Coarse enumeration versions:** any change to a fact of one kind dirties every reader that
   enumerated that kind (today: all of discovery). Fine for whole-program artifacts; 2.2
   per-function artifacts should use point reads.
-- **ELF symbol filter pending:** `facts.add_symbols` converts every code-space symbol, because
-  `loader.Symbol` has no kind yet. Until the elf stream's `kind == .Function` filter is
-  integrated, PROGMEM data symbols become function entries.
+- **Only typed function symbols seed discovery:** `facts.add_symbols` skips `Object` and
+  untyped (`Other`) symbols, so local labels and PROGMEM tables are not entries. avr-libc's
+  assembler routines are untyped too; they are found only when something calls them.
 - **Odin `core:encoding/json` quirks:** the project parser works around an unchecked integer
   parse (wraps on overflow), the missing nesting depth limit and lax `\u` escape handling.
   Recheck these workarounds whenever the Odin version changes.

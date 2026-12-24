@@ -5,8 +5,10 @@ import "../loader"
 
 // Function entries claimed by the file format, all with source Binary_Metadata:
 // - every entry point (note "entry point", add_entry_points);
-// - every symbol in `code_space`, named (note "symbol", add_symbols). Symbols in other
-//   spaces are data and are ignored.
+// - every function symbol (ELF STT_FUNC) in `code_space`, named and sized (note "symbol",
+//   add_symbols). Symbols in other spaces are data and are ignored, and so are Object symbols
+//   (PROGMEM tables) and untyped labels (Other: loop labels such as .do_clear_bss_loop,
+//   avr-libc's assembler routines); called routines are found as call targets anyway.
 //
 // They are separate calls for the discovery-recall eval, which measures discovery against
 // the symbols: it must not call add_symbols, and keeps add_entry_points and add_reset_vector.
@@ -32,11 +34,8 @@ add_binary :: proc(fs: ^Store, bin: ^loader.Binary, code_space: arch.Space_Id) -
 
 add_symbols :: proc(fs: ^Store, bin: ^loader.Binary, code_space: arch.Space_Id) -> (n: int, err: Error) {
 	for sym in bin.symbols {
-		// Every code symbol for now. Once loader.Symbol has a kind and a size (elf stream),
-		// keep only kind == .Function here (PROGMEM data symbols are not entries) and pass
-		// size = sym.size in the Entry_Info.
-		if sym.space != code_space do continue
-		add(fs, make_key(.Function_Entry, code(sym.addr)), Entry_Info{is_entry = true, name = sym.name}, .Binary_Metadata, "symbol") or_return
+		if sym.space != code_space || sym.kind != .Function do continue
+		add(fs, make_key(.Function_Entry, code(sym.addr)), Entry_Info{is_entry = true, name = sym.name, size = sym.size}, .Binary_Metadata, "symbol") or_return
 		n += 1
 	}
 	return n, .None
