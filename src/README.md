@@ -500,6 +500,9 @@ save_err := session.save(s)  // to fw.hex.holodec.json
   "No entry points" is no error here; the caller decides what to do about it.
 * `save` writes the decisions whatever the results look like, to the file `open` was given or found.
   Device, overrides and options are not saved.
+* `write_listing` and `write_facts` append what the command line prints (the listing, and `-facts` with
+  its empty line in front) to a `strings.Builder` of the caller. Call `update` first, also after a
+  change of the facts: they print the results as they are.
 * Ownership: `open` returns a pointer, as a session holds pointers into itself. Everything in it
   belongs to it and uses the allocator given to `open`, except for the texts and lists inside facts:
   they are in the fact store's own arena, with pages from the system. `close` frees both. The caller
