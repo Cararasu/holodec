@@ -1,5 +1,3 @@
-// Package session is for programs built on holodec: what the command line does with a binary,
-// without printing or ending the process. So far it holds only the entry seeds.
 package session
 
 import "../avr"

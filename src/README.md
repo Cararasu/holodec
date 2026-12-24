@@ -14,7 +14,8 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
     functions  functions composed from blocks and facts: own CFG, calls,
              tail calls, shared code, call graph, proven no-return functions,
              entries guessed from tail calls
-    session  what programs built on holodec share: so far only the entry seeds
+    session  the library for programs built on holodec: open, change facts,
+             update, save
 L2+          signatures, SSA, AST: not written yet
 ```
 
@@ -468,6 +469,44 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
   missing there. A function whose entry cannot be lifted has no blocks, and the line says only that.
 * `.Not_Converged` prints a warning to stderr and the run goes on, exit code 0. `.Fact` is an
   internal error: exit code 1, before anything is printed or saved.
+
+## Session library
+
+Package `session` is what other programs link against: a binary with its facts and results in
+one value, without printing and without ending the process. The command line does not use it yet,
+except for `add_seeds`; it still has its own copy of the steps in `src/session.odin`.
+
+```odin
+s, err := session.open({binary_path = "fw.hex"})
+if err.kind != .None {
+	defer session.error_destroy(&err)
+	... // show err.text
+	return
+}
+defer session.close(s)
+session.set_fact(s, facts.make_key(.No_Return, facts.function(0x106)), facts.No_Return_Info{no_return = true})
+session.update(s)            // s.analysis, s.code and s.fs are up to date now
+save_err := session.save(s)  // to fw.hex.holodec.json
+```
+
+* `open` reads the state file (the project file) first, then the binary from its path or from bytes
+  in memory (also empty ones: only `binary = nil` reads the path), then picks the device and adds
+  the entry seeds. It does not analyse; before the first `update` the results are empty. A session
+  opened from bytes without any name has no state file.
+* Facts are changed with `set_fact`, `remove_fact`, `set_fact_enabled`, `set_source_enabled` and
+  `apply_flag` (a parsed command-line flag). They name a fact by key and source: ids last only
+  until the next change or update. The packages below may read a session, never change it.
+* Errors are values: `kind` for decisions, `text` for the user, plus the error of the layer below.
+  "No entry points" is no error here; the caller decides what to do about it.
+* `save` writes the decisions whatever the results look like, to the file `open` was given or found.
+  Device, overrides and options are not saved.
+* Ownership: `open` returns a pointer, as a session holds pointers into itself. Everything in it
+  belongs to it and uses the allocator given to `open`, except for the texts and lists inside facts:
+  they are in the fact store's own arena, with pages from the system. `close` frees both. The caller
+  keeps what it passed in, and frees error texts with `error_destroy`. The comment on `Session` says
+  how long pointers into it are valid. No proc leaves scratch in the caller's
+  `context.temp_allocator`.
+* One thread at a time per session; the caller locks. Several sessions are independent.
 
 ## How the semantics are checked
 

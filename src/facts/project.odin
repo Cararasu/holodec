@@ -315,12 +315,12 @@ project_from_json :: proc(fs: ^Store, data: []byte, a: ^arch.Architecture) -> Pr
 // "no project yet"; nothing changes in `fs` then either.
 project_load :: proc(fs: ^Store, path: string, a: ^arch.Architecture) -> Project_Error {
 	data, rerr := os.read_entire_file(path, context.allocator)
+	defer delete(data) // a read that fails halfway (a directory) returns memory, too
 	if rerr != nil {
 		kind := Project_Error_Kind.Read_Failed
 		if rerr == os.General_Error.Not_Exist do kind = .Not_Found
 		return {kind = kind, os_err = rerr}
 	}
-	defer delete(data)
 	return project_from_json(fs, data, a)
 }
 
