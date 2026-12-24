@@ -96,7 +96,7 @@ main :: proc() {
 	if no_default_entry do default_entry = nil
 	entries := blocks.initial_entries(&bin, default_entry)
 	defer delete(entries)
-	vectors := avr.vector_table_entries(&bin.memory)
+	vectors := avr.vector_table_entries(&bin.memory, &cfg)
 	defer delete(vectors)
 	append(&entries, ..vectors[:])
 	append(&entries, ..extra_entries[:])
