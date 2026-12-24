@@ -536,7 +536,7 @@ suppressions :: proc(fs: ^Store, allocator := context.allocator) -> []Suppressio
 
 // Writes one line explaining `key`: the winner and every other fact with its state, e.g.
 // "Function_Entry 0x0004: User says not an entry; overrides Heuristic entry (vector slot 2)".
-// Registers are named if `a` is given.
+// Registers are named if `a` is given. Discarded facts are left out, see is_discarded.
 explain :: proc(fs: ^Store, key: Key, sb: ^strings.Builder, a: ^arch.Architecture = nil) {
 	fmt.sbprint(sb, key.kind)
 	strings.write_byte(sb, ' ')
@@ -556,6 +556,7 @@ explain :: proc(fs: ^Store, key: Key, sb: ^strings.Builder, a: ^arch.Architectur
 	for id in ids {
 		if id == w do continue
 		f := fs.facts[id - 1]
+		if is_discarded(f) do continue
 		label: string
 		switch {
 		case f.state == .Retracted:
@@ -571,6 +572,12 @@ explain :: proc(fs: ^Store, key: Key, sb: ^strings.Builder, a: ^arch.Architectur
 		write_value(sb, f.value)
 		write_note(sb, f.note)
 	}
+}
+
+// Whether `f` is an answer that the analysis it came from has taken back. It tells what the analysis
+// tried on the way to its result, not why the result holds, so it is not shown to the user.
+is_discarded :: proc(f: Fact) -> bool {
+	return f.state == .Retracted && f.producer != 0
 }
 
 write_subject :: proc(sb: ^strings.Builder, s: Subject, a: ^arch.Architecture = nil) {

@@ -129,10 +129,18 @@ session_project_line :: proc(sess: ^Session) -> string {
 }
 
 // -facts: every key with its winner and the other facts with their states, sorted by key,
-// then the suppressions and disabled sources.
+// then the suppressions and disabled sources. Keys with nothing but discarded facts are left out.
 print_facts :: proc(sess: ^Session, a: ^arch.Architecture) {
 	fs := &sess.fs
-	keys := facts.keys(fs, context.temp_allocator)
+	keys := make([dynamic]facts.Key, context.temp_allocator)
+	for k in facts.keys(fs, context.temp_allocator) {
+		for id in facts.facts_of(fs, k) {
+			f, _ := facts.get(fs, id)
+			if facts.is_discarded(f) do continue
+			append(&keys, k)
+			break
+		}
+	}
 	fmt.println()
 	fmt.printfln("; facts: %d key%s", len(keys), len(keys) == 1 ? "" : "s")
 	sb := strings.builder_make(context.temp_allocator)

@@ -156,6 +156,19 @@ follow_jump :: proc(f: ^Function, fs: ^facts.Store, rs: ^facts.Read_Set, entries
 	return false
 }
 
+// The calls and tail calls of the instruction at `site`. The slice points into f.calls.
+calls_at :: proc(f: ^Function, site: u64) -> []Call {
+	lo, hi := 0, len(f.calls)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if f.calls[mid].site < site do lo = mid + 1
+		else do hi = mid
+	}
+	end := lo
+	for end < len(f.calls) && f.calls[end].site == site do end += 1
+	return f.calls[lo:end]
+}
+
 @(private = "file")
 call_less :: proc(a, b: Call) -> bool {
 	if a.site != b.site do return a.site < b.site

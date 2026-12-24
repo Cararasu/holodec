@@ -6,16 +6,19 @@ import "core:strings"
 import "avr"
 import "blocks"
 import "facts"
+import "functions"
 import "ir"
 import "loader"
 
 USAGE :: `usage: holodec <file> [options]
 
 Decodes an AVR image (Intel HEX or AVR ELF, detected by content), lifts every reachable
-instruction and prints basic blocks.
+instruction and prints basic blocks, with the functions they belong to.
 
 options:
   -ir           print the lifted IR under each instruction
+  -functions    print one line per function after the blocks: byte ranges (end exclusive),
+                calls, recursion and whether it returns
   -device=NAME  device or generic core (atmega328p, avr5, ...): memory layout, vectors, and
                 rejection of instructions the core lacks
   -no-isa-check lift instructions the device's core lacks
@@ -32,7 +35,8 @@ project file):
                   (an address that is called still becomes a function)
   -noreturn=ADDR  the function at ADDR never returns; also makes ADDR an entry, unless
                   -noentry says otherwise
-  -no-heuristic   ignore heuristic facts (vector-table guesses)
+  -no-heuristic   ignore heuristic facts (vector-table guesses, entries guessed from tail
+                  calls)
   -facts          print every fact with its source and state after the blocks
   -project=FILE   project file with saved facts (default: <file>.holodec.json,
                   read if it exists)
@@ -49,6 +53,7 @@ main :: proc() {
 
 	path := ""
 	show_ir := false
+	show_functions := false
 	device := ""
 	overrides: avr.Overrides
 	opts: Session_Options
@@ -57,6 +62,7 @@ main :: proc() {
 	for arg in os.args[1:] {
 		switch {
 		case arg == "-ir":    show_ir = true
+		case arg == "-functions": show_functions = true
 		case arg == "-pc3":   overrides.pc3 = true
 		case arg == "-rampz": overrides.rampz = true
 		case arg == "-eind":  overrides.eind = true
@@ -125,18 +131,36 @@ main :: proc() {
 	session_setup(&sess, &opts, &bin, path, fe.arch, &cfg)
 	defer session_destroy(&sess)
 
-	d := blocks.discover_facts(&store, &sess.fs)
-	defer blocks.discovery_destroy(&d)
+	// Discovery, functions, No_Return claims and guessed entries.
+	a: functions.Analysis
+	functions.analysis_init(&a, &sess.fs)
+	defer functions.analysis_destroy(&a)
+	if err := functions.update(&a, &store, &sess.fs); err.kind != .None {
+		sb := strings.builder_make(context.temp_allocator)
+		functions.write_update_error(&sb, err)
+		fmt.eprintln(strings.to_string(sb))
+		// .Not_Converged is only a warning, its results are valid. After .Fact there are none.
+		if err.kind == .Fact do os.exit(1)
+	}
 	// Refused before -save writes anything: a run that ends in this error must not leave a
 	// project file (e.g. -no-default-entry -no-heuristic -save) that makes every later run fail.
-	if len(d.functions) == 0 {
+	if len(a.discovery.functions) == 0 {
 		if opts.show_facts do print_facts(&sess, fe.arch) // shows which fact removed the entries
 		fmt.eprintln("no entry points; give -entry=ADDR")
 		os.exit(2)
 	}
 	session_save(&sess, &opts, fe.arch)
 
-	print_discovery(&bin, &store, &sess.fs, &d, show_ir, device_line, session_project_line(&sess))
+	// Symbol names label the output; function symbols also seeded discovery as facts.
+	names := loader.symbol_names(&bin, avr.PMEM)
+	defer delete(names)
+	print_discovery(&bin, &store, &sess.fs, &a, names, show_ir, device_line, session_project_line(&sess))
+	if show_functions {
+		sb := strings.builder_make(context.temp_allocator)
+		functions.write_functions(&sb, &a, &store, &sess.fs, names)
+		fmt.println()
+		fmt.print(strings.to_string(sb))
+	}
 	if opts.show_facts do print_facts(&sess, fe.arch)
 }
 
@@ -159,17 +183,21 @@ format_device_line :: proc(device: string, cfg: avr.Config, o: avr.Overrides) ->
 	return strings.to_string(sb)
 }
 
-print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store, d: ^blocks.Discovery, show_ir: bool, device_line: string, project_line := "") {
-	a := s.fe.arch
-	is_function := make(map[u64]string, context.temp_allocator) // addr -> entry reasons
+print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store, a: ^functions.Analysis, names: map[u64]string, show_ir: bool, device_line: string, project_line := "") {
+	d := &a.discovery
+	is_function := make(map[u64]string, context.temp_allocator) // addr -> entry reasons, no-return note
 	for f in d.functions {
 		reasons := strings.builder_make(context.temp_allocator)
 		blocks.write_entry_reasons(&reasons, fs, f)
+		functions.write_no_return_note(&reasons, fs, f.addr)
 		is_function[f.addr] = strings.to_string(reasons)
 	}
 
 	fmt.printfln("; %d blocks, %d function entries, %d instructions lifted", len(d.blocks), len(d.functions), len(s.instrs))
-	if device_line != "" do fmt.println(device_line)
+	if device_line != "" do fmt.println(device_line) // scripts expect it on line 2
+	sb := strings.builder_make(context.temp_allocator)
+	functions.write_summary(&sb, a, fs)
+	fmt.println(strings.to_string(sb))
 	for addr in d.failed do fmt.printfln("; could not lift 0x%04x: %s", addr, blocks.instr(s, s.by_addr[addr]).text)
 	if project_line != "" do fmt.println(project_line)
 	if bin.format == .Elf {
@@ -183,9 +211,6 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store,
 		}
 	}
 
-	// Symbol names label the output; function symbols also seeded discovery as facts.
-	names := loader.symbol_names(bin, avr.PMEM)
-	defer delete(names)
 	if len(bin.symbols) > 0 {
 		n_functions, n_found := 0, 0
 		for sym in bin.symbols {
@@ -200,7 +225,6 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store,
 		fmt.printfln("; overlapping instructions at 0x%04x (%d bytes) and 0x%04x", pair[0], outer.size, pair[1])
 	}
 
-	sb := strings.builder_make(context.temp_allocator)
 	for &blk in d.blocks {
 		fmt.println()
 		name, named := names[blk.start]
@@ -213,22 +237,26 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store,
 		} else if named {
 			fmt.printfln("%s:", name)
 		}
-		fmt.printfln("block_%04x:", blk.start)
+		strings.builder_reset(&sb)
+		functions.write_shared_by(&sb, a, blk.start)
+		fmt.printfln("block_%04x:%s", blk.start, strings.to_string(sb))
 		for idx in blk.instrs {
 			i := blocks.instr(s, idx)
 			fmt.printfln("  %04x  %s", i.addr, i.text)
 			if show_ir {
 				for op in blocks.instr_ops(s, idx) {
 					strings.builder_reset(&sb)
-					ir.write_op(&sb, a, op)
+					ir.write_op(&sb, s.fe.arch, op)
 					fmt.printfln("            %s", strings.to_string(sb))
 				}
 			}
 		}
 		strings.builder_reset(&sb)
+		site := blocks.instr(s, blk.instrs[len(blk.instrs) - 1]).addr
 		for e, n in blk.edges {
 			if n > 0 do strings.write_string(&sb, ", ")
 			fmt.sbprintf(&sb, "%v 0x%04x", e.kind, e.target)
+			if e.kind == .Jump do functions.write_tail_call_note(&sb, a, site, e.target)
 		}
 		if target, ok := blk.call.?; ok do fmt.sbprintf(&sb, "%scall 0x%04x", len(blk.edges) > 0 ? ", " : "", target)
 		for target in blk.call_targets do fmt.sbprintf(&sb, "%scall 0x%04x", strings.builder_len(sb) > 0 ? ", " : "", target)

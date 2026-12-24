@@ -12,8 +12,8 @@ L1  blocks   (addr) -> decoded instruction + flat lifted IR, cached;
 L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              rule, read sets, project file
     functions  functions composed from blocks and facts: own CFG, calls,
-             tail calls, shared code, call graph, proven no-return functions
-             (not used by holodec.exe yet)
+             tail calls, shared code, call graph, proven no-return functions,
+             entries guessed from tail calls
 L2+          signatures, SSA, AST: not written yet
 ```
 
@@ -24,7 +24,7 @@ odin build src -out:build/holodec.exe -vet -strict-style
 odin test tests -vet -strict-style
 
 build/holodec.exe workingdir/fibrec.hex -ir
-build/holodec.exe workingdir/fibrec.elf
+build/holodec.exe workingdir/fibrec.elf -functions
 ```
 
 `holodec.exe <file> [options]`: the file is Intel HEX or AVR ELF, told apart by content, not by
@@ -73,7 +73,7 @@ prints the options (see below).
   themselves are found from their symbols (all 26 in `notes.elf`), and `-noentry=0` drops the
   bogus seed.
 
-`holodec.exe` with no arguments prints the options: `-ir`, `-device=NAME`, `-no-isa-check`,
+`holodec.exe` with no arguments prints the options: `-ir`, `-functions`, `-device=NAME`, `-no-isa-check`,
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-no-heuristic`, `-facts`,
 `-project=FILE`, `-save`. User facts are read from `<file>.holodec.json` if it exists and
@@ -139,7 +139,8 @@ address (a constant call to its own next instruction does not count, see "Rules 
 The first part is printed only when the winning fact says the address is an entry: a winning
 "not an entry" (`-noentry`) removes the seed, also that of a `-noreturn`, so an address that is
 still called shows only `(Call_Target)`. A block whose computed call has targets from a
-`Call_Target` fact lists them on its edge line as `call 0x....`.
+`Call_Target` fact lists them on its edge line as `call 0x....`. What the output says about
+functions beyond that is described at the end of "Functions".
 
 ## Rules for layer 1
 
@@ -270,13 +271,16 @@ because a silent default would quietly change the analysis. `project_save` write
 **Command line.** `src/session.odin` builds the store in this order: project file, binary
 metadata, reset vector (`add_default_entry`, skipped with `-no-default-entry`), vector
 table, command-line flags. So saved suppressions
-apply to the recomputed facts, and flags replace saved user facts on the same key. `-save`
-writes only after discovery found at least one entry, so a run that exits with "no entry
-points" changes no file.
+apply to the recomputed facts, and flags replace saved user facts on the same key. Then `main`
+runs `functions.update`, which adds its own facts. `-save`
+writes only after that has found at least one entry, so a run that exits with "no entry
+points" changes no file. Facts of the analysis are never saved.
 `-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
 and `-noreturn=ADDR` (also makes the address an entry, unless `-noentry` is given for it) add
 `User` facts with note "command line"; `-no-heuristic` disables the
-`Heuristic` source; `-facts` prints every key with its winner and the other facts;
+`Heuristic` source, vector-table guesses and entries guessed from tail calls alike;
+`-facts` prints every key with its winner and the other facts, except those that an analysis
+added and took back itself (`facts.is_discarded`);
 `-project=FILE` names the project file (it must exist unless `-save` is given); `-save`
 writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
 is worse than retyping a flag. A saved `-noentry` or `-no-heuristic` is undone only by
@@ -416,6 +420,51 @@ imports it, and it never changes a lifted instruction.
   function that sets up a frame through SP (`out SPL, r28`) is missed; finding it needs the stack
   analysis of a later phase. An epilogue that restores nothing (only `ret`) still looks like a
   function.
+
+`holodec.exe` runs `update` once and prints discovery's blocks. The texts about functions come
+from `functions/print.odin`:
+
+```
+; 882 blocks, 199 function entries, 6902 instructions lifted
+; 199 functions (1 from a tail call), 130 do not return, 3 shared blocks, 1 recursive SCC
+
+function_4f90:    ; entry (Call_Target) (no return: Proven)
+block_4f90:
+  ...
+  4f96  jmp 0x5658
+  -> Jump 0x5658 (tail call)
+
+block_49d4:    ; shared by 0x49ae, 0x49ce
+
+; function 0x4f90: 1 block, 0x4f90-0x4f9a; tail calls 0x5658; does not return (Proven: no reachable return)
+; function 0x5658: 2 blocks, 0x5658-0x565c; does not return (Proven: no reachable return); guessed (tail call from 0x4f96)
+```
+
+* The functions line follows the first line, or the device line if there is one. "From a tail call"
+  counts the guessed entries; one that is also called or named by another fact is no guess and
+  does not count. "Do not return" counts the functions whose winning `No_Return` fact says so,
+  the user's included. "Shared blocks" are printed blocks that belong to several functions.
+  "Instructions lifted" on the first line can be more than what is printed: it includes addresses
+  that could not be lifted, and code that later turned out to be behind a call that does not
+  return.
+* `(no return: Proven)` on a label names the source of the winning fact. A winning "returns" gets
+  no note there; `-functions` and `-facts` show it.
+* `shared by` lists the entries of the owners, at most 8 and then only how many more there are
+  (all unused interrupt vectors can share one handler).
+* `(tail call)` marks a jump that is a tail call for every function the block belongs to. If the
+  block also belongs to the function that starts at the target, the jump is a loop there, and the
+  note is `(tail call except in 0x....)` with that function.
+* `-functions` prints one line per function after the blocks, sorted by entry, with the symbol's
+  name if there is one: its own blocks and byte ranges (end exclusive), the targets of its calls
+  and tail calls (sorted, each once), `recursive` if it calls itself or `recursive (with 0x....)` with
+  the other members of its SCC, what the winning `No_Return` fact says, and the note of the guess.
+  Lists are not shortened. More blocks can be printed for the same code than the line says, because
+  discovery also splits them where other functions jump in. `may continue in unknown code` marks a
+  function with an `unknown_exit`: an unresolved jump, or code that could not be lifted. Its blocks
+  and calls may be incomplete. A function whose entry cannot be lifted has no blocks, and the line
+  says only that.
+* `.Not_Converged` prints a warning to stderr and the run goes on, exit code 0. `.Fact` is an
+  internal error: exit code 1, before anything is printed or saved.
 
 ## How the semantics are checked
 

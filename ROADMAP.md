@@ -455,9 +455,10 @@ Start only after phase 6 works for AVR.
 - **Project file save:** `project_save` always writes `<path>.tmp`, so two concurrent `-save`
   runs on one project can clash. On POSIX the final rename replaces a read-only project file
   and drops its mode, and a symlinked project file becomes a regular file.
-- **Notes are printed verbatim** in the entry labels and in `-facts`, and so are entry names
-  in `-facts`. In a note from a project file a `)` makes the label ambiguous, and a newline
-  breaks the line it is printed on.
+- **Notes and names are printed verbatim:** notes in the entry labels, `-functions` and `-facts`,
+  entry names in `-facts`, and symbol names in the function and block labels and in
+  `-functions`. In a note from a project file a `)` makes the label ambiguous, and a newline in
+  a note or a name breaks the line it is printed on.
 - **Coarse enumeration versions:** any change to a fact of one kind dirties every reader that
   enumerated that kind (today: all of discovery). Fine for whole-program artifacts; 2.2
   per-function artifacts should use point reads.
