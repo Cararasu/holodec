@@ -292,6 +292,32 @@ lpm_and_word_ops :: proc(t: ^testing.T) {
 	expect_flags(t, &f, "CzNvS")
 }
 
+// lpm/elpm r30 or r31 with Z+: the manual leaves the result undefined. As in simavr 1.6
+// (Rd is written first, then the incremented Z), the pointer wins over the loaded byte.
+@(test)
+lpm_into_z_takes_the_incremented_pointer :: proc(t: ^testing.T) {
+	p, ok := avr.find_profile("atmega2560")
+	if !testing.expect(t, ok, "atmega2560 profile missing") do return
+	f: Fixture
+	// lpm r30, Z+ ; lpm r31, Z+ ; elpm r31, Z+
+	fixture_init(&f, {0x91E5, 0x91F5, 0x91F7}, avr.config_for(p))
+	defer fixture_destroy(&f)
+
+	set_r(&f, 30, 0x00); set_r(&f, 31, 0x01) // loads 0xE5 from 0x100
+	step(t, &f, BASE)
+	testing.expect_value(t, get_r(&f, 30) | get_r(&f, 31) << 8, 0x0101)
+
+	set_r(&f, 30, 0x03); set_r(&f, 31, 0x01) // loads 0x91 from 0x103
+	step(t, &f, BASE + 2)
+	testing.expect_value(t, get_r(&f, 30) | get_r(&f, 31) << 8, 0x0104)
+
+	ir.write_reg(&f.m, avr.RAMPZ, 0)
+	set_r(&f, 30, 0x05); set_r(&f, 31, 0x01) // loads 0x91 from 0x105
+	step(t, &f, BASE + 4)
+	testing.expect_value(t, get_r(&f, 30) | get_r(&f, 31) << 8, 0x0106)
+	testing.expect_value(t, ir.read_reg(&f.m, avr.RAMPZ), 0)
+}
+
 @(test)
 io_maps_to_sp_and_sreg :: proc(t: ^testing.T) {
 	f: Fixture

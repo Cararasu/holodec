@@ -18,8 +18,9 @@
 //     Accesses through pointers do not map.
 //   * RAMPD is not modelled: its address stays a plain data access.
 //   * Cases the manual calls undefined, where the destination is also the pointer
-//     being updated (`ld r26, X+` and the like, `lpm r30, Z+`, `lpm r31, Z+` and the
-//     same `elpm` forms), let the loaded value win over the pointer update.
+//     being updated: `ld r26, X+` and the like let the loaded value win over the
+//     pointer update; `lpm r30, Z+`, `lpm r31, Z+` and the same `elpm` forms let the
+//     incremented pointer win. Both as in simavr 1.6.
 package avr
 
 import "../arch"

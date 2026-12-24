@@ -338,14 +338,15 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 	case .Lpm, .Elpm:
 		p := pair(b, 30)
 		addr := inst.mnemonic == .Elpm ? ir.concat(b, p, ir.reg(RAMPZ, 8)) : ir.zext(b, p, CODE_BITS)
-		value := ir.load(b, PMEM, addr, 8)
+		// Rd before the pointer update: for r30/r31 with Z+, which the manual leaves
+		// undefined, the incremented pointer wins, as in simavr.
+		ir.write(b, R(d), ir.load(b, PMEM, addr, 8))
 		if inst.mode == .Post_Inc {
 			inc := ir.add(b, addr, ir.imm(1, CODE_BITS))
 			ir.write(b, R(30), ir.extract(b, inc, 0, 8))
 			ir.write(b, R(31), ir.extract(b, inc, 8, 8))
 			if inst.mnemonic == .Elpm do ir.write(b, ir.reg(RAMPZ, 8), ir.extract(b, inc, 16, 8))
 		}
-		ir.write(b, R(d), value)
 	case .Push:
 		ir.store(b, DMEM, SP_OP(), R(r))
 		ir.write(b, SP_OP(), ir.sub(b, SP_OP(), ir.imm(1, 16)))

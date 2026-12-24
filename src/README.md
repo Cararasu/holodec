@@ -359,14 +359,14 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
   RAMPD is not modelled;
 * the core check is off without a known device (no `-device`, no ELF core), so then every
   decodable instruction is lifted;
-* `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins".
-  So do `lpm r30, Z+`, `lpm r31, Z+` and the same `elpm` forms, where simavr 1.6 lets the
-  incremented pointer win.
+* `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins";
+  `lpm r30, Z+`, `lpm r31, Z+` and the same `elpm` forms use "incremented pointer wins".
+  Both follow simavr 1.6, so the differential test checks them, but not the hardware.
 
-The differential test against simavr (`tests/oracle_step_test.odin`) lists the choices where
-simavr differs (pointer accesses to registers, `lpm`/`elpm` Z+ into r30/r31) as
-`Modelling_Choice` entries in `tests/oracle_allow.odin`. `ld r26, X+` and the similar ld/st
-cases have no entry, by design: simavr also lets the loaded value win, so the two agree.
+The differential test against simavr (`tests/oracle_step_test.odin`) lists the choice where
+simavr differs (pointer accesses to registers) as a `Modelling_Choice` entry in
+`tests/oracle_allow.odin`. The undefined ld/st and lpm/elpm cases have no entry, by design:
+the lifter does what simavr does, so the two agree.
 
 ## Known bugs
 

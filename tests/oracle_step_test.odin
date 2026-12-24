@@ -156,8 +156,7 @@ oracle_allow_apply :: proc(g: ^Oracle_Gen, run: Oracle_Allow_Run, s: ^Oracle_Sta
 //     agreement cannot cover them all): the case came up and simavr and the IR
 //     agreed, so the entry is stale (a fixed bug) or wrong. Most predicates are
 //     written so that every state they apply to diverges while the explained
-//     difference exists; the lpm ones are not, since the loaded byte can equal the
-//     pointer byte by chance, so a small run may meet only such states;
+//     difference exists, but chance agreement can still cover a small run;
 //   * if it never applied, only in the default run (N at least the default, the
 //     exit criterion, and the default seed), which is the one CI and the commits are
 //     checked with. Another seed or a smaller N may simply not hit a rare case, so
@@ -792,52 +791,6 @@ oracle_diff_finds_and_explains_differences :: proc(t: ^testing.T) {
 	for part in ([]string{"mismatch add r0, r0 (0x0C00) on atmega328p, seed 1, state ", "\n  r5 ", "\n  flag H ", "\n  write 0x0200 ", "\n  state ", "sleeping",
 		"\n  replay: {\"op\":\"init\",\"mcu\":\"atmega328p\"}\n  replay: {\"op\":\"step\",", "}\n  replay: {\"op\":\"flush\"}"}) {
 		testing.expectf(t, strings.contains(text, part), "the report lacks %q:\n%s", part, text)
-	}
-
-	// lpm r30/r31, Z+: a difference in Rd alone, with the IR holding the loaded byte
-	// and simavr the incremented pointer's byte, is the documented choice. Any other
-	// value on either side, or one more difference, is not.
-	for w0 in ([]u16{0x91E5, 0x91F5}) {
-		d := 30 if w0 == 0x91E5 else 31
-		ei := entry_index("lpm/elpm r30, Z+" if d == 30 else "lpm/elpm r31, Z+")
-		if !testing.expectf(t, ei >= 0, "no allow-list entry for lpm r%d, Z+", d) do return
-		s, found = state_of(&g, w0)
-		if !testing.expectf(t, found, "%04x has no state", w0) do return
-		z := int(s.cpu.regs[30]) | int(s.cpu.regs[31]) << 8
-		pointer := u8(z + 1) if d == 30 else u8((z + 1) >> 8)
-		// A loaded byte unlike the pointer byte, so the two models must differ.
-		for &w in s.windows[:s.n_windows] {
-			if w.space == avr.PMEM && w.addr == z do w.bytes[0] = ~pointer
-		}
-		res = oracle_ir_step(&runner, &g, &s, alloc)
-		if !testing.expectf(t, res.lifted && res.err == .None, "%04x runs through the IR", w0) do return
-		if !testing.expectf(t, res.resp.regs[d] == ~pointer, "%04x: the IR loaded %02x, want %02x", w0, res.resp.regs[d], ~pointer) do return
-		o = res.resp
-		o.run_state = "running"
-		apply :: proc(g: ^Oracle_Gen, s: ^Oracle_State, o: ^Oracle_Step_Response, res: ^Oracle_Ir_Result, diffs: ^[dynamic]Oracle_Diff, use: []Oracle_Allow_Use) -> int {
-			clear(diffs)
-			oracle_diff_state(g, s, o, res, diffs)
-			return oracle_allow_apply(g, .Random_States, s, diffs[:], use)
-		}
-		use[ei] = {}
-		o.regs[d] = pointer
-		testing.expectf(t, apply(&g, &s, &o, &res, &diffs, use) == 0, "%04x: the pointer byte in simavr is explained", w0)
-		testing.expect_value(t, use[ei], Oracle_Allow_Use{applied = 1, used = 1})
-		// A wrong oracle value is not absorbed.
-		o.regs[d] = pointer ~ 0x80
-		testing.expectf(t, apply(&g, &s, &o, &res, &diffs, use) == 1, "%04x: a wrong simavr value is explained", w0)
-		// Nor is a wrong IR value (a byte other than the loaded one).
-		o.regs[d] = pointer
-		res.resp.regs[d] ~= 0x01
-		testing.expectf(t, apply(&g, &s, &o, &res, &diffs, use) == 1, "%04x: a wrong IR value is explained", w0)
-		res.resp.regs[d] ~= 0x01
-		// One more difference elsewhere stays.
-		o.regs[29] ~= 0x01
-		testing.expectf(t, apply(&g, &s, &o, &res, &diffs, use) == 1, "%04x: r29 is explained", w0)
-		// Applied without a difference: counted, not used.
-		o.regs = res.resp.regs
-		testing.expectf(t, apply(&g, &s, &o, &res, &diffs, use) == 0, "%04x: no difference left", w0)
-		testing.expect_value(t, use[ei], Oracle_Allow_Use{applied = 5, used = 2})
 	}
 
 	// A taken cpse over adiw r24, 0x0C: simavr's PC 4 bytes past the instruction, the

@@ -6,7 +6,7 @@ earlier ones.
 
 Status as of 2026-12-24: phase 0 done; phase 1 partly (ELF loader, device profiles, perf
 budget, simavr oracle and objdump cross-check) and most of 2.1 (fact store) done; layers 0
-and 1 work for classic AVR (`src/`, 181 tests passing).
+and 1 work for classic AVR (`src/`, 182 tests passing).
 
 ---
 

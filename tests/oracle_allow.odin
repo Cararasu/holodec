@@ -69,28 +69,6 @@ oracle_allow_list := [?]Oracle_Allow_Entry {
 			"JMP and CALL are 32-bit.",
 	},
 	{
-		name      = "lpm/elpm r30, Z+",
-		mnemonics = {.Lpm, .Elpm},
-		match     = oracle_allow_lpm_post_inc_into_r30,
-		ignore    = {.R30},
-		check     = oracle_allow_lpm_byte_vs_pointer,
-		kind      = .Modelling_Choice,
-		readme    = "lpm r30, Z+",
-		reason    = "Undefined in the manual (LPM, ELPM: \"the result of these combinations is undefined\"). The " +
-			"lifter lets the loaded byte win, as for ld r26, X+; simavr 1.6 writes Rd first and then the " +
-			"incremented Z, so the pointer wins there.",
-	},
-	{
-		name      = "lpm/elpm r31, Z+",
-		mnemonics = {.Lpm, .Elpm},
-		match     = oracle_allow_lpm_post_inc_into_r31,
-		ignore    = {.R31},
-		check     = oracle_allow_lpm_byte_vs_pointer,
-		kind      = .Modelling_Choice,
-		readme    = "lpm r31, Z+",
-		reason    = "As lpm/elpm r30, Z+, for the high byte of Z.",
-	},
-	{
 		name      = "pointer access to a register address",
 		mnemonics = {.Ld, .Ldd, .St, .Std},
 		match     = oracle_allow_pointer_hits_register,
@@ -116,29 +94,6 @@ oracle_allow_skip_over_adiw_sbiw_c_to_f :: proc(g: ^Oracle_Gen, s: ^Oracle_State
 oracle_allow_skip_moves_4_bytes :: proc(g: ^Oracle_Gen, s: ^Oracle_State, d: Oracle_Diff) -> bool {
 	after := s.cpu.pc + int(s.inst.size)
 	return d.field == .Pc && d.oracle == after + 4 && d.ir == after + 2
-}
-
-// The IR's r30/r31 is the byte loaded from flash (loaded value wins), simavr's the
-// byte of the incremented pointer (pointer wins).
-oracle_allow_lpm_byte_vs_pointer :: proc(g: ^Oracle_Gen, s: ^Oracle_State, d: Oracle_Diff) -> bool {
-	a := int(s.cpu.regs[30]) | int(s.cpu.regs[31]) << 8
-	if s.inst.mnemonic == .Elpm do a |= int(s.cpu.rampz) << 16
-	loaded, found := oracle_window_byte(s, avr.PMEM, a)
-	if !found do return false
-	inc := a + 1
-	#partial switch d.field {
-	case .R30: return d.ir == int(loaded) && d.oracle == inc & 0xFF
-	case .R31: return d.ir == int(loaded) && d.oracle == inc >> 8 & 0xFF
-	}
-	return false
-}
-
-oracle_allow_lpm_post_inc_into_r30 :: proc(g: ^Oracle_Gen, s: ^Oracle_State) -> bool {
-	return s.inst.mode == .Post_Inc && s.inst.d == 30
-}
-
-oracle_allow_lpm_post_inc_into_r31 :: proc(g: ^Oracle_Gen, s: ^Oracle_State) -> bool {
-	return s.inst.mode == .Post_Inc && s.inst.d == 31
 }
 
 // Whether a cpse/sbrc/sbrs/sbic/sbis skips, from the state before the step (the
