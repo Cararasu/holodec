@@ -1,6 +1,8 @@
 package blocks
 
+import "core:fmt"
 import "core:slice"
+import "core:strings"
 import "../facts"
 import "../ir"
 
@@ -109,6 +111,20 @@ Function_Start :: struct {
 	addr:        u64,
 	fact:        facts.Fact_Id, // the Function_Entry fact that seeded it; 0 if only called
 	call_target: bool,          // target of a reachable call: constant, or from a Call_Target fact
+}
+
+// Writes why `f` is a function, each reason as " (...)": the source of its Function_Entry
+// fact with the fact's note, then "Call_Target" if a reachable call reaches it. The note
+// tells apart entries of one source (reset vector, ELF entry point, symbol). Examples:
+// " (Binary_Metadata: reset vector)", " (User: command line) (Call_Target)", " (Call_Target)".
+// Writes nothing for a seed without a fact (discover_entries).
+write_entry_reasons :: proc(sb: ^strings.Builder, fs: ^facts.Store, f: Function_Start) {
+	if fact, ok := facts.get(fs, f.fact); ok {
+		fmt.sbprintf(sb, " (%v", fact.source)
+		if fact.note != "" do fmt.sbprintf(sb, ": %s", fact.note)
+		strings.write_byte(sb, ')')
+	}
+	if f.call_target do strings.write_string(sb, " (Call_Target)")
 }
 
 Discovery :: struct {

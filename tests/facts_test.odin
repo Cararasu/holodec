@@ -1003,12 +1003,18 @@ entries_map_to_fact_sources :: proc(t: ^testing.T) {
 	defer facts.store_destroy(&fs)
 
 	entries := []blocks.Entry{{0, .Binary_Entry}, {4, .Heuristic}, {0x28, .User}}
-	err := blocks.add_entry_facts(&fs, entries)
+	err := blocks.add_entry_facts(&fs, entries, "test list")
 	testing.expect_value(t, err, blocks.Entry_Error{})
-	expect_entry(t, &fs, 0, .Binary_Metadata, "binary entry")
-	expect_entry(t, &fs, 4, .Heuristic, "heuristic entry")
-	expect_entry(t, &fs, 0x28, .User, "user entry")
+	expect_entry(t, &fs, 0, .Binary_Metadata, "test list")
+	expect_entry(t, &fs, 4, .Heuristic, "test list")
+	expect_entry(t, &fs, 0x28, .User, "test list")
 	testing.expect_value(t, len(fs.facts), 3)
+
+	// Without a note the facts have none: the source alone says where they come from.
+	err = blocks.add_entry_facts(&fs, []blocks.Entry{{8, .Heuristic}})
+	testing.expect_value(t, err, blocks.Entry_Error{})
+	expect_entry(t, &fs, 8, .Heuristic, "")
+	testing.expect_value(t, len(fs.facts), 4)
 
 	// Call_Target is a discovery result, not a source. The valid entry before it must not be
 	// added either: the store stays exactly as it was.
@@ -1017,7 +1023,7 @@ entries_map_to_fact_sources :: proc(t: ^testing.T) {
 	err = blocks.add_entry_facts(&fs, bad)
 	testing.expect_value(t, err.kind, blocks.Entry_Error_Kind.Call_Target)
 	testing.expect_value(t, err.index, 1)
-	testing.expect_value(t, len(fs.facts), 3)
+	testing.expect_value(t, len(fs.facts), 4)
 	testing.expect_value(t, fs.generation, generation)
 	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0x40))), 0)
 }
@@ -1041,9 +1047,9 @@ entries_at_one_address :: proc(t: ^testing.T) {
 		testing.expect_value(t, first.state, facts.Fact_State.Retracted)
 		testing.expect_value(t, facts.winner(&fs, entry_key(0x60)), ids[1])
 	}
-	expect_entry(t, &fs, 0x60, .User, "user entry")
-	expect_entry(t, &fs, 0x70, .User, "user entry")
-	expect_entry(t, &fs, 0x80, .User, "user entry")
+	expect_entry(t, &fs, 0x60, .User, "")
+	expect_entry(t, &fs, 0x70, .User, "")
+	expect_entry(t, &fs, 0x80, .User, "")
 	// The heuristic losers stay visible and active.
 	for addr in ([]u64{0x70, 0x80}) {
 		ids = facts.facts_of(&fs, entry_key(addr))

@@ -154,24 +154,14 @@ format_device_line :: proc(device: string, cfg: avr.Config, o: avr.Overrides) ->
 	return strings.to_string(sb)
 }
 
-// The label printed after "; entry". Integration decision: these are the Entry_Source
-// names the output used before facts existed, kept so existing output stays unchanged;
-// whether to print facts.Source names instead is decided at the merge.
-entry_label :: proc(fs: ^facts.Store, f: blocks.Function_Start) -> string {
-	fact, ok := facts.get(fs, f.fact)
-	if !ok do return "Call_Target"
-	#partial switch fact.source {
-	case .Binary_Metadata: return "Binary_Entry"
-	case .Heuristic:       return "Heuristic"
-	case .User:            return "User"
-	}
-	return fmt.tprint(fact.source)
-}
-
 print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store, d: ^blocks.Discovery, show_ir: bool, device_line: string, project_line := "") {
 	a := s.fe.arch
-	is_function := make(map[u64]string, context.temp_allocator)
-	for f in d.functions do is_function[f.addr] = entry_label(fs, f)
+	is_function := make(map[u64]string, context.temp_allocator) // addr -> entry reasons
+	for f in d.functions {
+		reasons := strings.builder_make(context.temp_allocator)
+		blocks.write_entry_reasons(&reasons, fs, f)
+		is_function[f.addr] = strings.to_string(reasons)
+	}
 
 	fmt.printfln("; %d blocks, %d function entries, %d instructions lifted", len(d.blocks), len(d.functions), len(s.instrs))
 	if device_line != "" do fmt.println(device_line)
@@ -209,11 +199,11 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store,
 	for &blk in d.blocks {
 		fmt.println()
 		name, named := names[blk.start]
-		if src, ok := is_function[blk.start]; ok {
+		if reasons, ok := is_function[blk.start]; ok {
 			if named {
-				fmt.printfln("%s:    ; function entry 0x%04x (%s)", name, blk.start, src)
+				fmt.printfln("%s:    ; function entry 0x%04x%s", name, blk.start, reasons)
 			} else {
-				fmt.printfln("function_%04x:    ; entry (%s)", blk.start, src)
+				fmt.printfln("function_%04x:    ; entry%s", blk.start, reasons)
 			}
 		} else if named {
 			fmt.printfln("%s:", name)
@@ -236,6 +226,7 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store,
 			fmt.sbprintf(&sb, "%v 0x%04x", e.kind, e.target)
 		}
 		if target, ok := blk.call.?; ok do fmt.sbprintf(&sb, "%scall 0x%04x", len(blk.edges) > 0 ? ", " : "", target)
+		for target in blk.call_targets do fmt.sbprintf(&sb, "%scall 0x%04x", strings.builder_len(sb) > 0 ? ", " : "", target)
 		if blk.is_return do strings.write_string(&sb, "return")
 		if blk.indirect do strings.write_string(&sb, " (indirect target unresolved)")
 		if blk.lift_failed do strings.write_string(&sb, " (runs into unliftable code)")

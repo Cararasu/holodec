@@ -1,5 +1,6 @@
 package tests
 
+import "core:strings"
 import "core:testing"
 import "../src/avr"
 import "../src/blocks"
@@ -253,6 +254,51 @@ discovery_entry_and_call_target_both_recorded :: proc(t: ^testing.T) {
 	testing.expect(t, root_ok)
 	testing.expect_value(t, root.fact, m)
 	testing.expect(t, !root.call_target)
+}
+
+// The "; entry" label of the CLI output: the fact's source and note, and Call_Target.
+@(test)
+discovery_entry_reasons_name_source_note_and_call :: proc(t: ^testing.T) {
+	s: Setup
+	setup(&s)
+	defer teardown(&s)
+	entry := facts.Entry_Info{is_entry = true}
+	_, err1 := facts.add(&s.fs, facts.make_key(.Function_Entry, facts.code(0x100)), entry, .Binary_Metadata, "reset vector")
+	_, err2 := facts.add(&s.fs, facts.make_key(.Function_Entry, facts.code(0x106)), entry, .User, "command line")
+	testing.expect(t, err1 == .None && err2 == .None)
+	add_entry(t, &s.fs, 0x108, .Heuristic) // no note
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	reasons :: proc(sb: ^strings.Builder, fs: ^facts.Store, d: ^blocks.Discovery, addr: u64) -> string {
+		strings.builder_reset(sb)
+		for f in d.functions do if f.addr == addr do blocks.write_entry_reasons(sb, fs, f)
+		return strings.to_string(sb^)
+	}
+	d := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&d)
+	testing.expect_value(t, reasons(&sb, &s.fs, &d, 0x100), " (Binary_Metadata: reset vector)")
+	testing.expect_value(t, reasons(&sb, &s.fs, &d, 0x106), " (User: command line) (Call_Target)")
+	testing.expect_value(t, reasons(&sb, &s.fs, &d, 0x108), " (Heuristic)")
+
+	// Without its fact, 0x106 is a function only because it is called. A seed from
+	// discover_entries carries no fact and gets no reason.
+	facts.set_source_enabled(&s.fs, .User, false)
+	only_called := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&only_called)
+	testing.expect_value(t, reasons(&sb, &s.fs, &only_called, 0x106), " (Call_Target)")
+	// A winning "not an entry" fact is no reason either: it only removes the seed, and a
+	// called address still becomes a function.
+	facts.set_source_enabled(&s.fs, .User, true)
+	_, err3 := facts.add(&s.fs, facts.make_key(.Function_Entry, facts.code(0x106)), facts.Entry_Info{is_entry = false}, .User, "not a function")
+	testing.expect(t, err3 == .None)
+	not_entry := blocks.discover(&s.f.store, &s.fs)
+	defer blocks.discovery_destroy(&not_entry)
+	testing.expect_value(t, reasons(&sb, &s.fs, &not_entry, 0x106), " (Call_Target)")
+	old := blocks.discover(&s.f.store, []blocks.Entry{{0x108, .Heuristic}})
+	defer blocks.discovery_destroy(&old)
+	testing.expect_value(t, len(old.functions), 1)
+	testing.expect_value(t, reasons(&sb, &s.fs, &old, 0x108), "")
 }
 
 @(test)

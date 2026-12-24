@@ -19,21 +19,22 @@ Entry_Error :: struct {
 // refused, and all entries are checked before the first is added, so a refused list leaves
 // the store unchanged. Facts are added in list order: for Binary_Metadata and Heuristic the
 // first entry at an address wins the tie, a second User entry retracts the first (add keeps
-// one user fact per key). All values are "is an entry", so the order changes only the notes.
-add_entry_facts :: proc(fs: ^facts.Store, entries: []Entry) -> Entry_Error {
+// one user fact per key). Every fact is "is an entry" with the same `note`, so the order
+// changes only which fact id wins. `note` should say where the entries come from (e.g.
+// "vector table"); the source is already in the fact, so there is no default note.
+add_entry_facts :: proc(fs: ^facts.Store, entries: []Entry, note := "") -> Entry_Error {
 	for e, i in entries {
 		if e.source == .Call_Target do return {kind = .Call_Target, index = i}
 	}
 	for e, i in entries {
 		source: facts.Source
-		note: string
 		switch e.source {
 		case .Binary_Entry:
-			source, note = .Binary_Metadata, "binary entry"
+			source = .Binary_Metadata
 		case .Heuristic:
-			source, note = .Heuristic, "heuristic entry"
+			source = .Heuristic
 		case .User:
-			source, note = .User, "user entry"
+			source = .User
 		case .Call_Target:
 			unreachable()
 		}

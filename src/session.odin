@@ -93,7 +93,7 @@ session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binar
 	}
 	vectors := avr.vector_table_entries(&bin.memory, cfg)
 	defer delete(vectors)
-	if eerr := blocks.add_entry_facts(fs, vectors[:]); eerr.kind != .None {
+	if eerr := blocks.add_entry_facts(fs, vectors[:], "vector table"); eerr.kind != .None {
 		fmt.eprintfln("cannot add entry 0x%04x as a fact: %v %v", vectors[eerr.index].addr, eerr.kind, eerr.fact)
 		os.exit(1)
 	}

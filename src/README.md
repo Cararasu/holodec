@@ -120,6 +120,12 @@ on avr31, every XMEGA class (xmega2 and xmega3 included) has every core feature,
 allowed on xmega3, and `elpm`/`eijmp`/`eicall` are allowed on atmega32u4 because its header
 defines RAMPZ and EIND.
 
+The output says why each function is one, e.g.
+`function_0000:    ; entry (Binary_Metadata: reset vector) (Call_Target)`: the source and note
+of the winning `Function_Entry` fact, then `(Call_Target)` if a reachable call reaches the
+address. Either part can be missing. A block whose computed call has targets from a
+`Call_Target` fact lists them on its edge line as `call 0x....`.
+
 ## Rules for layer 1
 
 * Lifting an instruction depends only on its bytes, its address and the frontend config.
