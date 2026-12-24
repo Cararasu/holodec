@@ -79,3 +79,71 @@ objdump_parse_hex :: proc(s: string) -> (v: u64, ok: bool) {
 	if !strings.has_prefix(s, "0x") || len(s) == 2 do return 0, false
 	return strconv.parse_u64_of_base(s[2:], 16)
 }
+
+Lst_Branch_Mnemonic :: enum u8 {
+	Call,
+	Rcall,
+	Jmp,
+	Rjmp,
+}
+
+// A direct call or jump in a listing: the instruction at `at` goes to `target`.
+Lst_Branch :: struct {
+	at:       u64,
+	mnemonic: Lst_Branch_Mnemonic,
+	target:   u64,
+}
+
+// The direct calls and jumps of a listing, in listing order: call/jmp with their
+// absolute operand (objdump prints the target 0 as `0`), rcall/rjmp at addr+2+N
+// modulo `flash` (avr-ld's __TEXT_REGION_LENGTH__, as in the objdump test).
+// Conditional branches stay inside a function, so they are not returned. Data dump
+// lines are skipped. A line that does not parse, or a branch whose operand does
+// not, fails the whole listing (ok false, `line` its number, `branches` nil): a
+// dropped branch would make its target look indirect-only.
+lst_direct_branches :: proc(text: string, flash: u64, allocator := context.allocator) -> (branches: []Lst_Branch, line: int, ok: bool) {
+	if flash == 0 do return nil, 0, false
+	out := make([dynamic]Lst_Branch, allocator)
+	rest := text
+	line_no := 0
+	for raw in strings.split_lines_iterator(&rest) {
+		line_no += 1
+		l, kind := objdump_parse_line(raw, line_no)
+		switch kind {
+		case .Skip, .Label:
+			continue
+		case .Bad:
+			delete(out)
+			return nil, line_no, false
+		case .Line:
+		}
+		if l.data do continue
+		fields := strings.fields(l.code, context.temp_allocator)
+		b := Lst_Branch{at = l.addr}
+		relative := false
+		switch fields[0] {
+		case "call":  b.mnemonic = .Call
+		case "jmp":   b.mnemonic = .Jmp
+		case "rcall": b.mnemonic, relative = .Rcall, true
+		case "rjmp":  b.mnemonic, relative = .Rjmp, true
+		case:         continue
+		}
+		target_ok := len(fields) == 2
+		if target_ok && relative {
+			operand := fields[1]
+			n: i64
+			target_ok = strings.has_prefix(operand, ".+") || strings.has_prefix(operand, ".-")
+			if target_ok do n, target_ok = strconv.parse_i64_of_base(operand[1:], 10)
+			b.target = u64((i64(l.addr) + 2 + n) %% i64(flash))
+		} else if target_ok {
+			if fields[1] == "0" do b.target = 0
+			else do b.target, target_ok = objdump_parse_hex(fields[1])
+		}
+		if !target_ok {
+			delete(out)
+			return nil, line_no, false
+		}
+		append(&out, b)
+	}
+	return out[:], 0, true
+}
