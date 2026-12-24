@@ -4,7 +4,8 @@ Working plan for the Odin rewrite. It builds on what the thesis taught: accuracy
 assumptions must be explicit and revocable, and later layers must be able to feed facts back to
 earlier ones.
 
-Status as of 2026-12-21: phase 0 done; layers 0 and 1 work for classic AVR (`src/`, 19 tests
+Status as of 2026-12-24: phase 0 done; phase 1 partly (ELF loader, device profiles, perf
+budget) and 2.1 (fact store) done; layers 0 and 1 work for classic AVR (`src/`, 154 tests
 passing).
 
 ---
@@ -39,7 +40,7 @@ These apply to every phase. A feature that breaks one of them is not done.
 - [x] Replace the old `README.md` with a short description of the new design; link
       `src/README.md` and this roadmap.
 - [x] CI: GitHub Actions running `odin build src -vet -strict-style` and `odin test tests` on
-      Windows and Linux. Pin the Odin nightly version used. (Pinned to release `dev-2026-03`.)
+      Windows and Linux. Pin the Odin nightly version used. (Pinned to release `dev-2026-10`; was `dev-2026-03` until 2026-12-24.)
 - [x] `ols.json` for the Odin language server in VS Code.
 
 **Exit:** CI is green on a clean checkout. (Done: first run green on ubuntu-latest and

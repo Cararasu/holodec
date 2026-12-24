@@ -28,7 +28,7 @@ code layout and how the semantics are tested, and [`ROADMAP.md`](ROADMAP.md) for
 
 ## Build
 
-Requires Odin `dev-2026-03` or a compatible nightly.
+Requires Odin `dev-2026-10` or a compatible nightly.
 
 ```
 odin build src -out:build/holodec.exe -vet -strict-style
