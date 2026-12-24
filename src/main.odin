@@ -16,9 +16,12 @@ instruction and prints basic blocks.
 
 options:
   -ir           print the lifted IR under each instruction
-  -pc3          3-byte return addresses (devices with more than 128 KiB flash)
-  -rampz        device has RAMPZ (I/O 0x3B)
-  -eind         device has EIND (I/O 0x3C)
+  -device=NAME  device or generic core (atmega328p, avr5, ...): memory layout, vectors, and
+                rejection of instructions the core lacks
+  -no-isa-check lift instructions the device's core lacks
+  -pc3          override: 3-byte return addresses (devices with more than 128 KiB flash)
+  -rampz        override: device has RAMPZ (I/O 0x3B)
+  -eind         override: device has EIND (I/O 0x3C)
   -entry=ADDR   add a function entry (byte address, hex with 0x or decimal); repeatable
   -no-default-entry  do not assume an entry at 0 when the file gives none
 `
@@ -32,17 +35,25 @@ main :: proc() {
 	path := ""
 	show_ir := false
 	no_default_entry := false
-	cfg := avr.DEFAULT_CONFIG
+	device := ""
+	overrides: avr.Overrides
 	extra_entries := make([dynamic]blocks.Entry)
 	defer delete(extra_entries)
 
 	for arg in os.args[1:] {
 		switch {
 		case arg == "-ir":    show_ir = true
-		case arg == "-pc3":   cfg.profile.pc_bytes = 3
-		case arg == "-rampz": avr.config_add_rampz(&cfg)
-		case arg == "-eind":  avr.config_add_eind(&cfg)
+		case arg == "-pc3":   overrides.pc3 = true
+		case arg == "-rampz": overrides.rampz = true
+		case arg == "-eind":  overrides.eind = true
+		case arg == "-no-isa-check": overrides.no_isa_check = true
 		case arg == "-no-default-entry": no_default_entry = true
+		case strings.has_prefix(arg, "-device="):
+			device = arg[len("-device="):]
+			if device == "" {
+				fmt.eprintln("missing name in -device=")
+				os.exit(2)
+			}
 		case strings.has_prefix(arg, "-entry="):
 			v, ok := strconv.parse_u64_maybe_prefixed(arg[len("-entry="):])
 			if !ok {
@@ -86,6 +97,14 @@ main :: proc() {
 		os.exit(1)
 	}
 
+	// nil: a HEX file says nothing about the core. With ELF input, pass bin.elf.flags only
+	// for an ELF and nil for HEX: a plain u32 converts silently to Maybe(u32), and a zero
+	// would warn on every HEX file.
+	cfg, note, cfg_ok := avr.resolve_config(device, nil, overrides)
+	if note != "" do fmt.eprintln(note)
+	if !cfg_ok do os.exit(2)
+	device_line := format_device_line(device, cfg, overrides)
+
 	fe := avr.make_frontend(&cfg, &bin.memory)
 	store: blocks.Store
 	blocks.store_init(&store, &fe)
@@ -108,15 +127,35 @@ main :: proc() {
 	d := blocks.discover(&store, entries[:])
 	defer blocks.discovery_destroy(&d)
 
-	print_discovery(&bin, &store, &d, show_ir)
+	print_discovery(&bin, &store, &d, show_ir, device_line)
 }
 
-print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, d: ^blocks.Discovery, show_ir: bool) {
+// "; device NAME (CORE, from -device; overrides -pc3 ...)", or "" without device data, so
+// the default output stays as it was.
+format_device_line :: proc(device: string, cfg: avr.Config, o: avr.Overrides) -> string {
+	if device == "" && cfg.profile.core == .Unknown do return ""
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb, "; device %s (%s, from %s", cfg.profile.name, avr.core_name(cfg.profile.core), "-device" if device != "" else "ELF")
+	sep := "; overrides"
+	switches := [?]struct {set: bool, name: string}{
+		{o.pc3, "-pc3"}, {o.rampz, "-rampz"}, {o.eind, "-eind"}, {o.no_isa_check, "-no-isa-check"},
+	}
+	for sw in switches {
+		if !sw.set do continue
+		fmt.sbprintf(&sb, "%s %s", sep, sw.name)
+		sep = ""
+	}
+	strings.write_byte(&sb, ')')
+	return strings.to_string(sb)
+}
+
+print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, d: ^blocks.Discovery, show_ir: bool, device_line: string) {
 	a := s.fe.arch
 	is_function := make(map[u64]blocks.Entry_Source, context.temp_allocator)
 	for f in d.functions do is_function[f.addr] = f.source
 
 	fmt.printfln("; %d blocks, %d function entries, %d instructions lifted", len(d.blocks), len(d.functions), len(s.instrs))
+	if device_line != "" do fmt.println(device_line)
 	for addr in d.failed do fmt.printfln("; could not lift 0x%04x: %s", addr, blocks.instr(s, s.by_addr[addr]).text)
 	if bin.format == .Elf {
 		fmt.printfln("; ELF e_machine %d, e_flags 0x%x", bin.elf.machine, bin.elf.flags)
