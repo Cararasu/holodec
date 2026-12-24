@@ -529,6 +529,126 @@ recall_aggregates_two_builds :: proc(t: ^testing.T) {
 	for i in 0 ..< min(len(lines), len(want)) do testing.expect_value(t, lines[i], want[i])
 }
 
+// The Markdown report of two builds in both configurations, given out of order, and
+// the report of nothing.
+@(test)
+recall_report_golden :: proc(t: ^testing.T) {
+	a, b := Recall_Build{.Atmega328p, "a", 0}, Recall_Build{.Attiny85, "b", 2}
+	indirect := []Recall_Label{{0x90, "h"}, {0x94, "op_add"}}
+	results := [?]Recall_Build_Result {
+		{
+			config = .Elf,
+			build = b,
+			counts = {builds = 1, functions = 3, indirect = 1, found = 2, block_only = 1, entries = #partial {.Function = 2, .Trampoline = 1, .Inside = 1}},
+			misses = []Recall_Miss{{addr = 0x50, name = "g", block_only = true}},
+			false_entries = []Recall_False_Entry{{0x40, .Trampoline, "__trampolines_start", 0}, {0x22, .Inside, "__divmodhi4", 4}},
+			indirect = indirect,
+		},
+		{
+			config = .Device,
+			build = a,
+			counts = {builds = 1, functions = 3, found = 2, unreached = 1, runtime_called = 1, runtime_called_found = 1, runtime_other = 2, runtime_other_found = 1,
+				entries = #partial {.Function = 2, .Runtime = 2, .Structural = 5}, failed = 1},
+			misses = []Recall_Miss{{addr = 0x70, name = "k", lift_failed = true}},
+			failed = []u64{0x70},
+		},
+		{
+			config = .Device,
+			build = b,
+			counts = {builds = 1, functions = 3, indirect = 1, found = 2, block_only = 1, entries = #partial {.Function = 2, .Next_Call = 1}},
+			misses = []Recall_Miss{{addr = 0x50, name = "g", block_only = true}},
+			false_entries = []Recall_False_Entry{{0x62, .Next_Call, "g", 0x12}},
+			indirect = indirect,
+		},
+		{
+			config = .Elf,
+			build = a,
+			counts = {builds = 1, functions = 3, found = 3, entries = #partial {.Function = 3, .Structural = 5, .Outside = 1}},
+			false_entries = []Recall_False_Entry{{0x302, .Outside, "", 0x302}},
+		},
+	}
+	sums: Recall_Sums
+	for r in results do recall_add(&sums, r)
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	recall_write_report(&sb, &sums, results[:])
+	want := "# Function-entry recall\n\n" +
+		"Discovery without symbol seeds, scored against the ELF function symbols of the corpus (`tests/recall_test.odin`). Recall counts the non-indirect functions; precision leaves out the structural entries (the entry point, 0, the real vector slots).\n" +
+		"\n## Totals\n\n" +
+		"| configuration | scope | builds | non-indirect functions | found | recall | block only | unreached | indirect-only | runtime called found | runtime not called found | precision | correct | false | structural | lift failures |\n" +
+		"|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n" +
+		"| device | all | 2 | 6 | 4 | 66.7% | 1 | 1 | 1 | 1/1 | 1/2 | 85.7% | 6 | 1 | 5 | 1 |\n" +
+		"| device | atmega328p | 1 | 3 | 2 | 66.7% | 0 | 1 | 0 | 1/1 | 1/2 | 100.0% | 4 | 0 | 5 | 1 |\n" +
+		"| device | attiny85 | 1 | 3 | 2 | 66.7% | 1 | 0 | 1 | 0/0 | 0/0 | 66.7% | 2 | 1 | 0 | 0 |\n" +
+		"| elf | all | 2 | 6 | 5 | 83.3% | 1 | 0 | 1 | 0/0 | 0/0 | 62.5% | 5 | 3 | 5 | 0 |\n" +
+		"| elf | atmega328p | 1 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0/0 | 0/0 | 75.0% | 3 | 1 | 5 | 0 |\n" +
+		"| elf | attiny85 | 1 | 3 | 2 | 66.7% | 1 | 0 | 1 | 0/0 | 0/0 | 50.0% | 2 | 2 | 0 | 0 |\n" +
+		"\n## Recall by device and level: device\n\n" +
+		"| device | O0 | O1 | O2 | O3 | Os |\n" +
+		"|---|---:|---:|---:|---:|---:|\n" +
+		"| atmega328p | 2/3 (66.7%) | | | | |\n" +
+		"| attiny85 | | | 2/3 (66.7%) | | |\n" +
+		"\n## Recall by device and level: elf\n\n" +
+		"| device | O0 | O1 | O2 | O3 | Os |\n" +
+		"|---|---:|---:|---:|---:|---:|\n" +
+		"| atmega328p | 3/3 (100.0%) | | | | |\n" +
+		"| attiny85 | | | 2/3 (66.7%) | | |\n" +
+		"\n## False entries by bucket\n\n" +
+		"| configuration | trampoline | call to next instruction | inside a function | outside | total |\n" +
+		"|---|---:|---:|---:|---:|---:|\n" +
+		"| device | 0 | 1 | 0 | 0 | 1 |\n" +
+		"| elf | 1 | 0 | 1 | 1 | 3 |\n" +
+		"\n## Misses\n\n" +
+		"| configuration | build | address | function | kind |\n" +
+		"|---|---|---:|---|---|\n" +
+		"| device | atmega328p a-O0 | 0x70 | `k` | unreached, lift failed |\n" +
+		"| device | attiny85 b-O2 | 0x50 | `g` | block only |\n" +
+		"| elf | attiny85 b-O2 | 0x50 | `g` | block only |\n" +
+		"\n## Lift failures\n\n" +
+		"| configuration | build | address |\n" +
+		"|---|---|---:|\n" +
+		"| device | atmega328p a-O0 | 0x70 |\n" +
+		"\n## Indirect-only functions\n\n" +
+		"| build | functions |\n" +
+		"|---|---|\n" +
+		"| attiny85 b-O2 | `h`, `op_add` |\n" +
+		"\n## False entries\n\n" +
+		"| configuration | build | address | bucket | at |\n" +
+		"|---|---|---:|---|---|\n" +
+		"| device | attiny85 b-O2 | 0x62 | call to next instruction | `g+0x12` |\n" +
+		"| elf | atmega328p a-O0 | 0x302 | outside | - |\n" +
+		"| elf | attiny85 b-O2 | 0x22 | inside a function | `__divmodhi4+0x4` |\n" +
+		"| elf | attiny85 b-O2 | 0x40 | trampoline | `__trampolines_start` |\n"
+	recall_report_expect(t, strings.to_string(sb), want)
+
+	// Nothing measured: n/a instead of a division by zero, and every list says so.
+	strings.builder_reset(&sb)
+	empty: Recall_Sums
+	recall_write_report(&sb, &empty, nil)
+	got := strings.to_string(sb)
+	testing.expectf(t, strings.contains(got, "| device | all | 0 | 0 | 0 | n/a | 0 | 0 | 0 | 0/0 | 0/0 | n/a | 0 | 0 | 0 | 0 |\n| elf | all |"), "%s", got)
+	testing.expectf(t, strings.contains(got, "## Recall by device and level: device\n\n| device | O0 | O1 | O2 | O3 | Os |\n|---|---:|---:|---:|---:|---:|\n\n"), "%s", got)
+	sections := [?]string{"Misses", "Lift failures", "Indirect-only functions", "False entries"}
+	for section in sections {
+		testing.expectf(t, strings.contains(got, fmt.tprintf("\n## %s\n\nNone.\n", section)), "%s: %s", section, got)
+	}
+	free_all(context.temp_allocator)
+}
+
+// Line by line, so a failure names the first differing line.
+@(private = "file")
+recall_report_expect :: proc(t: ^testing.T, got, want: string) {
+	got_lines := strings.split(got, "\n", context.temp_allocator)
+	want_lines := strings.split(want, "\n", context.temp_allocator)
+	for i in 0 ..< min(len(got_lines), len(want_lines)) {
+		if got_lines[i] != want_lines[i] {
+			testing.expectf(t, false, "report line %d:\n got %q\nwant %q", i + 1, got_lines[i], want_lines[i])
+			return
+		}
+	}
+	testing.expectf(t, len(got_lines) == len(want_lines), "report has %d lines, want %d", len(got_lines), len(want_lines))
+}
+
 // The 95% threshold is exact in integers, and an empty denominator fails.
 @(test)
 recall_threshold_at_exactly_95_percent :: proc(t: ^testing.T) {
@@ -737,6 +857,16 @@ discovery_recall_against_elf_symbols :: proc(t: ^testing.T) {
 
 	for line in recall_log_lines(&sums, results[:]) do log.info(line)
 	log.infof("recall: .hex matches .elf without symbols in %d builds", hex_same)
+	// Before the thresholds, so a failing run still leaves the report (CI uploads it).
+	// The directory must exist: the test creates none.
+	if path, found := os.lookup_env(RECALL_REPORT_ENV, context.allocator); found && path != "" {
+		sb := strings.builder_make()
+		recall_write_report(&sb, &sums, results[:])
+		werr := os.write_entire_file(path, strings.to_string(sb))
+		if testing.expectf(t, werr == nil, "%s=%s: cannot write the recall report: %v", RECALL_REPORT_ENV, path, werr) {
+			log.infof("recall: report written to %s", path)
+		}
+	}
 	testing.expectf(t, hex_same == builds, ".hex and .elf without symbols differ in %d of %d builds", builds - hex_same, builds)
 	for config in Recall_Config {
 		name := recall_config_names[config]

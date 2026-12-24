@@ -121,7 +121,15 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build
-          HOLODEC_ORACLE=build/oracle/avr_oracle odin test tests -vet -strict-style 2>&1 | tee build/oracle-tests.txt
+          HOLODEC_ORACLE=build/oracle/avr_oracle HOLODEC_RECALL_REPORT=build/recall.md odin test tests -vet -strict-style 2>&1 | tee build/oracle-tests.txt
+
+      # The Markdown report of the discovery-recall evaluation
+      # (tests/recall_test.odin), also when a test failed.
+      - name: Recall report to the summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f build/recall.md ]]; then cat build/recall.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       # The oracle and corpus tests pass when they skip; make sure they ran.
       - name: Check the oracle tests ran
@@ -136,4 +144,5 @@ jobs:
           path: |
             build/oracle-tests.txt
             build/oracle/stderr.log
+            build/recall.md
           if-no-files-found: ignore

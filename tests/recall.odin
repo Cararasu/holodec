@@ -700,3 +700,142 @@ recall_log_lines :: proc(sums: ^Recall_Sums, results: []Recall_Build_Result, all
 	}
 	return lines[:]
 }
+
+// The environment variable that names the Markdown report of the corpus eval.
+RECALL_REPORT_ENV :: "HOLODEC_RECALL_REPORT"
+
+// The Markdown report of decision 2.7: the totals of each configuration and its
+// devices, a device x level recall table per configuration, the false entries per
+// bucket, then every miss, lift failure, indirect-only function and false entry.
+// Everything is sorted, so equal sums and results give equal text whatever order
+// the results come in.
+recall_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: []Recall_Build_Result) {
+	sorted := slice.clone(results, context.temp_allocator)
+	slice.sort_by(sorted, proc(a, b: Recall_Build_Result) -> bool {return recall_build_less(a.build, b.build)})
+
+	strings.write_string(sb, "# Function-entry recall\n\n")
+	strings.write_string(sb, "Discovery without symbol seeds, scored against the ELF function symbols of the corpus ")
+	strings.write_string(sb, "(`tests/recall_test.odin`). Recall counts the non-indirect functions; precision leaves out ")
+	strings.write_string(sb, "the structural entries (the entry point, 0, the real vector slots).\n")
+
+	strings.write_string(sb, "\n## Totals\n\n")
+	strings.write_string(sb, "| configuration | scope | builds | non-indirect functions | found | recall | block only | unreached | indirect-only | runtime called found | runtime not called found | precision | correct | false | structural | lift failures |\n")
+	strings.write_string(sb, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	for config in Recall_Config {
+		recall_report_totals_row(sb, recall_config_names[config], "all", sums.total[config])
+		for dev in Corpus_Device {
+			c := sums.device[config][dev]
+			if c.builds > 0 do recall_report_totals_row(sb, recall_config_names[config], corpus_device_names[dev], c)
+		}
+	}
+
+	for config in Recall_Config {
+		fmt.sbprintf(sb, "\n## Recall by device and level: %s\n\n| device |", recall_config_names[config])
+		for level in corpus_levels do fmt.sbprintf(sb, " %s |", level)
+		strings.write_string(sb, "\n|---|")
+		for _ in corpus_levels do strings.write_string(sb, "---:|")
+		strings.write_byte(sb, '\n')
+		for dev in Corpus_Device {
+			if sums.device[config][dev].builds == 0 do continue
+			fmt.sbprintf(sb, "| %s |", corpus_device_names[dev])
+			for c in sums.level[config][dev] {
+				if c.builds > 0 {
+					fmt.sbprintf(sb, " %d/%d (", c.found, c.functions)
+					recall_write_percent(sb, c.found, c.functions)
+					strings.write_string(sb, ") |")
+				} else {
+					strings.write_string(sb, " |")
+				}
+			}
+			strings.write_byte(sb, '\n')
+		}
+	}
+
+	strings.write_string(sb, "\n## False entries by bucket\n\n| configuration |")
+	for b in RECALL_FALSE_BUCKETS do fmt.sbprintf(sb, " %s |", recall_bucket_names[b])
+	strings.write_string(sb, " total |\n|---|")
+	for _ in RECALL_FALSE_BUCKETS do strings.write_string(sb, "---:|")
+	strings.write_string(sb, "---:|\n")
+	for config in Recall_Config {
+		c := sums.total[config]
+		fmt.sbprintf(sb, "| %s |", recall_config_names[config])
+		for b in RECALL_FALSE_BUCKETS do fmt.sbprintf(sb, " %d |", c.entries[b])
+		fmt.sbprintf(sb, " %d |\n", recall_false(c))
+	}
+
+	strings.write_string(sb, "\n## Misses\n\n")
+	n_misses := 0
+	for config in Recall_Config {
+		for m in recall_list_misses(results, config, context.temp_allocator) {
+			if n_misses == 0 do strings.write_string(sb, "| configuration | build | address | function | kind |\n|---|---|---:|---|---|\n")
+			n_misses += 1
+			fmt.sbprintf(sb, "| %s | ", recall_config_names[config])
+			recall_write_build(sb, m.build)
+			kind := "block only" if m.miss.block_only else "unreached, lift failed" if m.miss.lift_failed else "unreached"
+			fmt.sbprintf(sb, " | 0x%x | `%s` | %s |\n", m.miss.addr, m.miss.name, kind)
+		}
+	}
+	if n_misses == 0 do strings.write_string(sb, "None.\n")
+
+	strings.write_string(sb, "\n## Lift failures\n\n")
+	n_failed := 0
+	for config in Recall_Config {
+		for r in sorted {
+			if r.config != config do continue
+			for addr in r.failed {
+				if n_failed == 0 do strings.write_string(sb, "| configuration | build | address |\n|---|---|---:|\n")
+				n_failed += 1
+				fmt.sbprintf(sb, "| %s | ", recall_config_names[config])
+				recall_write_build(sb, r.build)
+				fmt.sbprintf(sb, " | 0x%x |\n", addr)
+			}
+		}
+	}
+	if n_failed == 0 do strings.write_string(sb, "None.\n")
+
+	// The truth does not depend on the configuration: list it from the device one,
+	// as the log does.
+	strings.write_string(sb, "\n## Indirect-only functions\n\n")
+	n_indirect := 0
+	for r in sorted {
+		if r.config != Recall_Config.Device || len(r.indirect) == 0 do continue
+		if n_indirect == 0 do strings.write_string(sb, "| build | functions |\n|---|---|\n")
+		n_indirect += 1
+		strings.write_string(sb, "| ")
+		recall_write_build(sb, r.build)
+		for l, i in r.indirect do fmt.sbprintf(sb, "%s`%s`", " | " if i == 0 else ", ", l.name)
+		strings.write_string(sb, " |\n")
+	}
+	if n_indirect == 0 do strings.write_string(sb, "None.\n")
+
+	strings.write_string(sb, "\n## False entries\n\n")
+	n_false := 0
+	for config in Recall_Config {
+		for e in recall_list_false(results, config, context.temp_allocator) {
+			if n_false == 0 do strings.write_string(sb, "| configuration | build | address | bucket | at |\n|---|---|---:|---|---|\n")
+			n_false += 1
+			fmt.sbprintf(sb, "| %s | ", recall_config_names[config])
+			recall_write_build(sb, e.build)
+			fmt.sbprintf(sb, " | 0x%x | %s | ", e.entry.addr, recall_bucket_names[e.entry.bucket])
+			switch {
+			case e.entry.name == "": strings.write_string(sb, "-")
+			case e.entry.offset == 0: fmt.sbprintf(sb, "`%s`", e.entry.name)
+			case: fmt.sbprintf(sb, "`%s+0x%x`", e.entry.name, e.entry.offset)
+			}
+			strings.write_string(sb, " |\n")
+		}
+	}
+	if n_false == 0 do strings.write_string(sb, "None.\n")
+}
+
+// One row of the report's totals table.
+@(private = "file")
+recall_report_totals_row :: proc(sb: ^strings.Builder, config, scope: string, c: Recall_Counts) {
+	fmt.sbprintf(sb, "| %s | %s | %d | %d | %d | ", config, scope, c.builds, c.functions, c.found)
+	recall_write_percent(sb, c.found, c.functions)
+	fmt.sbprintf(sb, " | %d | %d | %d | %d/%d | %d/%d | ", c.block_only, c.unreached, c.indirect,
+		c.runtime_called_found, c.runtime_called, c.runtime_other_found, c.runtime_other)
+	correct, wrong := recall_correct(c), recall_false(c)
+	recall_write_percent(sb, correct, correct + wrong)
+	fmt.sbprintf(sb, " | %d | %d | %d | %d |\n", correct, wrong, c.entries[.Structural], c.failed)
+}

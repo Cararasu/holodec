@@ -2,11 +2,14 @@
 # Checks the log of `HOLODEC_ORACLE=... odin test tests` on CI (oracle plan,
 # step 10): the oracle and corpus tests must have run, not skipped. A green
 # test run alone does not show this, because those tests pass when they skip.
+# The discovery-recall evaluation (recall plan, step 4) must have scored every
+# corpus build in both configurations and compared every .hex with its .elf.
 #
 #   tools/oracle/ci_check_log.sh <test log>
 #
 # Run from the repository root after corpus/build.sh; the expected listing and
-# .hex counts are taken from corpus/out. Exits non-zero on any failure.
+# .hex counts and the .elf count of the recall lines are taken from corpus/out.
+# Exits non-zero on any failure.
 set -euo pipefail
 export LC_ALL=C
 
@@ -41,7 +44,9 @@ fi
 
 listings=$(find corpus/out -type f -name '*.lst' | wc -l)
 hexes=$(find corpus/out -type f -name '*.hex' | wc -l)
+elfs=$(find corpus/out -type f -name '*.elf' | wc -l)
 ((listings > 0)) || bad "corpus/out has no .lst files"
+((elfs > 0)) || bad "corpus/out has no .elf files"
 
 # Single step and the pointer probe (tests/oracle_step_test.odin) and call
 # mode (tests/oracle_call_test.odin): a nonzero count per device. The single
@@ -60,7 +65,12 @@ done
 # tests/objdump_test.odin and tests/corpus_test.odin: every built file checked.
 need "objdump" "objdump: $listings listings, [1-9][0-9]* instructions"
 need "corpus" "corpus: $hexes builds, $hexes \\.hex files loaded"
+# tests/recall_test.odin: the totals of both configurations over every build,
+# with a nonzero function count, and the .hex check over every build.
+need "recall device" "recall device: $elfs builds, [1-9]"
+need "recall elf" "recall elf: $elfs builds, [1-9]"
+need "recall hex" "recall: \\.hex matches \\.elf without symbols in $elfs builds([^0-9]|\$)"
 need "result" "All tests were successful"
 
 ((fail == 0)) || exit 1
-echo "ci_check_log: the oracle and corpus tests ran ($listings listings, $hexes .hex files)"
+echo "ci_check_log: the oracle, corpus and recall tests ran ($listings listings, $hexes .hex files, $elfs .elf files)"

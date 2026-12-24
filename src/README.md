@@ -375,7 +375,11 @@ HOLODEC_ORACLE="wsl -e build/oracle/avr_oracle" odin test tests -vet -strict-sty
 
 CI runs this in the `oracle` job on ubuntu-24.04 (`.github/workflows/ci.yml`), with
 `corpus/build.sh --check`. `tools/oracle/ci_check_log.sh` then fails the job if an oracle or
-corpus test skipped instead of running.
+corpus test skipped instead of running, or the recall evaluation did not score every build.
+With `HOLODEC_RECALL_REPORT=<path>` the recall evaluation also writes its numbers, misses,
+lift failures, indirect-only functions and false entries as Markdown to `<path>` (the
+directory must exist); the `oracle` job writes `build/recall.md`, appends it to the step
+summary and uploads it with the logs on failure.
 
 ## AVR modelling assumptions
 
