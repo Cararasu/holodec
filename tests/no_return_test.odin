@@ -21,8 +21,8 @@ Claim_Prog :: struct {
 }
 
 // `x` must not move afterwards: the fixture's store points into it.
-claim_prog_init :: proc(t: ^testing.T, x: ^Claim_Prog, words: []u16, seeds: []u64, loc := #caller_location) {
-	fixture_init(&x.f, words)
+claim_prog_init :: proc(t: ^testing.T, x: ^Claim_Prog, words: []u16, seeds: []u64, base := BASE, loc := #caller_location) {
+	fixture_init(&x.f, words, base = base)
 	facts.store_init(&x.fs)
 	functions.analysis_init(&x.a, &x.fs)
 	for addr in seeds {
@@ -86,7 +86,8 @@ settle :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) {
 }
 
 // An update that may fail to converge. Either way its results must agree with the facts and be
-// what a new analysis of the same input facts gives, and `built` must say what was built.
+// what a new analysis of the same input facts gives, `built` must say what was built, and the
+// guessed entries must be the right ones.
 update_checked :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) -> functions.Update_Error {
 	before := make(map[u64]int, context.temp_allocator)
 	for f in x.a.fns.list do before[f.entry] = f.builds
@@ -118,7 +119,51 @@ update_checked :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) -
 	functions.analysis_init(&fresh.a, &fresh.fs)
 	testing.expect_value(t, functions.update(&fresh.a, &fresh.f.store, &fresh.fs), err, loc = loc)
 	expect_same_results(t, x, &fresh, loc)
+	expect_right_guesses(t, x, err.kind == .None, loc)
 	return err
+}
+
+// The guesses in the store are the ones the definition asks for: those `propose` gives for every
+// function there is without them. If update did not converge, there are none.
+@(private = "file")
+expect_right_guesses :: proc(t: ^testing.T, x: ^Claim_Prog, converged: bool, loc := #caller_location) {
+	want := make([dynamic]string, context.temp_allocator)
+	if converged {
+		// The same facts, but the claims as input and no guesses.
+		y: Claim_Prog
+		defer claim_prog_destroy(&y)
+		blocks.store_init(&y.f.store, &x.f.fe)
+		copy_input_facts(t, &y.fs, &x.fs, loc)
+		for f in x.fs.facts {
+			if f.producer != x.a.producer || f.state == .Retracted do continue
+			_, err := facts.add(&y.fs, f.key, f.value, f.source)
+			testing.expect_value(t, err, facts.Error.None, loc = loc)
+		}
+		d := blocks.discover_facts(&y.f.store, &y.fs)
+		defer blocks.discovery_destroy(&d)
+		p := functions.compose(&d, &y.f.store, &y.fs)
+		defer functions.program_destroy(&p)
+		entries := functions.known_entries(&d, context.temp_allocator)
+		open := functions.function_open(&p, context.temp_allocator)
+		for f in p.list {
+			reads: facts.Read_Set
+			facts.read_set_init(&reads, context.temp_allocator)
+			guesses, _ := functions.propose(&y.f.store, &y.fs, f.entry, entries, open, &reads, context.temp_allocator)
+			for g in guesses do append(&want, fmt.tprintf("0x%x: tail call from 0x%04x", g.target, g.site))
+		}
+	}
+	got := make([dynamic]string, context.temp_allocator)
+	for f in guess_facts(x) do append(&got, fmt.tprintf("0x%x: %s", f.key.subject.addr, f.note))
+	slice.sort(want[:])
+	slice.sort(got[:])
+	testing.expectf(t, slice.equal(got[:], want[:]), "guesses %v, want %v", got, want, loc = loc)
+}
+
+// The facts for guessed entries, disabled ones included, in the order they were added.
+guess_facts :: proc(x: ^Claim_Prog) -> []facts.Fact {
+	list := make([dynamic]facts.Fact, context.temp_allocator)
+	for f in x.fs.facts do if f.producer == x.a.guesser && f.state != .Retracted do append(&list, f)
+	return list[:]
 }
 
 // Fills the new store `to` with everything in `from` that no analysis derived.
@@ -178,6 +223,17 @@ same_results :: proc(x, y: ^Claim_Prog) -> bool {
 		}
 		return true
 	}
+	same_guesses :: proc(a, b: []facts.Fact) -> bool {
+		if len(a) != len(b) do return false
+		// The order they were added in can differ. Entry and note together are unique.
+		less :: proc(f, g: facts.Fact) -> bool {
+			return f.key.subject.addr < g.key.subject.addr || (f.key == g.key && f.note < g.note)
+		}
+		slice.sort_by(a, less)
+		slice.sort_by(b, less)
+		for f, i in a do if f.key != b[i].key || f.source != b[i].source || f.state != b[i].state || f.note != b[i].note do return false
+		return true
+	}
 
 	d, e := &x.a.discovery, &y.a.discovery
 	if !same_blocks(x, y, d.blocks[:], e.blocks[:]) || !same_reads(x, y, &d.reads, &e.reads) do return false
@@ -203,6 +259,7 @@ same_results :: proc(x, y: ^Claim_Prog) -> bool {
 		}
 	}
 
+	if !same_guesses(guess_facts(x), guess_facts(y)) do return false
 	g, h := &x.a.graph, &y.a.graph
 	return slice.equal(g.edges[:], h.edges[:]) && slice.equal(g.first[:], h.first[:]) &&
 		slice.equal(g.scc_of[:], h.scc_of[:]) && slice.equal(g.sccs[:], h.sccs[:]) && slice.equal(g.members[:], h.members[:])
@@ -249,6 +306,10 @@ expect_same_results :: proc(t: ^testing.T, x, y: ^Claim_Prog, loc := #caller_loc
 			write_blocks(&sb, x, f.blocks[:])
 			write_reads(&sb, x, &f.reads)
 		}
+		guesses := make([dynamic]string, context.temp_allocator)
+		for f in guess_facts(x) do append(&guesses, fmt.tprintf("0x%x %v %v: %s", f.key.subject.addr, f.source, f.state, f.note))
+		slice.sort(guesses[:]) // the order they were added in can differ
+		fmt.sbprintfln(&sb, "guesses %v", guesses)
 		fmt.sbprintfln(&sb, "members %v", x.a.fns.members[:])
 		g := &x.a.graph
 		fmt.sbprintfln(&sb, "graph %v %v %v %v %v", g.edges[:], g.first[:], g.scc_of[:], g.sccs[:], g.members[:])
@@ -1035,6 +1096,8 @@ FN_SIZE :: 4
 Fn_Set :: bit_set[0 ..< FN_COUNT]
 @(private = "file")
 ALL_FNS :: Fn_Set{0, 1, 2, 3, 4}
+@(private = "file")
+Instr_Set :: bit_set[0 ..< FN_COUNT * FN_SIZE]
 
 @(private = "file")
 Op_Kind :: enum {
@@ -1106,9 +1169,10 @@ assemble :: proc(p: ^Random_Prog) -> (words: [FN_COUNT * FN_SIZE]u16) {
 	return
 }
 
-// Whether `fn` returns if the functions in `returning` do, and the functions its code calls.
+// Whether `fn` returns if the functions in `returning` do, and the functions its code calls. A
+// jump to an instruction in `returning_at` that is not the start of `fn` returns too.
 @(private = "file")
-walk :: proc(p: ^Random_Prog, fn: int, entries, returning: Fn_Set) -> (returns: bool, called: Fn_Set) {
+walk :: proc(p: ^Random_Prog, fn: int, entries, returning: Fn_Set, returning_at: Instr_Set = {}) -> (returns: bool, called: Fn_Set) {
 	seen: [FN_COUNT * FN_SIZE]bool
 	work := make([dynamic]int, context.temp_allocator)
 	append(&work, fn * FN_SIZE)
@@ -1137,6 +1201,8 @@ walk :: proc(p: ^Random_Prog, fn: int, entries, returning: Fn_Set) -> (returns: 
 			target := op.a / FN_SIZE
 			if op.a % FN_SIZE == 0 && target != fn && target in entries {
 				if target in returning do returns = true
+			} else if op.a in returning_at && op.a != fn * FN_SIZE {
+				returns = true
 			} else {
 				append(&work, op.a)
 			}
@@ -1201,13 +1267,22 @@ expect_least_solution :: proc(t: ^testing.T, x: ^Claim_Prog, p: ^Random_Prog, e:
 		entries = grown
 	}
 
+	// Guessed entries are extra, and they can be anywhere. They change no answer, except that with
+	// claims switched off a tail call returns, also one to a loop that was code of the caller.
 	got_entries: Fn_Set
-	for f in x.a.discovery.functions do got_entries += {int(f.addr - BASE) / 2 / FN_SIZE}
+	guessed: Instr_Set
+	for f in x.a.discovery.functions {
+		i := int(f.addr - BASE) / 2
+		fact, _ := facts.get(&x.fs, f.fact)
+		if fact.producer == x.a.guesser && !f.call_target && f.no_return_fact == 0 do guessed += {i}
+		else do got_entries += {i / FN_SIZE}
+	}
 	testing.expectf(t, got_entries == entries, "entries %v, want %v", got_entries, entries)
 	for fn in 0 ..< FN_COUNT {
-		returns, _ := walk(p, fn, entries, returning)
+		returns, _ := walk(p, fn, entries, returning, e.proven_off ? guessed : {})
 		claimed := claim_id(x, entry_of(fn)) != 0
-		testing.expectf(t, claimed == (fn in entries && !returns), "function %d: claimed is %v, returns is %v", fn, claimed, returns)
+		is_function := fn in entries || fn * FN_SIZE in guessed
+		testing.expectf(t, claimed == (is_function && !returns), "function %d: claimed is %v, returns is %v", fn, claimed, returns)
 		if fn not_in entries do continue
 		testing.expectf(t, wins_no_return(&x.fs, entry_of(fn)) == (fn not_in returning), "function %d: the winning answer is wrong", fn)
 	}

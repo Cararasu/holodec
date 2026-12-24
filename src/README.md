@@ -236,8 +236,9 @@ looks up its own facts this way, as `add_derived` refuses a key that was read.
 **Derived facts.** `add_derived` adds a fact tagged with its producer and refuses
 (`.Self_Dependency`) a key the producer read or a kind it enumerated, because the producer
 would be stale the moment it finished. `retract_by_producer` clears a producer's old output.
-The one producer so far is `functions.update`, with `Proven` `No_Return` facts (see
-"Functions"). holodec.exe does not call it yet.
+So far only `functions.update` derives facts, with two producers: `Proven` `No_Return` facts and
+`Heuristic` `Function_Entry` facts for guessed entries (see "Functions"). holodec.exe does not
+call it yet.
 
 **Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`)
 into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
@@ -329,7 +330,8 @@ imports it, and it never changes a lifted instruction.
   bottom-up, starting from "none of them returns", so endless recursion does not return
   either. A function that can return gets no fact.
 * `update` repeats discovery (over the cached instructions), composition and the solver until
-  no claim changes. Call it again after any fact change. A claim whose answer did not change
+  no claim changes, then looks for guessed entries (below) and starts over if a guess changed.
+  Call it again after any fact change. A claim whose answer did not change
   keeps its fact id; a function that is gone loses its claim. A `User` fact on a function
   counts instead of the analysis's own answer, which stays visible as the overruled fact. A
   claim that is switched off (`disable`, or the whole `Proven` source) supports no other claim.
@@ -344,11 +346,12 @@ imports it, and it never changes a lifted instruction.
   solver read, or whether a jump target is an entry. The read sets of the functions do not tell
   all of that. For example nobody has to have read a claim that somebody retracts.
 * `update` returns errors as `Update_Error`. `.Not_Converged` is a warning with valid results: no
-  set of claims was found that agrees with the facts, so all claims are retracted, and
-  discovery, functions and graph are what the other facts give without them. The next `update`
-  returns the same without a new search until something in the store changes. `update` gives up
-  as soon as a pass starts with the same claims as an earlier one. After `.Fact`
-  (the store refused a claim) the `Analysis` is empty and its claims are retracted.
+  set of claims and guesses was found that agrees with the facts, so all of them are retracted,
+  and discovery, functions and graph are what the other facts give without them. The next
+  `update` returns the same without a new search until something in the store changes. `update`
+  gives up as soon as a pass starts with the same claims and guesses as an earlier one. After
+  `.Fact` (the store refused a claim or guess) the `Analysis` is empty and its facts are
+  retracted.
 * A `User` `No_Return` fact that contradicts the code of its function is not a problem in itself:
   it also makes the address an entry (see "Rules for layer 1"), so it always counts, and the
   result does not depend on when it was added.
@@ -365,26 +368,45 @@ imports it, and it never changes a lifted instruction.
   claim on A, G never gets to T, so T is no entry and its loop is part of A, which does not
   return. Without that claim T is an entry, and A tail-calls it and returns.
 * While the store holds one of these cases, an `update` after a fact change first retracts all
-  claims that are not switched off and starts from nothing. So the result is still that of a new
-  `Analysis` (here the second answer). The price is that the claims get new ids and every
-  function that read one is built again.
+  claims and guesses that are not switched off and starts from nothing. So the result is still
+  that of a new `Analysis` (here the second answer). The price is that the claims get new ids and
+  every function that read one is built again.
 * **Guessed entries.** A function that is only reached by tail calls (`jmp is_odd`) is no known
-  entry, so its code looks like a part of the caller. `propose` finds such jumps in one
-  function; it only returns them and adds no facts yet. A constant unconditional jump counts if
-  it is the only way to its target, the code there never comes back to the rest of the function
-  and lies completely outside it, and the instruction after the jump is not reached from there
-  (a rotated loop). A jump from there to the function's own entry is a tail call, not coming
-  back: `is_even` and `is_odd` jump to each other. The code there must also not release stack
-  it did not push itself. Excluded are functions that start with a jump (vector slots, thunks),
-  `brne .+2; rjmp far` and the same with skips, targets of `Jump_Targets` facts, and open
-  functions. The comment on `propose` has the exact rules.
+  entry, so its code looks like a part of the caller. `propose` finds such jumps in one function,
+  and `update` adds a `Heuristic` `Function_Entry` fact for the target of each, note "tail call
+  from 0x00be". Discovery then makes it a function, and the jump is a tail call. A constant
+  unconditional jump counts if it is the only way to its target, the code there never comes back
+  to the rest of the function and lies completely outside it, and the instruction after the jump
+  is not reached from there (a rotated loop). A jump from there to the function's own entry is a
+  tail call, not coming back: `is_even` and `is_odd` jump to each other. The code there must also
+  not release stack it did not push itself. Excluded are functions that start with a jump (vector
+  slots, thunks), `brne .+2; rjmp far` and the same with skips, targets of `Jump_Targets` facts,
+  and open functions. The comment on `propose` has the exact rules.
 * A function is **open** (`function_open`) if it has an unknown exit or tail-calls an open or
   unknown function; code not found yet could then be another way to the target.
+* A guess is an ordinary fact. A `User` "not an entry" (`-noentry=T`) wins over it, and it stays
+  visible as the overruled one; `disable` and switching off the `Heuristic` source hide it.
+  `retract` does not help, as the next `update` adds it again. An input fact of the `Heuristic`
+  source on the same address wins too, also if it is added later.
+* A new `Analysis` finds all guesses at once when the claims have settled. A function returns or
+  not wherever its code is split, so a guess changes no claim that counts on other functions
+  either; exceptions are the cases above in which claims decide whether a fact counts. In the
+  final state every guessed function is closed, so the guesses are right. Old guesses that a fact
+  change makes wrong can take a pass each to go: G's `rcall .+0` right before a guessed T is a
+  call as long as T is an entry, so G looks closed although T has become open.
+* If two functions jump to the same guessed entry, each has a fact of its own, and one can go
+  without the other. The one added first wins, so which note is printed as the reason can
+  depend on the order of earlier changes. Nothing else does.
+* A guess is kept with its id while its function still makes it. `update` asks a function again
+  only if a fact its last `Proposal` read has changed, or for one of the jump targets whether it
+  is an entry or whether it is open. The guesses go when their function is gone.
 * `propose` takes the known entries without the guessed ones, so a guess cannot remove its own
-  reason. It records every fact it reads, but the entries and the open functions are
-  parameters, which the caller has to compare itself: for the function's entry and for every
-  address in the `jumps` that `propose` returns. `Function.jumps` is not enough, as the function
-  ends at a guessed entry but the search for guesses goes on in the code behind it.
+  reason. These are not only the entries with another fact or a call to them: F may jump to T and
+  T call F, and the two must not keep each other. So `update` searches from the entries with a
+  fact that is no guess. `propose` records every fact it reads, but the entries and the open
+  functions are parameters, which the caller has to compare itself: for the function's entry and
+  for every address in the `jumps` that `propose` returns. `Function.jumps` is not enough, as the
+  function ends at a guessed entry but the search for guesses goes on in the code behind it.
 * The stack rule tells an epilogue (behind an endless loop with a single `return` in it, say)
   from a function: at some point it pops a register that the code before the jump pushed. The
   effect of an instruction is read from its lifted ops and `Architecture.stack_pointer`

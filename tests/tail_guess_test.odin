@@ -1,7 +1,12 @@
 package tests
 
+import "core:fmt"
+import "core:log"
+import "core:math/rand"
 import "core:mem/virtual"
+import "core:os"
 import "core:slice"
+import "core:strings"
 import "core:testing"
 import "../src/arch"
 import "../src/avr"
@@ -26,12 +31,7 @@ Prog :: struct {
 // `x` must not move afterwards: the fixture's store points into it.
 @(private = "file")
 prog_init :: proc(t: ^testing.T, x: ^Prog, words: []u16, seeds: []u64, base := BASE, cfg := avr.DEFAULT_CONFIG, loc := #caller_location) {
-	data := make([]u8, len(words) * 2)
-	for w, i in words {
-		data[2 * i] = u8(w)
-		data[2 * i + 1] = u8(w >> 8)
-	}
-	fixture_init_bytes(&x.f, data, base, cfg)
+	fixture_init(&x.f, words, cfg, base)
 	facts.store_init(&x.fs)
 	x.d = discover_from(t, &x.f, &x.fs, seeds, loc)
 	prog_compose(x)
@@ -855,4 +855,781 @@ function_open_follows_tail_calls :: proc(t: ^testing.T) {
 		is_open, known := open[u64(i)]
 		testing.expectf(t, known && is_open == row.open, "function %d: open is %v, want %v", i, is_open, row.open)
 	}
+}
+
+// --- guesses as facts, through functions.update -------------------------------------------
+//
+// `settle` (in no_return_test.odin) also compares every result with that of a new analysis, and
+// the guesses with those `propose` gives without any guess in the store.
+
+@(private = "file")
+Expected_Guess :: struct {
+	target: u64,
+	note:   string,
+}
+
+// The facts for guessed entries are the ones in `want`, in any order. Disabled ones count.
+@(private = "file")
+expect_guess_facts :: proc(t: ^testing.T, x: ^Claim_Prog, want: []Expected_Guess, loc := #caller_location) {
+	got := make([dynamic]Expected_Guess, context.temp_allocator)
+	for f in guess_facts(x) {
+		testing.expect_value(t, f.source, facts.Source.Heuristic, loc = loc)
+		testing.expect_value(t, f.value.(facts.Entry_Info), facts.Entry_Info{is_entry = true}, loc = loc)
+		append(&got, Expected_Guess{f.key.subject.addr, f.note})
+	}
+	slice.sort_by(got[:], proc(a, b: Expected_Guess) -> bool {
+		return a.target < b.target || (a.target == b.target && a.note < b.note)
+	})
+	testing.expectf(t, slice.equal(got[:], want), "guess facts %v, want %v", got, want, loc = loc)
+}
+
+// The id of guess fact number `i`, in the order they were added.
+@(private = "file")
+guess_id :: proc(t: ^testing.T, x: ^Claim_Prog, i := 0, loc := #caller_location) -> facts.Fact_Id {
+	list := guess_facts(x)
+	if !testing.expect(t, i < len(list), "there are fewer guesses", loc = loc) do return 0
+	return list[i].id
+}
+
+@(private = "file")
+entry_key :: proc(addr: u64) -> facts.Key {
+	return facts.make_key(.Function_Entry, facts.code(addr))
+}
+
+@(private = "file")
+add_entry :: proc(t: ^testing.T, x: ^Claim_Prog, addr: u64, is_entry: bool, source: facts.Source, loc := #caller_location) -> facts.Fact_Id {
+	id, err := facts.add(&x.fs, entry_key(addr), facts.Entry_Info{is_entry = is_entry}, source)
+	testing.expect_value(t, err, facts.Error.None, loc = loc)
+	return id
+}
+
+@(private = "file")
+fn_at :: proc(x: ^Claim_Prog, entry: u64) -> functions.Function {
+	i, ok := x.a.fns.index[entry]
+	return ok ? x.a.fns.list[i] : {}
+}
+
+// IS_ODD_O2 and a function that has nothing to do with it, at 0xc8.
+@(private = "file")
+is_odd_init :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) {
+	words := make([dynamic]u16, context.temp_allocator)
+	append(&words, ..IS_ODD_O2[:])
+	append(&words, 0x9508)
+	claim_prog_init(t, x, words[:], {0xc2, 0xc8}, base = 0xa6, loc = loc)
+}
+
+@(private = "file")
+IS_ODD_GUESS := [?]Expected_Guess{{0xa6, "tail call from 0x00be"}}
+
+@(test)
+tail_guess_adds_heuristic_entry :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	first := blocks.discover_facts(&x.f.store, &x.fs)
+	blocks.discovery_destroy(&first)
+	lifted := len(x.f.store.instrs)
+
+	settle(t, &x)
+	expect_guess_facts(t, &x, IS_ODD_GUESS[:])
+	f, ok := facts.peek(&x.fs, entry_key(0xa6))
+	testing.expect(t, ok && f.producer == x.a.guesser, "the guess does not win")
+	expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc8})
+	testing.expect(t, slice.equal(fn_at(&x, 0xa6).calls[:], []functions.Call{{0xb0, 0xb4, true}}))
+	testing.expect(t, slice.equal(fn_at(&x, 0xb4).calls[:], []functions.Call{{0xbe, 0xa6, true}}))
+	testing.expect_value(t, len(x.f.store.instrs), lifted)
+	expect_claims(t, &x, {})
+
+	recursive := 0
+	for scc in x.a.graph.sccs do if scc.recursive {
+		recursive += 1
+		testing.expect(t, slice.equal(functions.scc_members(&x.a.graph, scc), []u32{0, 1}))
+	}
+	testing.expect_value(t, recursive, 1)
+
+	sb := strings.builder_make(context.temp_allocator)
+	for start in x.a.discovery.functions do if start.addr == 0xa6 do blocks.write_entry_reasons(&sb, &x.fs, start)
+	testing.expect_value(t, strings.to_string(sb), " (Heuristic: tail call from 0x00be)")
+}
+
+@(test)
+tail_guess_is_stable :: proc(t: ^testing.T) {
+	{
+		x: Claim_Prog
+		is_odd_init(t, &x)
+		defer claim_prog_destroy(&x)
+		settle(t, &x)
+		id := guess_id(t, &x)
+		for change in 0 ..< 2 {
+			if change == 1 do user_says(t, &x, 0xc8, false) // the first time, no fact changes
+			settle(t, &x)
+			testing.expect_value(t, len(x.a.built), 0)
+			testing.expect_value(t, guess_id(t, &x), id)
+		}
+	}
+	// Two functions guess the same entry. Each has a fact of its own.
+	// 0x100  F: nop
+	// 0x102     rjmp T
+	// 0x104  G: nop
+	// 0x106     rjmp T
+	// 0x10a  T: ret
+	x: Claim_Prog
+	claim_prog_init(t, &x, {0x0000, 0xC003, 0x0000, 0xC001, 0xFFFF, 0x9508}, {0x100, 0x104})
+	defer claim_prog_destroy(&x)
+	both := [?]Expected_Guess{{0x10a, "tail call from 0x0102"}, {0x10a, "tail call from 0x0106"}}
+	settle(t, &x)
+	expect_guess_facts(t, &x, both[:])
+	of_f, of_g := guess_id(t, &x), guess_id(t, &x, 1)
+	for _ in 0 ..< 3 {
+		user_says(t, &x, 0x104, false)
+		settle(t, &x)
+		testing.expect_value(t, guess_id(t, &x), of_f)
+		testing.expect_value(t, guess_id(t, &x, 1), of_g)
+	}
+	// Without F the other one is enough.
+	facts.retract(&x.fs, facts.winner(&x.fs, entry_key(0x100)))
+	settle(t, &x)
+	expect_guess_facts(t, &x, both[1:])
+	testing.expect_value(t, guess_id(t, &x), of_g)
+	expect_entries(t, &x, {0x104, 0x10a})
+}
+
+@(test)
+tail_guess_user_noentry_wins :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	id := guess_id(t, &x)
+	user := user_denies_entry(t, &x, 0xa6)
+	settle(t, &x)
+	expect_entries(t, &x, {0xb4, 0xc2, 0xc8})
+	testing.expect_value(t, len(fn_at(&x, 0xb4).instrs), 12) // is_odd's code too
+	testing.expect_value(t, guess_id(t, &x), id)
+	sb := strings.builder_make(context.temp_allocator)
+	facts.explain(&x.fs, entry_key(0xa6), &sb)
+	testing.expect_value(t, strings.to_string(sb), "Function_Entry 0x00a6: User says not an entry; overrides Heuristic entry (tail call from 0x00be)")
+
+	user_says(t, &x, 0xc8, false) // any change
+	settle(t, &x)
+	testing.expect_value(t, len(x.a.built), 0)
+	testing.expect_value(t, guess_id(t, &x), id)
+
+	facts.retract(&x.fs, user)
+	settle(t, &x)
+	expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc8})
+	testing.expect_value(t, guess_id(t, &x), id)
+}
+
+@(test)
+tail_guess_hidden_by_no_heuristic :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	add_entry(t, &x, 0xc6, true, .Heuristic) // stands for the vector table heuristic
+	facts.set_source_enabled(&x.fs, .Heuristic, false)
+	settle(t, &x)
+	expect_entries(t, &x, {0xb4, 0xc2, 0xc8})
+	expect_guess_facts(t, &x, IS_ODD_GUESS[:]) // there, but it does not count
+	id := guess_id(t, &x)
+	user_says(t, &x, 0xc8, false)
+	settle(t, &x)
+	testing.expect_value(t, len(x.a.built), 0)
+
+	facts.set_source_enabled(&x.fs, .Heuristic, true)
+	settle(t, &x)
+	expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc6, 0xc8})
+	facts.set_source_enabled(&x.fs, .Proven, false)
+	settle(t, &x)
+	expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc6, 0xc8})
+	testing.expect_value(t, guess_id(t, &x), id)
+	facts.set_source_enabled(&x.fs, .Heuristic, false)
+	settle(t, &x)
+	expect_entries(t, &x, {0xb4, 0xc2, 0xc8})
+}
+
+@(test)
+tail_guess_rebuilds_only_the_caller :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	// In the first update is_even was built with is_odd's code, and again without it.
+	for f in x.a.fns.list do testing.expect_value(t, f.builds, f.entry == 0xb4 ? 2 : 1)
+
+	facts.set_source_enabled(&x.fs, .Heuristic, false)
+	settle(t, &x)
+	testing.expect(t, slice.equal(x.a.built[:], []u64{0xb4}))
+	facts.set_source_enabled(&x.fs, .Heuristic, true)
+	settle(t, &x)
+	testing.expect(t, slice.equal(x.a.built[:], []u64{0xa6, 0xb4}))
+	testing.expect_value(t, fn_at(&x, 0xc2).builds, 1)
+	testing.expect_value(t, fn_at(&x, 0xc8).builds, 1)
+}
+
+// No read set is stale when a guess is gone, and still the next update notices.
+@(test)
+tail_guess_retracted_by_others :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	first := guess_id(t, &x)
+	facts.retract_by_producer(&x.fs, x.a.guesser)
+	settle(t, &x)
+	expect_guess_facts(t, &x, IS_ODD_GUESS[:])
+	second := guess_id(t, &x)
+	testing.expect(t, second != first)
+	testing.expect_value(t, facts.retract(&x.fs, second), facts.Error.None)
+	settle(t, &x)
+	expect_guess_facts(t, &x, IS_ODD_GUESS[:])
+
+	// A disabled one is kept, so that it can be enabled again.
+	third := guess_id(t, &x)
+	testing.expect_value(t, facts.disable(&x.fs, third), facts.Error.None)
+	settle(t, &x)
+	expect_entries(t, &x, {0xb4, 0xc2, 0xc8})
+	expect_guess_facts(t, &x, IS_ODD_GUESS[:])
+	testing.expect_value(t, facts.enable(&x.fs, third), facts.Error.None)
+	settle(t, &x)
+	expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc8})
+	testing.expect_value(t, guess_id(t, &x), third)
+}
+
+@(test)
+tail_guess_goes_with_its_function :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	// 0xc2 is what calls is_even.
+	facts.retract(&x.fs, facts.winner(&x.fs, entry_key(0xc2)))
+	settle(t, &x)
+	expect_entries(t, &x, {0xc8})
+	expect_guess_facts(t, &x, {})
+}
+
+// F jumps to T and T calls F. Once nobody else needs F, the two must not keep each other.
+@(test)
+tail_guess_does_not_support_itself :: proc(t: ^testing.T) {
+	// 0x100  F: breq 0x106
+	// 0x102     nop
+	// 0x104     rjmp T
+	// 0x106     ret
+	// 0x108  T: rcall F
+	// 0x10a     ret
+	// 0x10c     ret       (unrelated)
+	F, T :: u64(0x100), u64(0x108)
+	x: Claim_Prog
+	claim_prog_init(t, &x, {0xF011, 0x0000, 0xC001, 0x9508, 0xDFFB, 0x9508, 0x9508}, {F, 0x10c})
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{T, "tail call from 0x0104"}})
+	expect_entries(t, &x, {F, T, 0x10c})
+	facts.retract(&x.fs, facts.winner(&x.fs, entry_key(F)))
+	settle(t, &x)
+	expect_entries(t, &x, {0x10c})
+	expect_guess_facts(t, &x, {})
+}
+
+// F's guess goes and G guesses the same entry: the same keys as before, but not a state that
+// comes back. update must not think so and start again without the claims.
+@(test)
+tail_guess_changes_its_owner :: proc(t: ^testing.T) {
+	// 0x100  F: nop
+	// 0x102     rjmp T
+	// 0x104  G: nop
+	// 0x106     rjmp T
+	// 0x108  L: rjmp L
+	// 0x10a  T: ret
+	L, T :: u64(0x108), u64(0x10a)
+	x: Claim_Prog
+	claim_prog_init(t, &x, {0x0000, 0xC003, 0x0000, 0xC001, 0xCFFF, 0x9508}, {0x100, L})
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{T, "tail call from 0x0102"}})
+	expect_claims(t, &x, {L})
+	claim, discoveries := claim_id(&x, L), x.a.discoveries
+	facts.retract(&x.fs, facts.winner(&x.fs, entry_key(0x100)))
+	add_entry(t, &x, 0x104, true, .Binary_Metadata)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{T, "tail call from 0x0106"}})
+	testing.expect_value(t, claim_id(&x, L), claim)
+	testing.expect_value(t, x.a.discoveries, discoveries + 2)
+}
+
+// What a guess depends on besides the facts read: which addresses are entries, also ones only
+// the code of a guessed function jumps to, and which functions are open.
+@(test)
+tail_guess_is_looked_for_again :: proc(t: ^testing.T) {
+	{
+		// 0x100  F:  nop
+		// 0x102      jmp T
+		// 0x108  T:  nop
+		// 0x10a      jmp T2
+		// 0x110  T2: ret
+		T, T2 :: u64(0x108), u64(0x110)
+		chain := [?]Expected_Guess{{T, "tail call from 0x0102"}, {T2, "tail call from 0x010a"}}
+		x: Claim_Prog
+		claim_prog_init(t, &x, {0x0000, 0x940C, 0x0084, 0xFFFF, 0x0000, 0x940C, 0x0088, 0xFFFF, 0x9508}, {0x100})
+		defer claim_prog_destroy(&x)
+		settle(t, &x)
+		expect_guess_facts(t, &x, chain[:])
+		expect_entries(t, &x, {0x100, T, T2})
+		testing.expect(t, slice.equal(fn_at(&x, 0x100).jumps[:], []u64{T}))
+
+		user := add_entry(t, &x, T2, true, .User)
+		settle(t, &x)
+		expect_guess_facts(t, &x, chain[:1])
+		facts.retract(&x.fs, user)
+		settle(t, &x)
+		expect_guess_facts(t, &x, chain[:])
+
+		// T is an entry for another reason and finds T2 itself. The jump is the same.
+		user = add_entry(t, &x, T, true, .User)
+		settle(t, &x)
+		expect_guess_facts(t, &x, chain[1:])
+		facts.retract(&x.fs, user)
+		settle(t, &x)
+		expect_guess_facts(t, &x, chain[:])
+	}
+	{
+		// The other function is an ijmp. Once its target is known, the first one is closed, but
+		// it has not read that fact, and that the other one returns is no news.
+		words := two_tail_calls(0x9409)
+		x: Claim_Prog
+		claim_prog_init(t, &x, words[:], {0x100, 0x10e})
+		defer claim_prog_destroy(&x)
+		settle(t, &x)
+		expect_guess_facts(t, &x, {})
+		id, err := facts.set_user(&x.fs, facts.make_key(.Jump_Targets, facts.code(0x10e)), facts.Targets{addrs = {0x10c}, complete = true})
+		testing.expect_value(t, err, facts.Error.None)
+		settle(t, &x)
+		expect_guess_facts(t, &x, {{0x10c, "tail call from 0x0108"}})
+		facts.retract(&x.fs, id)
+		settle(t, &x)
+		expect_guess_facts(t, &x, {})
+	}
+	// 0x100  rcall 0x10a
+	// 0x102  nop
+	// 0x104  rjmp 0x108
+	// 0x108  ret
+	// 0x10a  ret
+	x: Claim_Prog
+	claim_prog_init(t, &x, {0xD004, 0x0000, 0xC001, 0xFFFF, 0x9508, 0x9508}, {0x100})
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{0x108, "tail call from 0x0104"}})
+	// A fact it has read changes, but the guess does not, so the fact stays the same.
+	id := guess_id(t, &x)
+	user_says(t, &x, 0x10a, false)
+	settle(t, &x)
+	testing.expect_value(t, guess_id(t, &x), id)
+	user := user_says(t, &x, 0x10a, true)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {})
+	facts.retract(&x.fs, user)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{0x108, "tail call from 0x0104"}})
+}
+
+// On a tie the first fact wins, but a guess must not win because the update came first.
+@(test)
+tail_guess_loses_against_heuristic_input :: proc(t: ^testing.T) {
+	for is_entry in ([]bool{false, true}) {
+		x: Claim_Prog
+		is_odd_init(t, &x)
+		defer claim_prog_destroy(&x)
+		settle(t, &x)
+		input := add_entry(t, &x, 0xa6, is_entry, .Heuristic)
+		settle(t, &x)
+		testing.expect_value(t, facts.winner(&x.fs, entry_key(0xa6)), input)
+		testing.expect_value(t, 0xa6 in x.a.fns.index, is_entry)
+		expect_guess_facts(t, &x, is_entry ? {} : IS_ODD_GUESS[:])
+		if !is_entry {
+			id := guess_id(t, &x)
+			user_says(t, &x, 0xc8, false)
+			settle(t, &x)
+			testing.expect_value(t, guess_id(t, &x), id)
+		}
+		facts.retract(&x.fs, input)
+		settle(t, &x)
+		expect_guess_facts(t, &x, IS_ODD_GUESS[:])
+		testing.expect(t, 0xa6 in x.a.fns.index)
+	}
+}
+
+// With the claim on T switched off, T counts as returning while it is an entry. H guesses it, so
+// F returns, and H reaches the branch: a second way to T, so no tail call. Then T is no entry, F
+// loops, and H does not get to the branch.
+@(test)
+tail_guess_contradiction_falls_back :: proc(t: ^testing.T) {
+	// 0x100  H: nop
+	// 0x102     breq 0x108
+	// 0x104     nop
+	// 0x106     rjmp T
+	// 0x108     rcall F
+	// 0x10a     breq T
+	// 0x10c     ret
+	// 0x10e  F: rjmp T
+	// 0x110  T: rjmp T
+	// 0x112  K: nop        has nothing to do with it, but its guess goes too
+	// 0x114     rjmp 0x118
+	// 0x118     ret
+	H, F, T, K :: u64(0x100), u64(0x10e), u64(0x110), u64(0x112)
+	x: Claim_Prog
+	claim_prog_init(t, &x, {0x0000, 0xF011, 0x0000, 0xC004, 0xD002, 0xF011, 0x9508, 0xC000, 0xCFFF, 0x0000, 0xC001, 0xFFFF, 0x9508}, {H, K})
+	defer claim_prog_destroy(&x)
+	guess := [?]Expected_Guess{{T, "tail call from 0x0106"}, {0x118, "tail call from 0x0114"}}
+	settle(t, &x)
+	expect_guess_facts(t, &x, guess[:])
+	expect_claims(t, &x, {H, F, T})
+	testing.expect_value(t, facts.suppress(&x.fs, no_return_key(T), .Proven), facts.Error.None)
+	expect_fallback(t, &x)
+	expect_guess_facts(t, &x, {})
+	expect_entries(t, &x, {H, F, K})
+	testing.expect_value(t, facts.unsuppress(&x.fs, no_return_key(T), .Proven), facts.Error.None)
+	settle(t, &x)
+	expect_guess_facts(t, &x, guess[:])
+	expect_claims(t, &x, {H, F, T})
+}
+
+// T's claim is switched off again. If T is an entry, F returns and H gets to the jump that makes
+// T one. If not, F loops and H does not. A new analysis finds the second answer, so a guess from
+// before must not lead to the first one.
+@(test)
+tail_guess_old_guesses_do_not_choose_the_answer :: proc(t: ^testing.T) {
+	// 0x100  H: rcall F
+	// 0x102     nop
+	// 0x104     rjmp T
+	// 0x106  F: rjmp T
+	// 0x108  T: rjmp T
+	H, F, T :: u64(0x100), u64(0x106), u64(0x108)
+	x: Claim_Prog
+	claim_prog_init(t, &x, {0xD002, 0x0000, 0xC001, 0xC000, 0xCFFF}, {H})
+	defer claim_prog_destroy(&x)
+	testing.expect_value(t, facts.suppress(&x.fs, no_return_key(T), .Proven), facts.Error.None)
+	user := user_says(t, &x, F, false)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{T, "tail call from 0x0104"}})
+	facts.retract(&x.fs, user)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {})
+	expect_entries(t, &x, {H, F})
+}
+
+// G's `rcall .+0` right before T is a call because F's guess makes T an entry. It must not count
+// as a reason of its own: then F would not guess T, and T would be no entry.
+@(test)
+tail_guess_behind_call_to_next :: proc(t: ^testing.T) {
+	// 0x100  F: nop
+	// 0x102     rjmp T
+	// 0x104  G: nop
+	// 0x106     rcall T
+	// 0x108  T: ret
+	F, G, T :: u64(0x100), u64(0x104), u64(0x108)
+	x: Claim_Prog
+	claim_prog_init(t, &x, {0x0000, 0xC002, 0x0000, 0xD000, 0x9508}, {F, G})
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{T, "tail call from 0x0102"}})
+	expect_entries(t, &x, {F, G, T})
+	testing.expect(t, slice.equal(fn_at(&x, G).calls[:], []functions.Call{{0x106, T, false}}))
+}
+
+// A chain of functions that close or open each other, linked by calls to the next instruction,
+// which hide the open code behind them while a guess is there. So old wrong guesses go one per
+// pass, not all at once. That is still within the bound of update: each link has three functions.
+@(test)
+tail_guess_wrong_ones_go_one_by_one :: proc(t: ^testing.T) {
+	// 0x100  X:  ijmp         to X, until the fact goes
+	// 0x102  H1: nop
+	// 0x104      rjmp V1
+	// 0x106  G1: nop
+	// 0x108      rcall V1
+	// 0x10a  V1: rjmp X
+	// 0x10c  H2, G2 and V2, which jumps to G1, and so on
+	LINKS :: 6
+	X     :: u64(0x100)
+	words := make([dynamic]u16, context.temp_allocator)
+	seeds := make([dynamic]u64, context.temp_allocator)
+	guesses := make([dynamic]Expected_Guess, context.temp_allocator)
+	append(&words, 0x9409)
+	append(&seeds, X)
+	for i in u64(0) ..< LINKS {
+		h := X + 2 + 10 * i
+		g, v := h + 4, h + 8
+		back := i == 0 ? i64(X) - i64(v) - 2 : -16 // to the G before
+		append(&words, 0x0000, 0xC002, 0x0000, 0xD000, 0xC000 | u16(back / 2) & 0xFFF)
+		append(&seeds, h, g)
+		append(&guesses, Expected_Guess{v, fmt.tprintf("tail call from 0x%04x", h + 2)})
+	}
+	x: Claim_Prog
+	claim_prog_init(t, &x, words[:], seeds[:])
+	defer claim_prog_destroy(&x)
+	user_says(t, &x, X, true)
+	id, err := facts.set_user(&x.fs, facts.make_key(.Jump_Targets, facts.code(X)), facts.Targets{addrs = {X}, complete = true})
+	testing.expect_value(t, err, facts.Error.None)
+	settle(t, &x)
+	expect_guess_facts(t, &x, guesses[:])
+
+	before := x.a.discoveries
+	facts.retract(&x.fs, id)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {})
+	expect_entries(t, &x, seeds[:])
+	testing.expect_value(t, x.a.discoveries, before + LINKS + 1)
+}
+
+// Asking every function again on every update would give the same results, so only the count
+// shows it.
+@(test)
+tail_guess_asks_only_affected_functions :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	testing.expect_value(t, x.a.proposed, 3) // the entries without the guess, once each
+
+	user_says(t, &x, 0xc8, false) // a fact nobody reads
+	settle(t, &x)
+	testing.expect_value(t, x.a.proposed, 3)
+	user_says(t, &x, 0xb4, false) // only the call at 0xc2 reads it
+	settle(t, &x)
+	testing.expect_value(t, x.a.proposed, 4)
+	user := user_denies_entry(t, &x, 0xc2)
+	settle(t, &x)
+	facts.retract(&x.fs, user)
+	settle(t, &x)
+	testing.expect_value(t, x.a.proposed, 5) // 0xb4 was an entry all the time, by the user's fact
+}
+
+@(test)
+tail_guess_refused_fact_is_an_error :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	guesser := x.a.guesser
+	x.a.guesser = 99 // the store never gave this out
+	err := functions.update(&x.a, &x.f.store, &x.fs)
+	testing.expect_value(t, err, functions.Update_Error{kind = .Fact, fact = .Bad_Producer, entry = 0xa6})
+	testing.expect_value(t, len(x.a.fns.list), 0)
+	x.a.guesser = guesser
+	settle(t, &x)
+	expect_guess_facts(t, &x, IS_ODD_GUESS[:])
+}
+
+// Programs made of short pieces of code that mostly end with a jump to another piece, and facts
+// that come and go. update_checked compares every result with that of a new analysis and with
+// the definition of a guess.
+@(test)
+tail_guess_random_programs :: proc(t: ^testing.T) {
+	PIECES     :: 6
+	PIECE_SIZE :: 4
+	PROGRAMS   :: 300
+	CHANGES    :: 12
+	state := rand.create(4)
+	context.random_generator = rand.default_random_generator(&state)
+	piece :: proc() -> u64 { return BASE + 2 * PIECE_SIZE * u64(rand.int_max(PIECES)) }
+
+	guesses, with_guesses, fell_back, lost_guesses, changed := 0, 0, 0, 0, 0
+	for n in 0 ..< PROGRAMS {
+		// Half of the programs get suppressed claims, and addresses that the user says do not
+		// return and are no entries. Both can leave no answer.
+		wild := n % 2 == 0
+		words: [PIECES * PIECE_SIZE]u16
+		for &w, i in words {
+			at := BASE + 2 * u64(i)
+			offset := u16((i64(piece()) - i64(at) - 2) / 2)
+			if i % PIECE_SIZE == PIECE_SIZE - 1 {
+				kind := rand.int_max(17)
+				if kind == 16 && i == len(words) - 1 do kind = 9
+				switch kind {
+				case 0 ..< 9:  w = 0xC000 | offset & 0xFFF // rjmp
+				case 9 ..< 15: w = 0x9508                  // ret
+				case 15:       w = 0x9409                  // ijmp
+				case 16:       w = 0xD000                  // rcall .+0, into the next piece
+				}
+				continue
+			}
+			switch rand.int_max(16) {
+			case 0 ..< 11: w = 0x0000                        // nop
+			case 11, 12:   w = 0xD000 | offset & 0xFFF       // rcall
+			case 13:       w = 0xF001 | (offset & 0x7F) << 3 // breq
+			case 14:       w = 0x93CF                        // push r28
+			case 15:       w = 0x91CF                        // pop r28
+			}
+		}
+		// That needs code of a certain shape, which chance hardly ever makes: the first piece calls
+		// A and then T, and A jumps to T. The call makes T an entry. If T then does not return, A
+		// does not either, and the call is not reached.
+		T := 1 + rand.int_max(PIECES - 1)
+		if wild {
+			A := 1 + (T + rand.int_max(PIECES - 2)) % (PIECES - 1)
+			words[0] = 0xD000 | u16(A * PIECE_SIZE - 1)
+			words[1] = 0xD000 | u16(T * PIECE_SIZE - 2)
+			for &w in words[A * PIECE_SIZE:][:PIECE_SIZE - 1] do w = 0x0000
+			words[A * PIECE_SIZE + PIECE_SIZE - 1] = 0xC000 | u16((T - A - 1) * PIECE_SIZE) & 0xFFF
+		}
+		x: Claim_Prog
+		claim_prog_init(t, &x, words[:], {BASE, piece()})
+		defer claim_prog_destroy(&x)
+		last := make([dynamic]string, context.temp_allocator)
+		for step in 0 ..= CHANGES {
+			err := update_checked(t, &x)
+			if err.kind != .None {
+				fell_back += 1
+				if len(last) > 0 do lost_guesses += 1
+			}
+			if !wild do testing.expect_value(t, err, functions.Update_Error{})
+			if testing.failed(t) {
+				log.errorf("program %d, step %d: %04x", n, step, words)
+				for key in facts.keys(&x.fs, context.temp_allocator) {
+					sb := strings.builder_make(context.temp_allocator)
+					facts.explain(&x.fs, key, &sb)
+					log.error(strings.to_string(sb))
+				}
+				return
+			}
+			now := guess_facts(&x)
+			guesses += len(now)
+			if len(now) > 0 do with_guesses += 1
+			notes := make([dynamic]string, context.temp_allocator)
+			for f in now do append(&notes, f.note)
+			slice.sort(notes[:])
+			if step > 0 && !slice.equal(notes[:], last[:]) do changed += 1
+			last = notes
+
+			addr := piece()
+			switch rand.int_max(wild ? 16 : 12) {
+			case 0, 1:
+				add_entry(t, &x, addr, rand.int_max(2) == 0, .User)
+			case 2, 3:
+				if f, ok := facts.peek(&x.fs, entry_key(addr)); ok do facts.retract(&x.fs, f.id)
+			case 4:
+				add_entry(t, &x, addr, rand.int_max(2) == 0, .Heuristic)
+			case 5:
+				// The user must not deny the entry at the same time, see claims_decide_what_counts.
+				if f, ok := facts.peek(&x.fs, entry_key(addr)); ok && f.source == .User do facts.retract(&x.fs, f.id)
+				user_says(t, &x, addr, rand.int_max(2) == 0)
+			case 6:
+				if f, ok := facts.peek(&x.fs, no_return_key(addr)); ok do facts.retract(&x.fs, f.id)
+			case 7:
+				facts.set_source_enabled(&x.fs, .Heuristic, !facts.source_enabled(&x.fs, .Heuristic))
+			case 8:
+				facts.set_source_enabled(&x.fs, .Proven, !facts.source_enabled(&x.fs, .Proven))
+			case 9:
+				facts.retract_by_producer(&x.fs, rand.int_max(2) == 0 ? x.a.guesser : x.a.producer)
+			case 10:
+				if facts.is_suppressed(&x.fs, entry_key(addr), .Heuristic) do facts.unsuppress(&x.fs, entry_key(addr), .Heuristic)
+				else do facts.suppress(&x.fs, entry_key(addr), .Heuristic)
+			case 11:
+				for w, i in words {
+					if w != 0x9409 || rand.int_max(2) == 0 do continue
+					key := facts.make_key(.Jump_Targets, facts.code(BASE + 2 * u64(i)))
+					if f, ok := facts.peek(&x.fs, key); ok do facts.retract(&x.fs, f.id)
+					else do facts.set_user(&x.fs, key, facts.Targets{addrs = {addr}, complete = true})
+				}
+			case 12:
+				if facts.is_suppressed(&x.fs, no_return_key(addr), .Proven) do facts.unsuppress(&x.fs, no_return_key(addr), .Proven)
+				else do facts.suppress(&x.fs, no_return_key(addr), .Proven)
+			case 13 ..< 16:
+				addr = BASE + 2 * PIECE_SIZE * u64(T)
+				user_says(t, &x, addr, true)
+				user_denies_entry(t, &x, addr)
+			}
+		}
+	}
+	log.infof("%d updates, %d with guesses (%d in all), the guesses changed %d times, %d updates fell back, %d of them with guesses before",
+		PROGRAMS * (CHANGES + 1), with_guesses, guesses, changed, fell_back, lost_guesses)
+	testing.expect(t, with_guesses > 500 && changed > 50, "too few guesses")
+	testing.expect(t, lost_guesses > 0, "no update with guesses fell back")
+}
+
+@(test)
+tail_guess_media_unit_fw :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	defer claim_prog_destroy(&x)
+	facts.store_init(&x.fs)
+	functions.analysis_init(&x.a, &x.fs)
+	if !testing.expect(t, fixture_init_hex(&x.f, MEDIA_UNIT_FW), "media_unit_fw.hex does not load") do return
+	media_unit_fw_facts(t, &x.f, &x.fs)
+	settle(t, &x)
+	expect_guess_facts(t, &x, {{0x5658, "tail call from 0x4f96"}})
+	testing.expect(t, 0x5658 in x.a.fns.index)
+}
+
+// Every build of the corpus, with the entries the CLI starts from. is_odd is found where only a
+// tail call reaches it, and every guess is a code symbol.
+@(test)
+tail_guesses_on_corpus :: proc(t: ^testing.T) {
+	if !os.is_dir(CORPUS_OUT) {
+		log.infof("skipped: %s is absent; build it with corpus/build.sh (Linux or WSL)", CORPUS_OUT)
+		return
+	}
+	builds, mutual_builds, guesses := 0, 0, 0
+	names: map[string]int // how often each symbol was guessed
+	defer {
+		for name in names do delete(name)
+		delete(names)
+	}
+	for dev in Corpus_Device {
+		mcu := corpus_device_names[dev]
+		profile, found := avr.find_profile(mcu)
+		if !testing.expectf(t, found, "no profile for %s", mcu) do continue
+		dir := fmt.tprintf("%s/%s", CORPUS_OUT, mcu)
+		infos, derr := os.read_all_directory_by_path(dir, context.allocator)
+		defer os.file_info_slice_delete(infos, context.allocator)
+		if !testing.expectf(t, derr == nil, "cannot list %s: %v", dir, derr) do continue
+		for fi in infos {
+			if !strings.has_suffix(fi.name, ".hex") do continue
+			name := strings.trim_suffix(fi.name, ".hex")
+			program, _, level := strings.partition(name, "-")
+			hex_path := corpus_output_path(dev, program, level, "hex", context.temp_allocator)
+			sym_path := corpus_output_path(dev, program, level, "sym", context.temp_allocator)
+			hex, herr := os.read_entire_file(hex_path, context.allocator)
+			defer delete(hex)
+			sym, serr := os.read_entire_file(sym_path, context.allocator)
+			defer delete(sym)
+			if !testing.expectf(t, herr == nil && serr == nil, "cannot read %s/%s: %v, %v", dir, name, herr, serr) do continue
+			syms, line, symok := corpus_parse_sym(string(sym))
+			defer delete(syms)
+			if !testing.expectf(t, symok, "%s:%d: malformed line", sym_path, line) do continue
+
+			x: Claim_Prog
+			defer claim_prog_destroy(&x)
+			facts.store_init(&x.fs)
+			functions.analysis_init(&x.a, &x.fs)
+			if !testing.expectf(t, fixture_init_hex(&x.f, string(hex), avr.config_for(profile)), "%s does not load", hex_path) do continue
+			media_unit_fw_facts(t, &x.f, &x.fs) // nothing in it is about that firmware
+			testing.expect_value(t, functions.update(&x.a, &x.f.store, &x.fs), functions.Update_Error{})
+			builds += 1
+
+			for f in guess_facts(&x) {
+				guesses += 1
+				symbol := ""
+				for s in syms {
+					switch s.kind {
+					case 'T', 't', 'W', 'w':
+						if s.addr == f.key.subject.addr && symbol == "" do symbol = s.name
+					}
+				}
+				if symbol in names do names[symbol] += 1
+				else if symbol != "" do names[strings.clone(symbol)] = 1
+				testing.expectf(t, symbol != "", "%s/%s: 0x%x (%s) is no code symbol", mcu, name, f.key.subject.addr, f.note)
+				testing.expectf(t, f.key.subject.addr in x.a.fns.index, "%s/%s: no function at 0x%x", mcu, name, f.key.subject.addr)
+			}
+			if program == "mutual" && (level == "O2" || level == "O3" || level == "Os") {
+				mutual_builds += 1
+				s, has := corpus_symbol_lookup(syms, "is_odd")
+				testing.expectf(t, has && s.addr in x.a.fns.index, "%s/%s: is_odd is no function", mcu, name)
+			}
+			free_all(context.temp_allocator)
+		}
+	}
+	list := make([dynamic]string, context.temp_allocator)
+	for name, n in names do append(&list, fmt.tprintf("%s %d", name, n))
+	slice.sort(list[:])
+	log.infof("%d guesses in %d corpus builds: %s", guesses, builds, strings.join(list[:], ", ", context.temp_allocator))
+	testing.expect_value(t, mutual_builds, 9)
 }

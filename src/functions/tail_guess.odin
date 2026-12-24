@@ -45,7 +45,7 @@ Guess :: struct {
 //   of W. No Function_Entry fact is among them, so the guesses can be added as Function_Entry
 //   facts derived from `rs`.
 // - whether `entry` is in `entries`.
-// - for each address in `jumps`, whether it is in `entries` and what `open` says about it.
+// - for each address in `jumps`, whether it is in `entries` and, if so, what `open` says about it.
 //   These are Function.jumps of W: the targets of all its jumps and of its constant calls to
 //   the next instruction, sorted and unique. The caller must compare them, as neither
 //   parameter is a fact read. The function's own list is not enough: the function ends at a

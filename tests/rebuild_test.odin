@@ -70,7 +70,7 @@ two_trees_init :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) {
 		RET,
 		rcall(R2, A2), RET,
 		rcall(A2, C), rjmp(0x118, 0x118),
-	}, {R, B, R2}, loc)
+	}, {R, B, R2}, loc = loc)
 	expect_built(t, x, {R, A, B, C, D, R2, A2}, loc)
 	expect_claims(t, x, {R2, A2}, loc)
 }

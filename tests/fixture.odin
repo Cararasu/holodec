@@ -22,13 +22,13 @@ Fixture :: struct {
 
 BASE :: u64(0x100)
 
-fixture_init :: proc(f: ^Fixture, words: []u16, cfg := avr.DEFAULT_CONFIG) {
+fixture_init :: proc(f: ^Fixture, words: []u16, cfg := avr.DEFAULT_CONFIG, base := BASE) {
 	data := make([]u8, len(words) * 2)
 	for w, i in words {
 		data[2 * i] = u8(w)
 		data[2 * i + 1] = u8(w >> 8)
 	}
-	fixture_init_bytes(f, data, BASE, cfg)
+	fixture_init_bytes(f, data, base, cfg)
 }
 
 // Takes ownership of `data` (allocated with context.allocator) as program memory at `base`.
