@@ -64,6 +64,9 @@ Architecture :: struct {
 	// The space instructions are fetched from. Code addresses are byte addresses in this space.
 	code_space: Space_Id,
 	code_bits:  u8,
+	// REG_NONE if the architecture has none. Always set it: the zero value is register 0, not
+	// REG_NONE. The stack grows down: a push lowers the register.
+	stack_pointer: Reg_Id,
 	// Names of opaque operations (sleep, watchdog reset, ...) used by ir.Op_Code.Intrinsic.
 	intrinsics: []string,
 }

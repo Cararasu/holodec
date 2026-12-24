@@ -1,8 +1,10 @@
 package functions
 
 import "core:slice"
+import "../arch"
 import "../blocks"
 import "../facts"
+import "../ir"
 
 // A jump that looks like a tail call to a function that is not a known entry.
 Guess :: struct {
@@ -35,6 +37,8 @@ Guess :: struct {
 // 7. No instruction of R has a byte between the first and the last byte of W - J: compilers
 //    don't put a function inside another one. And R does not contain the instruction after J,
 //    unless that is T: `rjmp test; body: ..; test: ..; brne body` is a loop.
+// 8. No path from T in R releases stack that R did not push itself, see releases_stack. Else
+//    T is an epilogue that restores the registers this function saved.
 //
 // The result changes only with
 // - the facts recorded in `rs`: those the walk of W reads, as all other code looked at is part
@@ -52,6 +56,10 @@ Guess :: struct {
 // the jumps still to be decided grows with every decision, so all these steps together are one
 // walk. It rejects most jumps inside a function. Each jump it does not reject costs a walk of R
 // and one of W - J, so a function made of n tail calls in a chain takes time quadratic in n.
+// Two more bounds that only made-up code comes near: after each decision the undecided jumps are
+// looked at again, which is quadratic in their number. And rule 8 visits a node of R again each
+// time its depth drops, so up to the size of R times the deepest push: 4 s for 48000 words
+// written for it, but linear for ordinary code.
 // Scratch goes to context.temp_allocator and is not freed here: the caller frees it.
 propose :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, open: map[u64]bool, rs: ^facts.Read_Set, allocator := context.allocator) -> (guesses: [dynamic]Guess, jumps: [dynamic]u64) {
 	guesses = make([dynamic]Guess, allocator)
@@ -117,6 +125,8 @@ propose :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64
 	}
 
 	reached, rest := part_make(&c), part_make(&c)
+	depth := make([]i64, len(c.instrs), context.temp_allocator)
+	work := make([dynamic]u32, context.temp_allocator)
 	for {
 		for grew := true; grew; {
 			grew = false
@@ -136,7 +146,7 @@ propose :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64
 
 		cand := pending[0]
 		ordered_remove(&pending, 0)
-		if is_tail_call(&c, cand.site, cand.target, common.span, &reached, &rest) {
+		if is_tail_call(&c, cand.site, cand.target, common.span, &reached, &rest) && !releases_stack(&c, &reached, depth, &work) {
 			append(&guesses, Guess{site = code_instr(&c, cand.site).addr, target = code_instr(&c, cand.target).addr})
 		}
 		decided(&common, cand, left_out, jumped_to)
@@ -145,7 +155,8 @@ propose :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64
 }
 
 // Rules 5 to 7 for the jump at node `site` to node `target`. `known` is the span of a part of
-// W - J, to give up early. `reached` and `rest` are scratch.
+// W - J, to give up early. `rest` is scratch, and so is `reached`, but if the result is true it
+// is R, starting with the target.
 @(private = "file")
 is_tail_call :: proc(c: ^Code, site, target: u32, known: [2]u64, reached, rest: ^Part) -> bool {
 	jump := code_instr(c, site)
@@ -177,6 +188,90 @@ is_tail_call :: proc(c: ^Code, site, target: u32, known: [2]u64, reached, rest: 
 	// If rule 7 is ever relaxed, the other two need checks of their own.
 	for node in reached.nodes do if in_span(code_instr(c, node), rest.span) do return false
 	return true
+}
+
+// Rule 8 for the code in `reached`, whose first node is where it is entered. True if some path
+// may pop more than it pushed. A return may: what it pops at depth 0 is the caller's return
+// address. Also true if the stack pointer gets a value that is not itself plus a constant, so a
+// function that sets up a frame (`out SPL, r28`) is not told from an epilogue that removes one.
+// That needs a real stack analysis.
+// `depth` is scratch, one per node: how many bytes the code has pushed at least when it gets
+// there. A node is looked at again only if that goes down, and it never goes below 0, so this
+// ends also for loops that push or pop. `work` is scratch too.
+@(private = "file")
+releases_stack :: proc(c: ^Code, reached: ^Part, depth: []i64, work: ^[dynamic]u32) -> bool {
+	for node in reached.nodes do depth[node] = max(i64)
+	clear(work)
+	depth[reached.nodes[0]] = 0
+	append(work, reached.nodes[0])
+	for len(work) > 0 {
+		node := pop(work)
+		pushed, known := stack_effect(c.s.fe.arch, blocks.instr_ops(c.s, c.instrs[node]))
+		if !known do return true
+		before := depth[node]
+		after := before + pushed
+		if after < 0 && !blocks.flow_of(c.s, c.instrs[node]).is_return do return true
+		for n in code_next(c, node) {
+			if n.kind == .Jump && n.to == 0 do continue // as in is_tail_call
+			// The callee pops the return address that the call pushed. A call to the next
+			// instruction may only reserve stack instead; missing that can only prevent a guess.
+			d := n.kind == .Call_Return ? before : after
+			if d >= depth[n.to] do continue
+			depth[n.to] = d
+			append(work, n.to)
+		}
+	}
+	return false
+}
+
+// How many bytes the ops of one instruction push, or pop if it is negative. A call pushes its
+// return address, a return pops it. Not `known` if the stack pointer gets a value that is not
+// itself plus a constant, also in a part of it only, or if a branch may skip the change.
+stack_effect :: proc(a: ^arch.Architecture, ops: []ir.Op) -> (pushed: i64, known: bool) {
+	if a.stack_pointer == arch.REG_NONE do return 0, false
+	branched := false
+	for op in ops {
+		if branched && writes_stack_pointer(a, op) do return 0, false
+		if op.code == .Branch do branched = true
+	}
+	offset := stack_offset(a, ops, ir.reg(a.stack_pointer, a.registers[a.stack_pointer].bits)) or_return
+	return -offset, true
+}
+
+// The value of `o` after `ops` as the distance from the stack pointer before them.
+@(private = "file")
+stack_offset :: proc(a: ^arch.Architecture, ops: []ir.Op, o: ir.Operand) -> (offset: i64, known: bool) {
+	is_sp := o.kind == .Reg && o.reg == a.stack_pointer
+	if !is_sp && o.kind != .Temp do return 0, false
+	#reverse for op, i in ops {
+		if is_sp {
+			if !writes_stack_pointer(a, op) do continue
+			if op.dst.reg != a.stack_pointer do return 0, false // a part of it, or more
+		} else if op.dst.kind != .Temp || op.dst.index != o.index {
+			continue
+		}
+		#partial switch op.code {
+		case .Copy:
+			return stack_offset(a, ops[:i], op.a)
+		case .Add:
+			x, y := op.a, op.b
+			if ir.is_const(x) do x, y = y, x
+			if !ir.is_const(y) do return 0, false
+			offset = stack_offset(a, ops[:i], x) or_return
+			return offset + ir.sign_extend(y.value, y.bits), true
+		case .Sub:
+			if !ir.is_const(op.b) do return 0, false
+			offset = stack_offset(a, ops[:i], op.a) or_return
+			return offset - ir.sign_extend(op.b.value, op.b.bits), true
+		}
+		return 0, false
+	}
+	return 0, is_sp
+}
+
+@(private = "file")
+writes_stack_pointer :: proc(a: ^arch.Architecture, op: ir.Op) -> bool {
+	return op.dst.kind == .Reg && arch.root_of(a, op.dst.reg) == arch.root_of(a, a.stack_pointer)
 }
 
 // Follows everything in `common` but the jumps left out. Two of those to the same target are

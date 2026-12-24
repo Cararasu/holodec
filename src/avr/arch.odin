@@ -140,6 +140,7 @@ the_arch := arch.Architecture{
 	spaces     = spaces[:],
 	code_space = PMEM,
 	code_bits  = CODE_BITS,
+	stack_pointer = SP,
 	intrinsics = intrinsic_names[:],
 }
 

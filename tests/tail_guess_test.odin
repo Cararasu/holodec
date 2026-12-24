@@ -3,9 +3,12 @@ package tests
 import "core:mem/virtual"
 import "core:slice"
 import "core:testing"
+import "../src/arch"
+import "../src/avr"
 import "../src/blocks"
 import "../src/facts"
 import "../src/functions"
+import "../src/ir"
 
 // Tail calls to addresses that are not known entries, on hand-assembled programs. 0xFFFF
 // cannot be lifted and fills gaps nothing may run into.
@@ -555,6 +558,177 @@ tail_guess_skips_overlap :: proc(t: ^testing.T) {
 	prog_init(t, &x, {0x940C, 0x0180, 0x0000, 0xCFFC, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0x9508}, {0x2f2, 0x300}, base = 0x2f0)
 	defer prog_destroy(&x)
 	expect_no_guesses(t, &x, 0x2f2, {0x2f0, 0x300})
+}
+
+@(test)
+tail_guess_skips_epilogue :: proc(t: ^testing.T) {
+	// An endless loop with one return in it. The registers are restored behind the only jump
+	// there, so rules 1 to 7 hold.
+	// 0x100  push r28
+	// 0x102  dec r24
+	// 0x104  brne 0x10a
+	// 0x106  nop
+	// 0x108  rjmp 0x10e
+	// 0x10a  nop
+	// 0x10c  rjmp 0x102
+	// 0x10e  pop r28
+	// 0x110  ret
+	expect_none_in(t, {0x93CF, 0x958A, 0xF411, 0x0000, 0xC002, 0x0000, 0xCFFA, 0x91CF, 0x9508}, {0x102, 0x10e})
+}
+
+// Rule 8, with a function that is nothing but `nop; rjmp target`.
+@(test)
+tail_guess_stack :: proc(t: ^testing.T) {
+	NOP      :: 0x0000
+	RET      :: 0x9508
+	PUSH_R28 :: 0x93CF
+	PUSH_R29 :: 0x93DF
+	POP_R28  :: 0x91CF
+	POP_R29  :: 0x91DF
+	DEC_R24  :: 0x958A
+	BREQ_1   :: 0xF009 // over the next instruction
+	Row :: struct {
+		name:   string,
+		target: []u16, // at 0x106
+		guess:  bool,
+	}
+	for row in ([]Row{
+		{"pushes and pops", {PUSH_R28, PUSH_R29, POP_R29, POP_R28, RET}, true},
+		{"one pop too many", {PUSH_R28, POP_R28, POP_R29, RET}, false},
+		{"returns with something pushed", {PUSH_R28, RET}, true},
+		{"reti", {PUSH_R28, POP_R28, 0x9518}, true},
+		{"tail-calls the function itself", {POP_R28, 0xCFFB}, false},
+
+		{"balanced branch", {BREQ_1, NOP, PUSH_R28, BREQ_1, NOP, POP_R28, RET}, true},
+		// The deeper way into the join comes last, or first.
+		{"pop on the way not taken", {PUSH_R28, BREQ_1, POP_R28, POP_R28, RET}, false},
+		{"pop on the way taken", {PUSH_R28, 0xF011, NOP, 0xC001, POP_R28, POP_R28, RET}, false},
+		{"pop at depth 0 on one way only", {BREQ_1, POP_R28, RET}, false},
+
+		{"loop that pushes", {PUSH_R28, DEC_R24, 0xF7E9, RET}, true},
+		{"loop that pushes, one pop", {PUSH_R28, DEC_R24, 0xF7E9, POP_R28, RET}, true},
+		{"loop that pops", {PUSH_R28, PUSH_R28, PUSH_R28, POP_R28, DEC_R24, 0xF7E9, RET}, false},
+		{"loop that pushes and pops", {PUSH_R28, POP_R28, DEC_R24, 0xF7E1, RET}, true},
+
+		// rcall to a ret behind the target's own
+		{"call", {PUSH_R28, 0xD002, POP_R28, RET, RET}, true},
+		{"call, then a pop", {0xD002, POP_R28, RET, RET}, false},
+
+		{"reads SP", {PUSH_R28, 0xB7CD, 0xB7DE, POP_R28, RET}, true},
+		{"writes SPL", {PUSH_R28, 0xBFCD, RET}, false},
+		{"writes SPH", {PUSH_R28, 0xBFDE, RET}, false},
+		{"writes SPL with sts", {PUSH_R28, 0x93C0, 0x005D, RET}, false},
+	}) {
+		words := make([dynamic]u16)
+		defer delete(words)
+		append(&words, NOP, 0xC001, 0xFFFF) // rjmp 0x106
+		append(&words, ..row.target)
+		x: Prog
+		prog_init(t, &x, words[:], {0x100})
+		defer prog_destroy(&x)
+		reads: facts.Read_Set
+		facts.read_set_init(&reads)
+		defer facts.read_set_destroy(&reads)
+		got, jumps := functions.propose(&x.f.store, &x.fs, 0x100, x.entries, x.open, &reads)
+		defer delete(got)
+		defer delete(jumps)
+		testing.expectf(t, slice.contains(jumps[:], 0x106), "%s: no jump to the target", row.name)
+		want: []functions.Guess = {{0x102, 0x106}}
+		testing.expectf(t, slice.equal(got[:], row.guess ? want : {}), "%s: guesses %x", row.name, got)
+	}
+
+	// The first target pushes what the second one pops: only the second one is no function.
+	// 0x100  nop
+	// 0x102  rjmp 0x106
+	// 0x106  push r28
+	// 0x108  rjmp 0x10c
+	// 0x10c  pop r28
+	// 0x10e  ret
+	x: Prog
+	prog_init(t, &x, {NOP, 0xC001, 0xFFFF, PUSH_R28, 0xC001, 0xFFFF, POP_R28, RET}, {0x100})
+	defer prog_destroy(&x)
+	expect_guesses(t, &x, 0x100, {{0x102, 0x106}})
+}
+
+@(test)
+stack_effect_of_avr_instructions :: proc(t: ^testing.T) {
+	three_bytes := avr.DEFAULT_CONFIG
+	three_bytes.profile.pc_bytes = 3
+	Row :: struct {
+		word:   u16,
+		pushed: [2]i64, // with 2 and 3 byte return addresses
+		known:  bool,
+	}
+	for row in ([]Row{
+		{0x0000, {0, 0}, true},   // nop
+		{0x93CF, {1, 1}, true},   // push r28
+		{0x91CF, {-1, -1}, true}, // pop r28
+		{0xD002, {2, 3}, true},   // rcall
+		{0x9509, {2, 3}, true},   // icall
+		{0x9508, {-2, -3}, true}, // ret
+		{0x9518, {-2, -3}, true}, // reti
+		{0xB7CD, {0, 0}, true},   // in r28, SPL
+		{0xBFCD, {0, 0}, false},  // out SPL, r28
+		{0xBFDE, {0, 0}, false},  // out SPH, r29
+	}) {
+		for cfg, i in ([]avr.Config{avr.DEFAULT_CONFIG, three_bytes}) {
+			f: Fixture
+			fixture_init(&f, {row.word}, cfg)
+			defer fixture_destroy(&f)
+			idx, ok := blocks.get(&f.store, BASE)
+			testing.expect(t, ok)
+			pushed, known := functions.stack_effect(f.fe.arch, blocks.instr_ops(&f.store, idx))
+			testing.expectf(t, pushed == row.pushed[i] && known == row.known, "%04x: %d %v", row.word, pushed, known)
+		}
+	}
+}
+
+// Shapes AVR does not have, on a stack pointer with a lower half of its own.
+@(test)
+stack_effect_of_other_shapes :: proc(t: ^testing.T) {
+	registers := [?]arch.Register{
+		{name = "sp", bits = 32, parent = arch.REG_NONE},
+		{name = "spl", bits = 16, parent = 0},
+		{name = "fp", bits = 32, parent = arch.REG_NONE},
+	}
+	a := arch.Architecture{registers = registers[:], stack_pointer = 0}
+	SP, SPL, FP := ir.reg(0, 32), ir.reg(1, 16), ir.reg(2, 32)
+	T0 := ir.Operand{kind = .Temp, bits = 32, index = 0}
+	T1 := ir.Operand{kind = .Temp, bits = 32, index = 1}
+	n :: proc(v: i64) -> ir.Operand { return ir.imm(u64(v), 32) }
+	Row :: struct {
+		name:   string,
+		ops:    []ir.Op,
+		pushed: i64,
+		known:  bool,
+	}
+	for row in ([]Row{
+		{"none", {}, 0, true},
+		{"constant first", {{code = .Add, dst = SP, a = n(8), b = SP}}, -8, true},
+		{"add a negative constant", {{code = .Add, dst = SP, a = SP, b = n(-8)}}, 8, true},
+		{"twice", {{code = .Sub, dst = SP, a = SP, b = n(4)}, {code = .Sub, dst = SP, a = SP, b = n(4)}}, 8, true},
+		{"back to the old value", {{code = .Copy, dst = T0, a = SP}, {code = .Sub, dst = SP, a = SP, b = n(4)}, {code = .Copy, dst = SP, a = T0}}, 0, true},
+		{"through two temporaries", {{code = .Sub, dst = T0, a = SP, b = n(4)}, {code = .Sub, dst = T1, a = T0, b = n(4)}, {code = .Copy, dst = SP, a = T1}}, 8, true},
+		{"another register changes", {{code = .Copy, dst = FP, a = SP}}, 0, true},
+		{"another register", {{code = .Copy, dst = SP, a = FP}}, 0, false},
+		{"another register plus a constant", {{code = .Add, dst = SP, a = FP, b = n(4)}}, 0, false},
+		{"a constant", {{code = .Copy, dst = SP, a = n(4)}}, 0, false},
+		{"minus itself", {{code = .Sub, dst = SP, a = n(4), b = SP}}, 0, false},
+		{"minus a register", {{code = .Sub, dst = SP, a = SP, b = FP}}, 0, false},
+		{"plus a register", {{code = .Add, dst = SP, a = SP, b = FP}}, 0, false},
+		{"aligned", {{code = .And, dst = SP, a = SP, b = n(-16)}}, 0, false},
+		{"undefined", {{code = .Undefined, dst = SP}}, 0, false},
+		{"a part", {{code = .Copy, dst = SPL, a = ir.imm(0, 16)}}, 0, false},
+		{"a part, then a push", {{code = .Copy, dst = SPL, a = ir.imm(0, 16)}, {code = .Sub, dst = SP, a = SP, b = n(4)}}, 0, false},
+		{"skipped by a branch", {{code = .Branch, a = ir.imm(1, 1), b = n(0)}, {code = .Sub, dst = SP, a = SP, b = n(4)}}, 0, false},
+		{"before a branch", {{code = .Sub, dst = SP, a = SP, b = n(4)}, {code = .Branch, a = ir.imm(1, 1), b = n(0)}}, 4, true},
+	}) {
+		pushed, known := functions.stack_effect(&a, row.ops)
+		testing.expectf(t, pushed == row.pushed && known == row.known, "%s: %d %v", row.name, pushed, known)
+	}
+	a.stack_pointer = arch.REG_NONE
+	_, known := functions.stack_effect(&a, nil)
+	testing.expect(t, !known)
 }
 
 // A fact that changes a walk must make the guesses stale, an entry must not.

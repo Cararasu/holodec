@@ -266,7 +266,8 @@ editing or deleting the file.
 ## Functions
 
 Package `functions` groups layer 1's instructions into functions. It imports `blocks` and
-`facts`; nothing in layer 1 imports it, and it never changes a lifted instruction.
+`facts`, and `ir` and `arch` to read what an instruction does to the stack; nothing in layer 1
+imports it, and it never changes a lifted instruction.
 
 * A function is an entry plus everything reachable from it without following a call. `build`
   walks one function; `compose` builds one for every function discovery found, and these are
@@ -334,7 +335,8 @@ Package `functions` groups layer 1's instructions into functions. It imports `bl
   it is the only way to its target, the code there never comes back to the rest of the function
   and lies completely outside it, and the instruction after the jump is not reached from there
   (a rotated loop). A jump from there to the function's own entry is a tail call, not coming
-  back: `is_even` and `is_odd` jump to each other. Excluded are functions that start with a jump (vector slots, thunks),
+  back: `is_even` and `is_odd` jump to each other. The code there must also not release stack
+  it did not push itself. Excluded are functions that start with a jump (vector slots, thunks),
   `brne .+2; rjmp far` and the same with skips, targets of `Jump_Targets` facts, and open
   functions. The comment on `propose` has the exact rules.
 * A function is **open** (`function_open`) if it has an unknown exit or tail-calls an open or
@@ -344,9 +346,13 @@ Package `functions` groups layer 1's instructions into functions. It imports `bl
   parameters, which the caller has to compare itself: for the function's entry and for every
   jump target `propose` returns. `Function.jumps` is not enough, as the function ends at a
   guessed entry but the search for guesses goes on in the code behind it.
-* The rules know nothing about the stack. Known false guess: the epilogue behind an endless
-  loop with a single `return` in it, reached by one jump and returning on its own (twice in
-  `media_unit_fw.hex`, e.g. at 0x1554).
+* The stack rule tells an epilogue (behind an endless loop with a single `return` in it, say)
+  from a function: at some point it pops a register that the code before the jump pushed. The
+  effect of an instruction is read from its lifted ops and `Architecture.stack_pointer`
+  (`stack_effect`). If the stack pointer gets any value but itself plus a constant, there is no
+  guess. So a tail-called function that sets up a frame through SP (`out SPL, r28`) is missed;
+  finding it needs the stack analysis of a later phase. An epilogue that restores nothing
+  (only `ret`) still looks like a function.
 
 ## How the semantics are checked
 
