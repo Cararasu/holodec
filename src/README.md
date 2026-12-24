@@ -1,7 +1,7 @@
 # holodec (Odin rewrite)
 
-Layered decompiler. Layers 0 and 1 exist for classic AVR, plus the fact store that layer 2
-builds on.
+Layered decompiler. Layers 0 and 1 exist for classic AVR, plus the start of layer 2: the fact
+store and function composition.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -11,7 +11,9 @@ L1  blocks   (addr) -> decoded instruction + flat lifted IR, cached;
     avr      AVR decoder, lifter, register file and device profiles
 L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              rule, read sets, project file
-L2+          function composition, signatures, SSA, AST: not written yet
+    functions  functions composed from blocks and facts: own CFG, calls,
+             tail calls, shared code (not used by holodec.exe yet)
+L2+          call graph, signatures, SSA, AST: not written yet
 ```
 
 ## Build and test
@@ -247,6 +249,32 @@ and `-noreturn=ADDR` add `User` facts with note "command line"; `-no-heuristic` 
 writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
 is worse than retyping a flag. A saved `-noentry` or `-no-heuristic` is undone only by
 editing or deleting the file.
+
+## Functions
+
+Package `functions` groups layer 1's instructions into functions. It imports `blocks` and
+`facts`; nothing in layer 1 imports it, and it never changes a lifted instruction.
+
+* A function is an entry plus everything reachable from it without following a call. `build`
+  walks one function; `compose` builds one for every function discovery found, and these are
+  also the known entries. Calls and tail calls are listed in `Function.calls`.
+* A jump, constant or from a `Jump_Targets` fact, to another known entry is a **tail call** and
+  is not followed; a jump to the function's own entry is a loop. Everything else is followed,
+  also a branch, skip or fall-through into another entry, so **shared code** belongs to every
+  function that reaches it. `owners` gives the functions of an instruction, `ranges` the byte
+  ranges of a function.
+* Each function has its own blocks, formed by `blocks.form_block` from its own leaders. With
+  discovery's leaders, a jump from another function into the middle of this one would change
+  its blocks although nothing it read changed. Discovery's blocks are the same or smaller.
+* A function depends only on the lifted instructions, the facts in `Function.reads` (read by
+  key, never enumerated) and which of `Function.jumps` are entries. The entry set is a
+  parameter, not a fact read, so `is_stale` does not notice a changed entry; the caller has to
+  compare `jumps` with the entries.
+* `returns` covers the function's own code only, not what it tail-calls. `unknown_exit` means
+  control can go somewhere unknown: a computed jump or branch that facts do not fully give, or
+  an address that could not be lifted. An empty `Jump_Targets` list, even a complete one, says
+  nothing about where the jump goes, so it is an unknown exit too. An unresolved call is
+  assumed to return.
 
 ## How the semantics are checked
 
