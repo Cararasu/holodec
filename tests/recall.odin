@@ -293,9 +293,9 @@ recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := conte
 	if len(bin.entry_points) == 0 {
 		if _, ferr := facts.add_reset_vector(&fs, 0); ferr != .None do return nil, nil, nil, .Seed
 	}
-	vectors := avr.vector_table_entries(&bin.memory, &cfg)
+	vectors, source := avr.vector_table_entries(&bin.memory, &cfg)
 	defer delete(vectors)
-	if eerr := blocks.add_entry_facts(&fs, vectors[:], "vector table"); eerr.kind != .None do return nil, nil, nil, .Seed
+	if _, ferr := facts.add_entries(&fs, vectors[:], source, "vector table"); ferr != .None do return nil, nil, nil, .Seed
 	if !recall_seeds_without_symbols(&fs) do return nil, nil, nil, .Symbol_Seed
 
 	d := blocks.discover_facts(&store, &fs)

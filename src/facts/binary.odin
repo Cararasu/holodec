@@ -3,7 +3,9 @@ package facts
 import "../arch"
 import "../loader"
 
-// Function entries claimed by the file format, all with source Binary_Metadata:
+// Function entries. Those the file format claims have source Binary_Metadata, and so does the
+// reset vector; add_entries takes lists from elsewhere, with the source the caller gives.
+// The file format claims:
 // - every entry point (note "entry point", add_entry_points);
 // - every function symbol (ELF STT_FUNC) in `code_space`, named and sized (note "symbol",
 //   add_symbols). Symbols in other spaces are data and are ignored, and so are Object symbols
@@ -46,6 +48,19 @@ add_symbols :: proc(fs: ^Store, bin: ^loader.Binary, code_space: arch.Space_Id) 
 add_entry_points :: proc(fs: ^Store, bin: ^loader.Binary) -> (n: int, err: Error) {
 	for addr in bin.entry_points {
 		add(fs, make_key(.Function_Entry, code(addr)), Entry_Info{is_entry = true}, .Binary_Metadata, "entry point") or_return
+		n += 1
+	}
+	return n, .None
+}
+
+// Adds "is an entry" facts for a list of addresses that is not in the file format, e.g. the
+// interrupt vectors a frontend finds; `note` says where the list comes from ("vector table").
+// Facts are added in list order: for one address listed twice the first wins the tie, except
+// that a second User fact retracts the first (see add). On an error `addrs[n]` is the refused
+// address and the ones before it stay added.
+add_entries :: proc(fs: ^Store, addrs: []u64, source: Source, note := "") -> (n: int, err: Error) {
+	for addr in addrs {
+		add(fs, make_key(.Function_Entry, code(addr)), Entry_Info{is_entry = true}, source, note) or_return
 		n += 1
 	}
 	return n, .None

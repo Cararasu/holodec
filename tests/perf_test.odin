@@ -41,10 +41,10 @@ media_unit_fw_facts :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, loc :=
 	testing.expectf(t, ferr == .None, "cannot add the binary's entries: %v", ferr, loc = loc)
 	_, ferr = facts.add_default_entry(fs, &f.bin, 0)
 	testing.expectf(t, ferr == .None, "cannot add the default entry: %v", ferr, loc = loc)
-	vectors := avr.vector_table_entries(&f.bin.memory, &f.cfg)
+	vectors, source := avr.vector_table_entries(&f.bin.memory, &f.cfg)
 	defer delete(vectors)
-	err := blocks.add_entry_facts(fs, vectors[:], "vector table")
-	testing.expectf(t, err.kind == .None, "cannot add the vector table entries: %v", err, loc = loc)
+	_, ferr = facts.add_entries(fs, vectors[:], source, "vector table")
+	testing.expectf(t, ferr == .None, "cannot add the vector table entries: %v", ferr, loc = loc)
 }
 
 @(test)

@@ -5,7 +5,6 @@ import "core:os"
 import "core:strings"
 import "arch"
 import "avr"
-import "blocks"
 import "facts"
 import "loader"
 
@@ -56,8 +55,8 @@ session_option :: proc(opts: ^Session_Options, arg: string) -> bool {
 }
 
 // Builds the fact store in this order: the project file, binary metadata, the reset vector
-// (only when the file gives no entry point and without -no-default-entry), the vector-table
-// heuristic, then the command-line flags. Suppressions and disabled sources from the file
+// (only when the file gives no entry point and without -no-default-entry), the vector
+// table, then the command-line flags. Suppressions and disabled sources from the file
 // therefore apply to the recomputed facts, and command-line facts replace the file's user
 // facts on the same key. Saving is a separate step (session_save), so main can still refuse
 // the run first. Exits on any error.
@@ -92,10 +91,10 @@ session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binar
 			os.exit(1)
 		}
 	}
-	vectors := avr.vector_table_entries(&bin.memory, cfg)
+	vectors, source := avr.vector_table_entries(&bin.memory, cfg)
 	defer delete(vectors)
-	if eerr := blocks.add_entry_facts(fs, vectors[:], "vector table"); eerr.kind != .None {
-		fmt.eprintfln("cannot add entry 0x%04x as a fact: %v %v", vectors[eerr.index].addr, eerr.kind, eerr.fact)
+	if n, ferr := facts.add_entries(fs, vectors[:], source, "vector table"); ferr != .None {
+		fmt.eprintfln("cannot add entry 0x%04x as a fact: %v", vectors[n], ferr)
 		os.exit(1)
 	}
 	for f in opts.flags {

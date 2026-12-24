@@ -3,9 +3,10 @@ package tests
 // Interrupt vector entries: from the device profile when the device is known, from the
 // heuristic otherwise.
 
+import "core:slice"
 import "core:testing"
 import "../src/avr"
-import "../src/blocks"
+import "../src/facts"
 import "../src/loader"
 
 @(private = "file")
@@ -66,7 +67,7 @@ generic_avr5_image :: proc() -> loader.Memory_Map {
 }
 
 @(private = "file")
-vectors_for :: proc(t: ^testing.T, mem: ^loader.Memory_Map, device: string, loc := #caller_location) -> [dynamic]blocks.Entry {
+vectors_for :: proc(t: ^testing.T, mem: ^loader.Memory_Map, device: string, loc := #caller_location) -> ([dynamic]u64, facts.Source) {
 	cfg := avr.DEFAULT_CONFIG
 	if device != "" {
 		p, ok := avr.find_profile(device)
@@ -84,30 +85,25 @@ addr_range :: proc(first, last, step: u64) -> [dynamic]u64 {
 }
 
 @(private = "file")
-expect_vectors :: proc(t: ^testing.T, got: []blocks.Entry, want: []u64, source: blocks.Entry_Source, loc := #caller_location) {
-	same := len(got) == len(want)
-	for e, i in got {
-		if !same do break
-		same = e.addr == want[i] && e.source == source
-	}
-	testing.expectf(t, same, "got %v, want %x as %v", got, want, source, loc = loc)
+expect_vectors :: proc(t: ^testing.T, got: []u64, got_source: facts.Source, want: []u64, source: facts.Source, loc := #caller_location) {
+	testing.expectf(t, slice.equal(got, want) && got_source == source, "got %x as %v, want %x as %v", got, got_source, want, source, loc = loc)
 }
 
 // The heuristic as it was before vectors came from the profile; the reference for
 // DEFAULT_CONFIG.
 @(private = "file")
-old_vector_table_entries :: proc(mem: ^loader.Memory_Map, allocator := context.allocator) -> [dynamic]blocks.Entry {
-	entries := make([dynamic]blocks.Entry, allocator)
+old_vector_table_entries :: proc(mem: ^loader.Memory_Map, allocator := context.allocator) -> [dynamic]u64 {
+	addrs := make([dynamic]u64, allocator)
 	first, ok := avr.decode_at(mem, 0)
-	if !ok || (first.mnemonic != .Jmp && first.mnemonic != .Rjmp) do return entries
+	if !ok || (first.mnemonic != .Jmp && first.mnemonic != .Rjmp) do return addrs
 	reset := avr.jump_target(first, 0, avr.CODE_WRAP)
 	slot := u64(first.size)
 	for addr := slot; addr < reset; addr += slot {
 		inst, inst_ok := avr.decode_at(mem, addr)
 		if !inst_ok || (inst.mnemonic != .Jmp && inst.mnemonic != .Rjmp) do break
-		append(&entries, blocks.Entry{addr, .Heuristic})
+		append(&addrs, addr)
 	}
-	return entries
+	return addrs
 }
 
 @(test)
@@ -117,13 +113,13 @@ vectors_from_profile_arduino_hex :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, err.kind, loader.Ihex_Error_Kind.None) do return
 	want := addr_range(0x04, 0x64, 4)
 
-	from_profile := vectors_for(t, &bin.memory, "atmega328p")
+	from_profile, profile_source := vectors_for(t, &bin.memory, "atmega328p")
 	defer delete(from_profile)
-	expect_vectors(t, from_profile[:], want[:], .Binary_Entry)
+	expect_vectors(t, from_profile[:], profile_source, want[:], .Binary_Metadata)
 
-	heuristic := vectors_for(t, &bin.memory, "")
+	heuristic, heuristic_source := vectors_for(t, &bin.memory, "")
 	defer delete(heuristic)
-	expect_vectors(t, heuristic[:], want[:], .Heuristic)
+	expect_vectors(t, heuristic[:], heuristic_source, want[:], .Heuristic)
 }
 
 @(test)
@@ -131,16 +127,16 @@ vectors_profile_stops_at_count :: proc(t: ^testing.T) {
 	mem := atmega8_overrun_image()
 	defer loader.memory_destroy(&mem)
 
-	from_profile := vectors_for(t, &mem, "atmega8")
+	from_profile, profile_source := vectors_for(t, &mem, "atmega8")
 	defer delete(from_profile)
 	want := addr_range(0x02, 0x24, 2)
-	expect_vectors(t, from_profile[:], want[:], .Binary_Entry)
+	expect_vectors(t, from_profile[:], profile_source, want[:], .Binary_Metadata)
 
 	// The heuristic also takes the code at 0x26: the bug the profile fixes.
-	heuristic := vectors_for(t, &mem, "")
+	heuristic, heuristic_source := vectors_for(t, &mem, "")
 	defer delete(heuristic)
 	want_heuristic := addr_range(0x02, 0x26, 2)
-	expect_vectors(t, heuristic[:], want_heuristic[:], .Heuristic)
+	expect_vectors(t, heuristic[:], heuristic_source, want_heuristic[:], .Heuristic)
 }
 
 @(test)
@@ -159,11 +155,11 @@ vectors_accept_reti_and_short_jumps :: proc(t: ^testing.T) {
 		mem := image_memory(w)
 		defer loader.memory_destroy(&mem)
 
-		got := vectors_for(t, &mem, "atmega328p")
+		got, source := vectors_for(t, &mem, "atmega328p")
 		defer delete(got)
 		want := addr_range(0x10, 0x64, 4)
 		inject_at(&want, 0, 0x04, 0x08)
-		expect_vectors(t, got[:], want[:], .Binary_Entry)
+		expect_vectors(t, got[:], source, want[:], .Binary_Metadata)
 	}
 	// atmega8 (19 x 2): jmp does not fit a 2-byte slot, so it is no vector. Slot 1 holds a
 	// jmp whose second word fills slot 2; the rjmp slots after it are still read.
@@ -176,10 +172,10 @@ vectors_accept_reti_and_short_jumps :: proc(t: ^testing.T) {
 		mem := image_memory(w)
 		defer loader.memory_destroy(&mem)
 
-		got := vectors_for(t, &mem, "atmega8")
+		got, source := vectors_for(t, &mem, "atmega8")
 		defer delete(got)
 		want := addr_range(0x06, 0x24, 2)
-		expect_vectors(t, got[:], want[:], .Binary_Entry)
+		expect_vectors(t, got[:], source, want[:], .Binary_Metadata)
 	}
 	// A jmp at address 0 on a device with 2-byte slots means there is no vector table.
 	{
@@ -189,9 +185,9 @@ vectors_accept_reti_and_short_jumps :: proc(t: ^testing.T) {
 		mem := image_memory(w)
 		defer loader.memory_destroy(&mem)
 
-		got := vectors_for(t, &mem, "atmega8")
+		got, source := vectors_for(t, &mem, "atmega8")
 		defer delete(got)
-		expect_vectors(t, got[:], nil, .Binary_Entry)
+		expect_vectors(t, got[:], source, nil, .Binary_Metadata)
 	}
 }
 
@@ -209,10 +205,10 @@ vectors_reset_rjmp_in_jmp_table :: proc(t: ^testing.T) {
 	mem := image_memory(w)
 	defer loader.memory_destroy(&mem)
 
-	got := vectors_for(t, &mem, "atmega328p")
+	got, source := vectors_for(t, &mem, "atmega328p")
 	defer delete(got)
 	want := addr_range(0x04, 0x64, 4)
-	expect_vectors(t, got[:], want[:], .Binary_Entry)
+	expect_vectors(t, got[:], source, want[:], .Binary_Metadata)
 }
 
 @(test)
@@ -225,9 +221,9 @@ vectors_stop_at_reset_target_inside_table :: proc(t: ^testing.T) {
 	mem := image_memory(w)
 	defer loader.memory_destroy(&mem)
 
-	got := vectors_for(t, &mem, "atmega328p")
+	got, source := vectors_for(t, &mem, "atmega328p")
 	defer delete(got)
-	expect_vectors(t, got[:], []u64{0x04, 0x08}, .Binary_Entry)
+	expect_vectors(t, got[:], source, []u64{0x04, 0x08}, .Binary_Metadata)
 }
 
 @(test)
@@ -235,16 +231,16 @@ vectors_generic_core_uses_slot_size :: proc(t: ^testing.T) {
 	mem := generic_avr5_image()
 	defer loader.memory_destroy(&mem)
 
-	got := vectors_for(t, &mem, "avr5")
+	got, source := vectors_for(t, &mem, "avr5")
 	defer delete(got)
 	want := addr_range(0x04, 0x1C, 4)
-	expect_vectors(t, got[:], want[:], .Heuristic)
+	expect_vectors(t, got[:], source, want[:], .Heuristic)
 
 	// Without a slot size the heuristic takes the 2-byte rjmp as the slot size and stops
 	// at the nop that pads slot 0.
-	unknown := vectors_for(t, &mem, "")
+	unknown, unknown_source := vectors_for(t, &mem, "")
 	defer delete(unknown)
-	expect_vectors(t, unknown[:], nil, .Heuristic)
+	expect_vectors(t, unknown[:], unknown_source, nil, .Heuristic)
 }
 
 @(test)
@@ -275,13 +271,10 @@ vectors_unknown_device_matches_old_heuristic :: proc(t: ^testing.T) {
 	for c in cases {
 		want := old_vector_table_entries(c.mem)
 		defer delete(want)
-		got := vectors_for(t, c.mem, "")
+		got, source := vectors_for(t, c.mem, "")
 		defer delete(got)
-		testing.expectf(t, len(got) == len(want), "%s: got %v, want %v", c.name, got, want)
-		for e, i in got {
-			if i >= len(want) do break
-			testing.expectf(t, e == want[i], "%s: entry %d is %v, want %v", c.name, i, e, want[i])
-		}
+		testing.expectf(t, slice.equal(got[:], want[:]), "%s: got %x, want %x", c.name, got, want)
+		testing.expectf(t, source == .Heuristic, "%s: source %v", c.name, source)
 		if len(want) > 0 do nonempty += 1
 	}
 	// The comparison means something only if the old heuristic found vectors somewhere.

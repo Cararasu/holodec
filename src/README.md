@@ -51,8 +51,8 @@ prints the options (see below).
   in one space are an error.
 * Entries: the format's entry points (ELF `e_entry` when it maps to code, a HEX start record
   03/05); only when there are none is 0, the reset vector, added
-  (`facts.add_default_entry`). `-no-default-entry` drops that 0 but not the vector heuristic;
-  `-entry=` and the vector heuristic are added in any case
+  (`facts.add_default_entry`). `-no-default-entry` drops that 0 but not the vector table;
+  `-entry=` and the vector table are added in any case
   (facts can still remove them: `-noentry=`, `-no-heuristic`, a project file). With no
   entries at all holodec exits with "no entry points; give -entry=ADDR".
 * Symbols from `.symtab` go to `Binary.symbols` with size, kind (`Function`, `Object`, `Other`
@@ -108,7 +108,7 @@ From the profile come:
   avr1 has no RAM region, and `pmem` has no regions;
 * the interrupt vectors (`avr.vector_table_entries`): the table is read only if address 0
   holds `jmp` or `rjmp`. With a vector count, slots 1 .. count-1 that hold `jmp`, `rjmp` or
-  `reti` become `Binary_Entry` entries, up to the reset target. `jmp` counts only in 4-byte
+  `reti` become `Binary_Metadata` entries, up to the reset target. `jmp` counts only in 4-byte
   slots (a `jmp` at 0 on a device with 2-byte slots means there is no table); `rjmp` counts
   in either size, because linker relaxation shortens vectors. Without a vector count
   (generic cores, unknown device) the old "jumps before the reset target" heuristic runs
@@ -212,8 +212,9 @@ point; function symbols do not count as one. `add_binary` calls `add_symbols`, t
 discovery-recall evaluation (`discovery_recall_against_elf_symbols`, see "How the semantics
 are checked") measures discovery against the symbols, so it must not call `add_symbols`; it
 keeps the entry points and the reset vector instead of disabling all of `Binary_Metadata`.
-Entry lists from a frontend become facts through `blocks.add_entry_facts` (the vector-table
-guess is `Heuristic`).
+Address lists from a frontend become facts through `add_entries`, with the source the frontend
+gives: the vector table is `Binary_Metadata` when the device profile gives its slot count, and
+`Heuristic` when it is guessed.
 
 **Project file.** `<file.hex>.holodec.json`, or `-project=FILE`, holds the user facts
 (disabled ones marked `"disabled": true`), the suppressions and the disabled sources.
@@ -230,8 +231,8 @@ because a silent default would quietly change the analysis. `project_save` write
 `<path>.tmp` and renames it over the file, so a failed write keeps the old file.
 
 **Command line.** `src/session.odin` builds the store in this order: project file, binary
-metadata, reset vector (`add_default_entry`, skipped with `-no-default-entry`), vector-table
-heuristic, command-line flags. So saved suppressions
+metadata, reset vector (`add_default_entry`, skipped with `-no-default-entry`), vector
+table, command-line flags. So saved suppressions
 apply to the recomputed facts, and flags replace saved user facts on the same key. `-save`
 writes only after discovery found at least one entry, so a run that exits with "no entry
 points" changes no file.

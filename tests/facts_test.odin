@@ -6,7 +6,6 @@ import "core:strings"
 import "core:testing"
 import "../src/arch"
 import "../src/avr"
-import "../src/blocks"
 import "../src/facts"
 import "../src/loader"
 
@@ -997,35 +996,38 @@ binary_reset_vector_entry :: proc(t: ^testing.T) {
 }
 
 @(test)
-entries_map_to_fact_sources :: proc(t: ^testing.T) {
+add_entries_keeps_source_and_order :: proc(t: ^testing.T) {
 	fs: facts.Store
 	facts.store_init(&fs)
 	defer facts.store_destroy(&fs)
 
-	entries := []blocks.Entry{{0, .Binary_Entry}, {4, .Heuristic}, {0x28, .User}}
-	err := blocks.add_entry_facts(&fs, entries, "test list")
-	testing.expect_value(t, err, blocks.Entry_Error{})
-	expect_entry(t, &fs, 0, .Binary_Metadata, "test list")
-	expect_entry(t, &fs, 4, .Heuristic, "test list")
-	expect_entry(t, &fs, 0x28, .User, "test list")
-	testing.expect_value(t, len(fs.facts), 3)
+	// Every source is stored as given. The facts are added in list order, so ids follow it.
+	base := u64(0)
+	for source in facts.Source {
+		addrs := [?]u64{base + 4, base, base + 8}
+		before := len(fs.facts)
+		n, err := facts.add_entries(&fs, addrs[:], source, "test list")
+		testing.expect_value(t, err, facts.Error.None)
+		testing.expect_value(t, n, len(addrs))
+		if !testing.expect_value(t, len(fs.facts), before + len(addrs)) do return
+		for addr, i in addrs {
+			testing.expect_value(t, fs.facts[before + i].key, entry_key(addr))
+			expect_entry(t, &fs, addr, source, "test list")
+		}
+		base += 0x100
+	}
 
 	// Without a note the facts have none: the source alone says where they come from.
-	err = blocks.add_entry_facts(&fs, []blocks.Entry{{8, .Heuristic}})
-	testing.expect_value(t, err, blocks.Entry_Error{})
-	expect_entry(t, &fs, 8, .Heuristic, "")
-	testing.expect_value(t, len(fs.facts), 4)
+	total := len(fs.facts)
+	n, err := facts.add_entries(&fs, {base}, .Heuristic)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 1)
+	expect_entry(t, &fs, base, .Heuristic, "")
 
-	// Call_Target is a discovery result, not a source. The valid entry before it must not be
-	// added either: the store stays exactly as it was.
-	generation := fs.generation
-	bad := []blocks.Entry{{0x40, .User}, {0x50, .Call_Target}}
-	err = blocks.add_entry_facts(&fs, bad)
-	testing.expect_value(t, err.kind, blocks.Entry_Error_Kind.Call_Target)
-	testing.expect_value(t, err.index, 1)
-	testing.expect_value(t, len(fs.facts), 4)
-	testing.expect_value(t, fs.generation, generation)
-	testing.expect_value(t, len(facts.facts_of(&fs, entry_key(0x40))), 0)
+	n, err = facts.add_entries(&fs, nil, .Heuristic, "test list")
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, len(fs.facts), total + 1)
 }
 
 @(test)
@@ -1036,10 +1038,20 @@ entries_at_one_address :: proc(t: ^testing.T) {
 
 	// Two User entries at 0x60: the second retracts the first (one user fact per key).
 	// Heuristic and User at 0x70 and 0x80, in both orders: User wins either way.
-	entries := []blocks.Entry{{0x60, .User}, {0x60, .User}, {0x70, .Heuristic}, {0x70, .User}, {0x80, .User}, {0x80, .Heuristic}}
-	err := blocks.add_entry_facts(&fs, entries)
-	testing.expect_value(t, err, blocks.Entry_Error{})
-	testing.expect_value(t, len(fs.facts), 6)
+	// Two Heuristic entries at 0x90: both stay active and the first added wins.
+	lists := [?]struct{addrs: []u64, source: facts.Source}{
+		{{0x60, 0x60}, .User},
+		{{0x70}, .Heuristic},
+		{{0x70, 0x80}, .User},
+		{{0x80}, .Heuristic},
+		{{0x90, 0x90}, .Heuristic},
+	}
+	for l in lists {
+		n, err := facts.add_entries(&fs, l.addrs, l.source)
+		testing.expect_value(t, err, facts.Error.None)
+		testing.expect_value(t, n, len(l.addrs))
+	}
+	testing.expect_value(t, len(fs.facts), 8)
 
 	ids := facts.facts_of(&fs, entry_key(0x60))
 	if testing.expect_value(t, len(ids), 2) {
@@ -1050,8 +1062,12 @@ entries_at_one_address :: proc(t: ^testing.T) {
 	expect_entry(t, &fs, 0x60, .User, "")
 	expect_entry(t, &fs, 0x70, .User, "")
 	expect_entry(t, &fs, 0x80, .User, "")
+	ids = facts.facts_of(&fs, entry_key(0x90))
+	if testing.expect_value(t, len(ids), 2) {
+		testing.expect_value(t, facts.winner(&fs, entry_key(0x90)), ids[0])
+	}
 	// The heuristic losers stay visible and active.
-	for addr in ([]u64{0x70, 0x80}) {
+	for addr in ([]u64{0x70, 0x80, 0x90}) {
 		ids = facts.facts_of(&fs, entry_key(addr))
 		testing.expect_value(t, len(ids), 2)
 		for id in ids {

@@ -78,22 +78,6 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 	return
 }
 
-// Input type for function entries from a frontend or the CLI, converted to facts by
-// add_entry_facts. Discovery output uses Function_Start instead. Entry_Source mixes fact
-// sources with a discovery result (Call_Target); delete it once frontends
-// (avr.vector_table_entries) return addresses with a fact source.
-Entry_Source :: enum u8 {
-	Binary_Entry, // from the file format (reset vector, ELF entry, ...)
-	Call_Target,  // target of a reachable call
-	Heuristic,    // guessed, e.g. from an interrupt vector table
-	User,
-}
-
-Entry :: struct {
-	addr:   u64,
-	source: Entry_Source,
-}
-
 Block :: struct {
 	start:        u64,
 	instrs:       [dynamic]u32,

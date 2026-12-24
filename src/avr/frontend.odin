@@ -2,6 +2,7 @@ package avr
 
 import "core:strings"
 import "../blocks"
+import "../facts"
 import "../ir"
 import "../loader"
 
@@ -58,43 +59,47 @@ frontend_lift :: proc(fe: ^blocks.Frontend, addr: u64, b: ^ir.Builder, text: ^st
 // vector_bytes, ending early where the reset jump lands inside it. A slot is an entry if
 // it holds rjmp, reti, or jmp (4-byte slots only); rjmp is accepted in 4-byte slots too,
 // because linker relaxation shortens vectors. Any other slot (data, code in assembly
-// programs) is skipped. These entries are .Binary_Entry: the datasheet says they are
+// programs) is skipped. `source` is then .Binary_Metadata: the datasheet says they are
 // vectors.
 //
 // Without a count, a heuristic guesses the table: slots of vector_bytes (or the size of
 // the jump at 0 when that is unknown too) up to the reset target, stopping at the first
-// slot that is not a jump. Those entries are .Heuristic.
+// slot that is not a jump. `source` is then .Heuristic.
+//
+// One source holds for the whole table. It depends only on the profile, so it is set even
+// when `addrs` is empty. Free `addrs` with delete.
 //
 // Not handled: tables moved to the boot section (IVSEL/BOOTRST, e.g. 0x7E00 under an
 // Arduino bootloader). The table is always read at address 0.
-vector_table_entries :: proc(mem: ^loader.Memory_Map, cfg: ^Config, allocator := context.allocator) -> [dynamic]blocks.Entry {
-	entries := make([dynamic]blocks.Entry, allocator)
+vector_table_entries :: proc(mem: ^loader.Memory_Map, cfg: ^Config, allocator := context.allocator) -> (addrs: [dynamic]u64, source: facts.Source) {
+	addrs = make([dynamic]u64, allocator)
 	p := &cfg.profile
+	source = .Binary_Metadata if p.vector_count > 0 else .Heuristic
 	first, ok := decode_at(mem, 0)
-	if !ok || (first.mnemonic != .Jmp && first.mnemonic != .Rjmp) do return entries
+	if !ok || (first.mnemonic != .Jmp && first.mnemonic != .Rjmp) do return
 	reset := jump_target(first, 0, code_wrap(p^))
 
 	if p.vector_count > 0 {
 		slot := u64(p.vector_bytes)
-		if first.mnemonic == .Jmp && slot != 4 do return entries
+		if first.mnemonic == .Jmp && slot != 4 do return
 		end := min(u64(p.vector_count) * slot, reset)
 		for addr := slot; addr < end; addr += slot {
 			inst := decode_at(mem, addr) or_continue
 			#partial switch inst.mnemonic {
 			case .Rjmp, .Reti:
-				append(&entries, blocks.Entry{addr, .Binary_Entry})
+				append(&addrs, addr)
 			case .Jmp:
-				if slot == 4 do append(&entries, blocks.Entry{addr, .Binary_Entry})
+				if slot == 4 do append(&addrs, addr)
 			}
 		}
-		return entries
+		return
 	}
 
 	slot := u64(p.vector_bytes) if p.vector_bytes != 0 else u64(first.size)
 	for addr := slot; addr < reset; addr += slot {
 		inst, inst_ok := decode_at(mem, addr)
 		if !inst_ok || (inst.mnemonic != .Jmp && inst.mnemonic != .Rjmp) do break
-		append(&entries, blocks.Entry{addr, .Heuristic})
+		append(&addrs, addr)
 	}
-	return entries
+	return
 }
