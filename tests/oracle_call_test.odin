@@ -155,10 +155,10 @@ oracle_ir_call :: proc(x: ^Oracle_Call_Ir, req: Oracle_Call_Request,
 	}
 	sp -= u64(len(req.stack))
 	ret := u64(req.sentinel) >> 1
-	for i in 0 ..< int(x.cfg.pc_bytes) {
+	for i in 0 ..< int(x.cfg.profile.pc_bytes) {
 		ir.write_byte(m, avr.DMEM, (sp - u64(i)) & 0xFFFF, u8(ret >> (8 * uint(i))))
 	}
-	sp = (sp - u64(x.cfg.pc_bytes)) & 0xFFFF
+	sp = (sp - u64(x.cfg.profile.pc_bytes)) & 0xFFFF
 	ir.write_reg(m, avr.SP, sp)
 
 	min_sp := sp
@@ -312,11 +312,11 @@ oracle_call_diffs :: proc(b: ^strings.Builder, cfg: avr.Config, o, r: ^Oracle_Ca
 		oracle_call_row(b, "sp", fmt.tprintf("0x%04x", o.sp), fmt.tprintf("0x%04x", r.sp))
 		n += 1
 	}
-	if cfg.has_rampz && o.rampz != r.rampz {
+	if avr.has_rampz(cfg.profile) && o.rampz != r.rampz {
 		oracle_call_row(b, "rampz", fmt.tprintf("%02x", o.rampz), fmt.tprintf("%02x", r.rampz))
 		n += 1
 	}
-	if cfg.has_eind && o.eind != r.eind {
+	if avr.has_eind(cfg.profile) && o.eind != r.eind {
 		oracle_call_row(b, "eind", fmt.tprintf("%02x", o.eind), fmt.tprintf("%02x", r.eind))
 		n += 1
 	}
@@ -681,8 +681,8 @@ oracle_corpus_functions_agree :: proc(t: ^testing.T) {
 			c.err_line) {
 			return
 		}
-		if !testing.expectf(t, info.pc_bytes == int(cfg.pc_bytes),
-			"%s: the harness has a %d-byte PC, the Config %d", mcu, info.pc_bytes, cfg.pc_bytes) {
+		if !testing.expectf(t, info.pc_bytes == int(cfg.profile.pc_bytes),
+			"%s: the harness has a %d-byte PC, the Config %d", mcu, info.pc_bytes, cfg.profile.pc_bytes) {
 			continue
 		}
 		run := Oracle_Call_Run {

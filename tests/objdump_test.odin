@@ -321,7 +321,7 @@ objdump_check_file :: proc(t: ^testing.T, stats: ^Lst_Stats, cfg: avr.Config, mc
 		// OBJDUMP_WRAP_DATA_REASON), where such a word would be data, not a device error.
 		// No corpus listing has one; if one appears it fails here, it does not pass unseen.
 		mnemonic, _, _ := strings.partition(got, " ")
-		if ((mnemonic == "eijmp" || mnemonic == "eicall") && !cfg.has_eind) || (mnemonic == "elpm" && !cfg.has_rampz) {
+		if ((mnemonic == "eijmp" || mnemonic == "eicall") && !avr.has_eind(cfg.profile)) || (mnemonic == "elpm" && !avr.has_rampz(cfg.profile)) {
 			report(&mismatches, &first, lst_path, l, fmt.aprintf("%s on a device whose avr.Config has no EIND/RAMPZ", mnemonic))
 		}
 	}

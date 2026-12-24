@@ -346,8 +346,8 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
   0x20 on classic cores, where r0..r31 are also at data 0x00-0x1F, and 0 on XMEGA/AVRxt,
   which have no register window;
 * constant-address data accesses to the register window and to SPL/SPH/SREG/RAMPZ/EIND map
-  to registers, but only for registers the profile has; an absent one is plain memory.
-  Pointer-based accesses do not map (simavr and the hardware reach the registers there).
+  to registers, but only for registers the profile has; an absent one is plain memory;
+  pointer-based accesses do not map (simavr and the hardware reach the registers there).
   RAMPD is not modelled;
 * the core check is off without a known device (no `-device`, no ELF core), so then every
   decodable instruction is lifted;

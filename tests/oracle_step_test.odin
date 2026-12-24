@@ -73,8 +73,8 @@ oracle_diff_state :: proc(g: ^Oracle_Gen, s: ^Oracle_State, o: ^Oracle_Step_Resp
 		if ob != ib do add(out, Oracle_Field(int(Oracle_Field.Flag_C) + int(f)), ob, ib)
 	}
 	if o.sp != ir.sp do add(out, .Sp, int(o.sp), int(ir.sp))
-	if g.cfg.has_rampz && o.rampz != ir.rampz do add(out, .Rampz, int(o.rampz), int(ir.rampz))
-	if g.cfg.has_eind && o.eind != ir.eind do add(out, .Eind, int(o.eind), int(ir.eind))
+	if avr.has_rampz(g.cfg.profile) && o.rampz != ir.rampz do add(out, .Rampz, int(o.rampz), int(ir.rampz))
+	if avr.has_eind(g.cfg.profile) && o.eind != ir.eind do add(out, .Eind, int(o.eind), int(ir.eind))
 
 	// Both list the request's data windows in the same order (checked by the caller).
 	for w, i in o.data {
@@ -273,8 +273,8 @@ oracle_write_report :: proc(b: ^strings.Builder, g: ^Oracle_Gen, s: ^Oracle_Stat
 		if s.cpu.sreg & (1 << u8(f)) != 0 do fmt.sbprintf(b, "%v", f)
 	}
 	fmt.sbprintf(b, "] sp=0x%04x pc=0x%x", s.cpu.sp, s.cpu.pc)
-	if g.cfg.has_rampz do fmt.sbprintf(b, " rampz=%02x", s.cpu.rampz)
-	if g.cfg.has_eind do fmt.sbprintf(b, " eind=%02x", s.cpu.eind)
+	if avr.has_rampz(g.cfg.profile) do fmt.sbprintf(b, " rampz=%02x", s.cpu.rampz)
+	if avr.has_eind(g.cfg.profile) do fmt.sbprintf(b, " eind=%02x", s.cpu.eind)
 	fmt.sbprintf(b, " next=%04x (%d bytes)", oracle_next_word(s), s.next_size)
 	for &w in s.windows[1:s.n_windows] {
 		fmt.sbprintf(b, " %s 0x%04x=", w.space == avr.PMEM ? "flash" : "data", w.addr)
@@ -544,8 +544,8 @@ oracle_probe_state :: proc(g: ^Oracle_Gen, index: int, w0: u16, ea: int) -> (s: 
 	s.cpu.regs[ORACLE_PROBE_REG] = ORACLE_PROBE_STORED
 	s.cpu.sreg = 0x35
 	s.cpu.sp = u16(g.ramend - 64)
-	if g.cfg.has_rampz do s.cpu.rampz = 0x01
-	if g.cfg.has_eind do s.cpu.eind = 0x02
+	if avr.has_rampz(g.cfg.profile) do s.cpu.rampz = 0x01
+	if avr.has_eind(g.cfg.profile) do s.cpu.eind = 0x02
 
 	base := 30
 	#partial switch inst.ptr {

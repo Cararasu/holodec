@@ -126,9 +126,9 @@ oracle_gen_init :: proc(g: ^Oracle_Gen, dev: Oracle_Init_Reply, seed: u64, n: in
 	g^ = {}
 	cfg, known := oracle_device_config(dev.mcu)
 	if !known do return .Unknown_Device
-	if int(cfg.pc_bytes) != dev.pc_bytes do return .Pc_Bytes
-	if cfg.has_rampz != (dev.rampz_addr != 0) do return .Rampz
-	if cfg.has_eind != (dev.eind_addr != 0) do return .Eind
+	if int(cfg.profile.pc_bytes) != dev.pc_bytes do return .Pc_Bytes
+	if avr.has_rampz(cfg.profile) != (dev.rampz_addr != 0) do return .Rampz
+	if avr.has_eind(cfg.profile) != (dev.eind_addr != 0) do return .Eind
 	// PC keeps 4 KiB from both ends; pointers keep 64 bytes inside RAM.
 	if dev.flashend + 1 < 16 * 1024 || (dev.flashend + 1) % 2 != 0 || dev.flashend + 1 > 1 << 23 do return .Bounds
 	if dev.ramstart != dev.ioend + 1 || dev.ramstart < 0x60 || dev.ramend > 0xFFFF || dev.ramend - dev.ramstart < 256 do return .Bounds
@@ -244,9 +244,9 @@ oracle_excluded :: proc(g: ^Oracle_Gen, inst: avr.Instruction) -> (reason: Oracl
 	case .In, .Out, .Sbi, .Cbi, .Sbic, .Sbis:
 		if g.hooked[int(inst.io) + 0x20] do return .Hooked_Io, true
 	case .Elpm:
-		if !g.cfg.has_rampz do return .No_Rampz_Eind, true
+		if !avr.has_rampz(g.cfg.profile) do return .No_Rampz_Eind, true
 	case .Eijmp, .Eicall:
-		if !g.cfg.has_eind do return .No_Rampz_Eind, true
+		if !avr.has_eind(g.cfg.profile) do return .No_Rampz_Eind, true
 	}
 	return {}, false
 }
@@ -282,8 +282,8 @@ oracle_maps_to_register :: proc(cfg: avr.Config, addr: int) -> bool {
 	case addr < 0x20:                   return true
 	case addr == 0x5D || addr == 0x5E:  return true
 	case addr == 0x5F:                  return true
-	case addr == 0x5B && cfg.has_rampz: return true
-	case addr == 0x5C && cfg.has_eind:  return true
+	case addr == 0x5B && avr.has_rampz(cfg.profile): return true
+	case addr == 0x5C && avr.has_eind(cfg.profile):  return true
 	}
 	return false
 }
@@ -493,11 +493,11 @@ oracle_gen_state :: proc(g: ^Oracle_Gen, index: int, s: ^Oracle_State) {
 	// Every flag set with probability 1/2 (C and Z included).
 	s.cpu.sreg = u8(rand.uint64(gen))
 	s.cpu.sp = u16(oracle_pointer(g, gen))
-	if g.cfg.has_rampz do s.cpu.rampz = oracle_value(gen)
-	if g.cfg.has_eind do s.cpu.eind = oracle_value(gen)
+	if avr.has_rampz(g.cfg.profile) do s.cpu.rampz = oracle_value(gen)
+	if avr.has_eind(g.cfg.profile) do s.cpu.eind = oracle_value(gen)
 
 	sp := int(s.cpu.sp)
-	n_ret := int(g.cfg.pc_bytes)
+	n_ret := int(g.cfg.profile.pc_bytes)
 	#partial switch inst.mnemonic {
 	case .Ld, .Ldd, .St, .Std:
 		base := 30
@@ -938,7 +938,7 @@ oracle_states_stay_in_windows :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, failures == 0, "%s: %d of %d states left their windows", mcu, failures, g.total)
 		testing.expectf(t, spm > 0, "%s: no spm state", mcu)
-		if g.cfg.has_eind {
+		if avr.has_eind(g.cfg.profile) {
 			testing.expectf(t, wide > 0, "%s: no eijmp/eicall/ret/reti state", mcu)
 			// The generator aims at 7/8 inside flash. A small sample (small
 			// HOLODEC_ORACLE_N) can fall below 3/4 by chance, so only a large one is
@@ -949,7 +949,7 @@ oracle_states_stay_in_windows :: proc(t: ^testing.T) {
 		// flash; expect some once the classes are large enough.
 		if g.n >= 200 do testing.expectf(t, jmp_end > 0, "%s: no jmp/call target at the end of flash", mcu)
 		log.infof("%s: %d states executed through the IR, %d failures", mcu, executed, failures)
-		if g.cfg.pc_bytes == 3 {
+		if g.cfg.profile.pc_bytes == 3 {
 			log.infof("%s: %d eijmp/eicall/ret/reti targets kept below 2^24 bytes, %d of them inside flash", mcu, wide, wide_in_flash)
 		}
 		log.infof("%s: %d jmp/call targets at the end of flash; %d spm states with an SPMCSR window", mcu, jmp_end, spm)
@@ -1003,7 +1003,7 @@ oracle_ir_other_writes_match_harness_range :: proc(t: ^testing.T) {
 			if !testing.expectf(t, res.lifted && res.err == .None, "%s %04x: %v", mcu, c.addr, res.err) do continue
 			stray_ok := len(res.stray) == 1 && res.stray[0] == Oracle_Stray_Write{space = avr.DMEM, addr = c.addr, val = 0xAB}
 			testing.expectf(t, stray_ok, "%s %04x: stray %v", mcu, c.addr, res.stray)
-			watched := c.watched_2560 if g.cfg.has_rampz else c.watched_328p
+			watched := c.watched_2560 if avr.has_rampz(g.cfg.profile) else c.watched_328p
 			want := []Oracle_Write{{addr = c.addr, val = 0xAB}} if watched else nil
 			testing.expectf(t, slice.equal(res.resp.other_writes, want), "%s %04x: other_writes %v, want %v", mcu, c.addr, res.resp.other_writes, want)
 			virtual.arena_free_all(&arena)
@@ -1075,7 +1075,7 @@ oracle_wide_target :: proc(g: ^Oracle_Gen, s: ^Oracle_State) -> (target: int, wi
 	case .Eijmp, .Eicall:
 		return (int(s.cpu.eind) << 16 | int(s.cpu.regs[31]) << 8 | int(s.cpu.regs[30])) << 1, true
 	case .Ret, .Reti:
-		if g.cfg.pc_bytes != 3 do return 0, false
+		if g.cfg.profile.pc_bytes != 3 do return 0, false
 		sp := int(s.cpu.sp)
 		for w in s.windows[:s.n_windows] {
 			if w.space == avr.DMEM && w.addr == sp + 1 && w.len == 3 {

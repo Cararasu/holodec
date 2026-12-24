@@ -18,11 +18,13 @@ oracle_step_devices := [?]string{"atmega328p", "atmega2560"}
 ORACLE_SPMCSR       :: 0x57
 ORACLE_SPMCSR_SPMEN :: 0x01
 
+// The device's profile from devices.json, without the core check: the single-step and call
+// tests lift every word the oracle may run, and the exclusions above decide what is compared.
 oracle_device_config :: proc(mcu: string) -> (cfg: avr.Config, ok: bool) {
 	switch mcu {
-	case "atmega328p": return {pc_bytes = 2}, true
-	case "atmega2560": return {pc_bytes = 3, has_rampz = true, has_eind = true}, true
-	case "attiny85":   return {pc_bytes = 2}, true
+	case "atmega328p", "atmega2560", "attiny85":
+		p := avr.find_profile(mcu) or_return
+		return avr.config_for(p), true
 	}
 	return {}, false
 }
