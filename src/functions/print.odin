@@ -77,7 +77,7 @@ write_tail_call_note :: proc(sb: ^strings.Builder, a: ^Analysis, site, target: u
 }
 
 // One line per function, sorted by entry, for example:
-//   ; function 0x0028 fibonacci: 6 blocks, 0x0028-0x0068; calls 0x0028; recursive
+//   ; function 0x0028: 8 blocks, 0x0028-0x00a6; calls 0x0028; recursive
 // After the address comes the name in `names`, if there is one. Then, each part only if there is
 // something to say:
 // - the number of blocks and the byte ranges, end exclusive. The blocks are the function's own.
