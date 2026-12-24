@@ -328,6 +328,25 @@ Package `functions` groups layer 1's instructions into functions. It imports `bl
   an entry. For G `rcall A; rcall T; ret`, A `rjmp T`, T `rjmp T` with T's claim suppressed: if A
   is already claimed, G never gets to T, so T is no entry and its loop is part of A, which
   does not return. Without that claim T is an entry, and A tail-calls it and returns.
+* **Guessed entries.** A function that is only reached by tail calls (`jmp is_odd`) is no known
+  entry, so its code looks like a part of the caller. `propose` finds such jumps in one
+  function; it only returns them and adds no facts yet. A constant unconditional jump counts if
+  it is the only way to its target, the code there never comes back to the rest of the function
+  and lies completely outside it, and the instruction after the jump is not reached from there
+  (a rotated loop). A jump from there to the function's own entry is a tail call, not coming
+  back: `is_even` and `is_odd` jump to each other. Excluded are functions that start with a jump (vector slots, thunks),
+  `brne .+2; rjmp far` and the same with skips, targets of `Jump_Targets` facts, and open
+  functions. The comment on `propose` has the exact rules.
+* A function is **open** (`function_open`) if it has an unknown exit or tail-calls an open or
+  unknown function; code not found yet could then be another way to the target.
+* `propose` takes the known entries without the guessed ones, so a guess cannot remove its own
+  reason. It records every fact it reads, but the entries and the open functions are
+  parameters, which the caller has to compare itself: for the function's entry and for every
+  jump target `propose` returns. `Function.jumps` is not enough, as the function ends at a
+  guessed entry but the search for guesses goes on in the code behind it.
+* The rules know nothing about the stack. Known false guess: the epilogue behind an endless
+  loop with a single `return` in it, reached by one jump and returning on its own (twice in
+  `media_unit_fw.hex`, e.g. at 0x1554).
 
 ## How the semantics are checked
 

@@ -64,16 +64,44 @@ function_destroy :: proc(f: ^Function) {
 // Facts are only read by key, never enumerated, so a change elsewhere does not dirty `rs`.
 // Scratch goes to context.temp_allocator and is not freed here: the caller frees it.
 build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, allocator := context.allocator) -> (f: Function) {
+	leaders: map[u64]bool
+	f, leaders = walk(s, fs, entry, entries, rs, assumed, allocator = allocator)
+	f.blocks = make([dynamic]blocks.Block, allocator)
+	f.block_at = make(map[u64]int, allocator)
+
+	// The walk order means nothing, and a fact may list a target twice.
+	sort_unique(&f.calls, call_less)
+	sort_unique(&f.jumps, proc(a, b: u64) -> bool { return a < b })
+	slice.sort_by_with_data(f.instrs[:], proc(a, b: u32, data: rawptr) -> bool {
+		s := (^blocks.Store)(data)
+		return s.instrs[a].addr < s.instrs[b].addr
+	}, s)
+
+	starts := make([dynamic]u64, context.temp_allocator)
+	for addr in leaders do append(&starts, addr)
+	slice.sort(starts[:])
+	for start in starts {
+		b, ok := blocks.form_block(s, fs, rs, start, &leaders, assumed, allocator)
+		if !ok do continue
+		f.block_at[start] = len(f.blocks)
+		append(&f.blocks, b)
+	}
+	return
+}
+
+// The walk of build, by the rules given there: fills everything but the blocks, with instrs,
+// calls and jumps in no useful order. `leaders` is what blocks.form_block needs and lives in
+// context.temp_allocator, like all scratch.
+@(private = "package")
+walk :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, allocator := context.allocator) -> (f: Function, leaders: map[u64]bool) {
 	f = Function{
-		entry    = entry,
-		blocks   = make([dynamic]blocks.Block, allocator),
-		block_at = make(map[u64]int, allocator),
-		instrs   = make([dynamic]u32, allocator),
-		calls    = make([dynamic]Call, allocator),
-		jumps    = make([dynamic]u64, allocator),
+		entry  = entry,
+		instrs = make([dynamic]u32, allocator),
+		calls  = make([dynamic]Call, allocator),
+		jumps  = make([dynamic]u64, allocator),
 	}
 
-	leaders := make(map[u64]bool, context.temp_allocator)
+	leaders = make(map[u64]bool, context.temp_allocator)
 	visited := make(map[u64]bool, context.temp_allocator)
 	work := make([dynamic]u64, context.temp_allocator)
 	leaders[entry] = true
@@ -108,24 +136,6 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 			append(&work, target)
 		}
 	}
-
-	// The walk order means nothing, and a fact may list a target twice.
-	sort_unique(&f.calls, call_less)
-	sort_unique(&f.jumps, proc(a, b: u64) -> bool { return a < b })
-	slice.sort_by_with_data(f.instrs[:], proc(a, b: u32, data: rawptr) -> bool {
-		s := (^blocks.Store)(data)
-		return s.instrs[a].addr < s.instrs[b].addr
-	}, s)
-
-	starts := make([dynamic]u64, context.temp_allocator)
-	for addr in leaders do append(&starts, addr)
-	slice.sort(starts[:])
-	for start in starts {
-		b, ok := blocks.form_block(s, fs, rs, start, &leaders, assumed, allocator)
-		if !ok do continue
-		f.block_at[start] = len(f.blocks)
-		append(&f.blocks, b)
-	}
 	return
 }
 
@@ -148,7 +158,7 @@ call_less :: proc(a, b: Call) -> bool {
 	return !a.tail && b.tail
 }
 
-@(private = "file")
+@(private = "package")
 sort_unique :: proc(list: ^[dynamic]$T, less: proc(a, b: T) -> bool) {
 	slice.sort_by(list[:], less)
 	resize(list, len(slice.unique(list[:])))
