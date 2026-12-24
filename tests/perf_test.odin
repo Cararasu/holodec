@@ -36,7 +36,7 @@ HANG_LIMIT :: 60 * time.Second
 @(private = "file")
 media_unit_fw_entries :: proc(f: ^Fixture) -> [dynamic]blocks.Entry {
 	entries := blocks.initial_entries(&f.bin, 0)
-	vectors := avr.vector_table_entries(&f.bin.memory)
+	vectors := avr.vector_table_entries(&f.bin.memory, &f.cfg)
 	defer delete(vectors)
 	append(&entries, ..vectors[:])
 	return entries
@@ -173,7 +173,9 @@ tiled_firmware_init :: proc(t: ^testing.T, f: ^Fixture) -> (entries: [dynamic]bl
 		}
 	}
 	// The image is larger than 128 KiB, so calls push 3-byte return addresses.
-	fixture_init_bytes(f, data, 0, avr.Config{pc_bytes = 3})
+	cfg := avr.DEFAULT_CONFIG
+	cfg.profile.pc_bytes = 3
+	fixture_init_bytes(f, data, 0, cfg)
 	return entries, len(orig.store.instrs) * SYNTH_TILES, len(d.blocks) * SYNTH_TILES, true
 }
 
