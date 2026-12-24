@@ -1,0 +1,110 @@
+# Functions of the AVR corpus (corpus/src) for the oracle's call mode.
+#
+# One function per line, fields separated by spaces or tabs:
+#
+#   <program> <function> <result> <devices> [<arg> ...]
+#
+#   program   corpus/src/<program>.c
+#   function  its symbol in corpus/out/<mcu>/<program>-O<lvl>.sym
+#   result    void, u8, i8, u16, i16, u32, i32, u64 or i64
+#   devices   all (atmega328p, atmega2560, attiny85), or a comma-separated
+#             list of these
+#   arg       <type> for the type's whole range, or <type>:<lo>..<hi> with
+#             inclusive bounds, decimal or 0x hex, a leading - for negative
+#             bounds of signed types
+#
+# Types are the C argument types as the avr-gcc ABI passes them: a struct is
+# given as the unsigned type of its size (struct point in structs.c is u32).
+# Arguments go in registers from r25 down to r8; an argument that no longer
+# fits there goes on the stack (a64_minmax's third i64), so the call mode
+# (oracle plan step 9) must implement that. Variadic functions are not
+# listed; their fixed-argument callers are. Ranges keep
+# recursion within the attiny85's 512 bytes of RAM at -O0 and the run
+# within a few hundred thousand steps. Blank lines and lines starting with #
+# are ignored.
+
+fibrec          fibonacci       u32   all  u32:0..12
+fibseq          fibonacci       u32   all  u32:0..1000
+
+loops           sum_to          u16   all  u16:0..1000
+loops           count_ones      u8    all  u16
+loops           collatz_steps   u16   all  u16
+loops           nested          u16   all  u8:0..40 u8:0..40
+loops           find_index      i8    all  i16:-16..16
+
+switch_dense    dense           i16   all  u8:0..25 i16 i16
+switch_sparse   sparse          u8    all  u16
+switch_sparse   classify        u8    all  u8
+
+fnptr           apply           i16   all  u8 i16 i16
+fnptr           apply_unop      i16   all  u8 i16
+
+structs         rec_score       i32   all  u8
+structs         rec_swap        void  all  u8 u8
+structs         point_add       u32   all  u32 u32
+structs         rec_move        void  all  u8 i16 i16
+
+arith8          a8_add_sub      u8    all  u8 u8
+arith8          a8_mul          u8    all  u8 u8
+arith8          a8_mul_const    u8    all  u8
+arith8          a8_shifts       u8    all  u8 u8
+arith8          a8_sar          i8    all  i8 u8
+arith8          a8_cmp_signed   u8    all  i8 i8
+arith8          a8_cmp_unsigned u8    all  u8 u8
+arith8          a8_minmax       i8    all  i8 i8 i8
+
+arith16         a16_add_sub      u16  all  u16 u16
+arith16         a16_mul          u16  all  u16 u16
+arith16         a16_mul_const    u16  all  u16
+arith16         a16_shifts       u16  all  u16 u8
+arith16         a16_sar          i16  all  i16 u8
+arith16         a16_cmp_signed   u8   all  i16 i16
+arith16         a16_cmp_unsigned u8   all  u16 u16
+arith16         a16_minmax       i16  all  i16 i16 i16
+
+arith32         a32_add_sub      u32  all  u32 u32
+arith32         a32_mul          u32  all  u32 u32
+arith32         a32_mul_const    u32  all  u32
+arith32         a32_shifts       u32  all  u32 u8
+arith32         a32_sar          i32  all  i32 u8
+arith32         a32_cmp_signed   u8   all  i32 i32
+arith32         a32_cmp_unsigned u8   all  u32 u32
+arith32         a32_minmax       i32  all  i32 i32 i32
+
+arith64         a64_add_sub      u64  all  u64 u64
+arith64         a64_mul          u64  all  u64 u64
+arith64         a64_mul_const    u64  all  u64
+arith64         a64_shifts       u64  all  u64 u8
+arith64         a64_sar          i64  all  i64 u8
+arith64         a64_cmp_signed   u8   all  i64 i64
+arith64         a64_cmp_unsigned u8   all  u64 u64
+arith64         a64_minmax       i64  all  i64 i64 i64
+
+divide          udiv8           u8    all  u8 u8
+divide          sdiv8           i8    all  i8 i8
+divide          udiv16          u16   all  u16 u16
+divide          sdiv16          i16   all  i16 i16
+divide          udiv32          u32   all  u32 u32
+divide          smod32          i32   all  i32 i32
+divide          div_const       u16   all  u16
+
+varargs         sum3            i16   all  i16 i16 i16
+varargs         sum5            i16   all  i16 i16 i16 i16 i16
+
+globals         square_lookup   u8    all  u8
+globals         prime_lookup    u16   all  u8
+globals         name_length     u8    all
+globals         record          void  all  u8
+globals         checksum        u16   all
+
+bits            set_status      u8    all  u8 u8 u8
+bits            bump_mode       u8    all
+bits            test_bit        u8    all  u8
+bits            move_bit        u8    all  u8 u8
+bits            swap_nibbles    u8    all  u8
+bits            reverse16       u16   all  u16
+
+mutual          is_even         u8    all  u16:0..40
+mutual          is_odd          u8    all  u16:0..40
+mutual          hof_f           u8    all  u8:0..10
+mutual          hof_m           u8    all  u8:0..10

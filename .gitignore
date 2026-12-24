@@ -8,3 +8,6 @@ build/
 *.batch_build
 *.gch
 Debug/
+
+# Built AVR corpus (corpus/build.sh); only the sources are committed.
+corpus/out/
