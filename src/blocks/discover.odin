@@ -81,7 +81,8 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 // Input type for function entries from a frontend or the CLI, converted to facts by
 // add_entry_facts. Discovery output uses Function_Start instead. Entry_Source mixes fact
 // sources with a discovery result (Call_Target); delete it, together with discover_entries,
-// once the profiles stream has merged and frontends return addresses with a fact source.
+// once frontends (avr.vector_table_entries) return addresses with a fact source and the
+// tests that call discover with entries use discover_facts.
 Entry_Source :: enum u8 {
 	Binary_Entry, // from the file format (reset vector, ELF entry, ...)
 	Call_Target,  // target of a reachable call
@@ -286,8 +287,8 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 	return
 }
 
-// Compatibility for callers in parallel streams that still pass a list of entries; remove
-// after the profiles stream merges, together with Entry_Source. Every entry is a seed, as
+// Compatibility for callers that still pass a list of entries (several tests); remove
+// together with Entry_Source (see there). Every entry is a seed, as
 // before, Call_Target entries too.
 // The fact store is temporary and destroyed before returning, so the result keeps only
 // addresses and call_target: every Function_Start.fact is 0 and d.reads is empty (an empty

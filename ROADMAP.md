@@ -5,7 +5,7 @@ assumptions must be explicit and revocable, and later layers must be able to fee
 earlier ones.
 
 Status as of 2026-12-24: phase 0 done; phase 1 partly (ELF loader, device profiles, perf
-budget) and 2.1 (fact store) done; layers 0 and 1 work for classic AVR (`src/`, 154 tests
+budget) and most of 2.1 (fact store) done; layers 0 and 1 work for classic AVR (`src/`, 154 tests
 passing).
 
 ---
@@ -335,8 +335,8 @@ Start only after phase 6 works for AVR.
   each way: a runner more than ~4x slower than the development machine would fail it, and a
   quadratic term that costs less than ~4x at 69020 instructions passes. A 60 s runner timeout
   fails the three perf tests on a hang (forced thread kill, which in rare cases, e.g. while a
-  lock is held, may still not let the runner finish). Other tests have no timeout; a CI job
-  timeout is the real backstop and is set only on the `lift-budget` job so far. That job
+  lock is held, may still not let the runner finish). Other tests have no timeout; the CI job
+  timeouts (20 min on `build-and-test`, 15 min on `lift-budget`) are the real backstop. That job
   checks the 50 ms `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms
   locally), so a much slower shared runner could fail it.
 - **AVR external memory (accepted):** generic profiles end RAM at 0xFFFF, and without a

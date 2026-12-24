@@ -51,7 +51,8 @@ prints the options (see below).
   in one space are an error.
 * Entries: the format's entry points (ELF `e_entry` when it maps to code, a HEX start record
   03/05); only when there are none is 0, the reset vector, added. `-no-default-entry` drops that
-  0 but not the vector heuristic; `-entry=` and the vector heuristic are always added. With no
+  0 but not the vector heuristic; `-entry=` and the vector heuristic are added in any case
+  (facts can still remove them: `-noentry=`, `-no-heuristic`, a project file). With no
   entries at all holodec exits with "no entry points; give -entry=ADDR".
 * Symbols from `.symtab` go to `Binary.symbols` with size, kind (`Function`, `Object`, `Other`
   for untyped labels such as avr-libc's asm routines) and binding. Unnamed, ABS, common and
@@ -67,6 +68,7 @@ prints the options (see below).
   code and stop at "could not lift 0x000a". holodec follows `e_entry` as given; the functions
   themselves are found from their symbols (all 26 in `notes.elf`), and `-noentry=0` drops the
   bogus seed.
+
 `holodec.exe` with no arguments prints the options: `-ir`, `-device=NAME`, `-no-isa-check`,
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-no-heuristic`, `-facts`,
@@ -200,8 +202,8 @@ would be stale the moment it finished. `retract_by_producer` clears a producer's
 before a rerun. Both are built and tested, but nothing produces facts until roadmap 2.2
 (proven `No_Return`).
 
-**Binary metadata.** `add_symbols` turns each code-space symbol into a named `Function_Entry`
-(`Binary_Metadata`, note "symbol"), `add_entry_points` the file's entry points (note "entry
+**Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`) into
+a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points` the file's entry points (note "entry
 point"), and `add_reset_vector` address 0 (note "reset vector"). `add_binary` calls the first
 two, symbols first, so the named fact wins a tie. Symbols seed discovery by default. The
 discovery-recall evaluation measures discovery against the symbols, so it must not call
@@ -224,7 +226,9 @@ because a silent default would quietly change the analysis. `project_save` write
 `<path>.tmp` and renames it over the file, so a failed write keeps the old file.
 
 **Command line.** `src/session.odin` builds the store in this order: project file, binary
-metadata, reset vector, vector-table heuristic, command-line flags. So saved suppressions
+metadata, reset vector (only when the file gives no entry point and without
+`-no-default-entry`), vector-table heuristic, command-line flags. `-save` writes only after
+discovery found at least one entry, so a run that exits with "no entry points" changes no file. So saved suppressions
 apply to the recomputed facts, and flags replace saved user facts on the same key.
 `-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
 and `-noreturn=ADDR` add `User` facts with note "command line"; `-no-heuristic` disables the

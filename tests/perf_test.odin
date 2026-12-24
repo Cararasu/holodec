@@ -27,8 +27,8 @@ LIFT_BUDGET_MS :: #config(HOLODEC_LIFT_BUDGET_MS, 0)
 
 // A hang never reaches the time checks and the runner has no default timeout, so the tests
 // here fail after this (the runner kills the thread; in rare cases, such as a kill
-// while a lock is held, it may still not finish). Other tests have no timeout: a CI job
-// timeout is the real backstop (set only on the lift-budget job so far).
+// while a lock is held, it may still not finish). Other tests have no timeout: the CI job
+// timeouts (both jobs) are the real backstop.
 @(private = "file")
 HANG_LIMIT :: 60 * time.Second
 
