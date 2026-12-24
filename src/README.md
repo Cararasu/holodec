@@ -12,8 +12,8 @@ L1  blocks   (addr) -> decoded instruction + flat lifted IR, cached;
 L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              rule, read sets, project file
     functions  functions composed from blocks and facts: own CFG, calls,
-             tail calls, shared code (not used by holodec.exe yet)
-L2+          call graph, signatures, SSA, AST: not written yet
+             tail calls, shared code, call graph (not used by holodec.exe yet)
+L2+          signatures, SSA, AST: not written yet
 ```
 
 ## Build and test
@@ -277,6 +277,15 @@ Package `functions` groups layer 1's instructions into functions. It imports `bl
   an address that could not be lifted. An empty `Jump_Targets` list, even a complete one, says
   nothing about where the jump goes, so it is an unknown exit too. An unresolved call is
   assumed to return.
+* The **call graph** (`graph_build`) has an edge for every call and tail call, one per site
+  and target. Its strongly connected components (SCCs) are listed bottom-up, each after the
+  ones it calls, and are marked recursive if they have several members or call themselves.
+  The order is the same on every run. It is rebuilt whole from a `Program`.
+* A call to an address that is no function in the `Program` gets no edge, only its row in
+  `Function.calls`. This happens when functions are built with newer facts than the discovery;
+  running discovery again adds the missing function. So a missing edge proves nothing: the
+  graph gives only the order and the grouping, and whether a function returns must be decided
+  from `Function.calls` and the `No_Return` answers, never from `callees`.
 
 ## How the semantics are checked
 
