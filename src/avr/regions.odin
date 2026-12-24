@@ -32,9 +32,8 @@ memory_regions :: proc(p: ^Profile) -> (l: Region_List) {
 	if p.regs_mapped do add(&l, 0x00, 0x1F, .Register_Alias)
 	add(&l, io_base, io_base + IO_COUNT - 1, .Io)
 	add(&l, io_base + IO_COUNT, io_end, .Ext_Io)
-	// avr1 parts have no SRAM, so nothing above the I/O is RAM. Becomes the Sram core
-	// feature once core_features exists (step 5).
-	if p.core != .Avr1 {
+	// Cores without SRAM (avr1) have nothing above the I/O that is RAM.
+	if .Sram in core_features[p.core] {
 		add(&l, max(u64(p.ram_start), io_base + IO_COUNT, io_end + 1), u64(p.ram_end), .Ram)
 	}
 	return

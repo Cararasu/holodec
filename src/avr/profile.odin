@@ -112,10 +112,6 @@ core_name :: proc(c: Core) -> string {
 	return core_names[c]
 }
 
-// Cores with jmp/call, so 4-byte vectors are possible.
-@(private)
-JMP_CORES :: bit_set[Core]{.Avr3, .Avr31, .Avr35, .Avr5, .Avr51, .Avr6, .Xmega2, .Xmega3, .Xmega4, .Xmega5, .Xmega6, .Xmega7}
-
 @(private, rodata)
 top_keys := [?]string{"about", "profiles"}
 @(private, rodata)
@@ -262,7 +258,7 @@ read_profile :: proc(r: ^Reader, v: json.Value) -> (p: Profile, ok: bool) {
 		return p, fail(r, "pc_bytes", "3 needs io.eind")
 	case p.vector_bytes != 0 && p.vector_bytes != 2 && p.vector_bytes != 4:
 		return p, fail(r, "vector_bytes", "%d is not 0, 2 or 4", p.vector_bytes)
-	case p.vector_bytes == 4 && p.core not_in JMP_CORES:
+	case p.vector_bytes == 4 && .Jmp_Call not_in core_features[p.core]:
 		return p, fail(r, "vector_bytes", "4 needs a core with jmp, %s has none", core_name(p.core))
 	case p.ram_start > p.ram_end:
 		return p, fail(r, "ram_start", "0x%04X is above ram_end 0x%04X", p.ram_start, p.ram_end)

@@ -55,7 +55,7 @@ Intrinsic :: enum u8 {
 // literal like Config{pc_bytes = 3} (which would have an all-zero I/O map) fails to compile.
 Config :: struct {
 	profile:   Profile,
-	// Reject instructions the profile's core lacks (the check itself is not written yet).
+	// Reject instructions the profile's core lacks (isa_check, in frontend_lift only).
 	check_isa: bool,
 }
 

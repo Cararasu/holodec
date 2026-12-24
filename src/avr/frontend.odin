@@ -32,6 +32,18 @@ frontend_lift :: proc(fe: ^blocks.Frontend, addr: u64, b: ^ir.Builder, text: ^st
 		return 2, false
 	}
 	format(text, inst, addr)
+	if cfg.check_isa {
+		if reason := isa_check(cfg, inst); reason != "" {
+			strings.write_string(text, "    ; ")
+			strings.write_string(text, reason)
+			strings.write_byte(text, ' ')
+			strings.write_string(text, core_name(cfg.profile.core))
+			strings.write_string(text, " (")
+			strings.write_string(text, cfg.profile.name)
+			strings.write_byte(text, ')')
+			return u32(inst.size), false
+		}
+	}
 
 	next_size: u8 = 2
 	if next, next_ok := decode_at(fe.mem, addr + u64(inst.size)); next_ok do next_size = next.size
