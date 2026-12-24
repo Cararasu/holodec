@@ -15,8 +15,8 @@ import "../loader"
 // They are separate calls for the discovery-recall eval, which measures discovery against
 // the symbols: it must not call add_symbols, and keeps add_entry_points and the reset vector
 // (add_default_entry or add_reset_vector). It does not disable Binary_Metadata, which would
-// remove those seeds too. Everything else (the CLI) uses add_binary, so symbols seed
-// discovery by default.
+// remove those seeds too. session.add_seeds makes these calls for both the eval and the CLI,
+// where symbols seed discovery by default.
 //
 // add_binary is the convenience: symbols first, then entry points, each in file order. One
 // address may get several facts (a symbol and an entry point, or the reset vector too); they
@@ -70,7 +70,7 @@ add_entries :: proc(fs: ^Store, addrs: []u64, source: Source, note := "") -> (n:
 // point of its own. An ELF's e_entry (when it maps to code) and a HEX start record replace it,
 // since the image need not start at the default address, e.g. a bootloader linked at 0x7000 has
 // nothing at 0. Symbols do not count: they do not say where execution starts. `added` says
-// whether the fact was added. Call it after add_binary (see there).
+// whether the fact was added. Call it after the symbols and entry points (see add_binary).
 add_default_entry :: proc(fs: ^Store, bin: ^loader.Binary, addr: u64) -> (added: bool, err: Error) {
 	if len(bin.entry_points) > 0 do return false, .None
 	add_reset_vector(fs, addr) or_return
@@ -78,8 +78,8 @@ add_default_entry :: proc(fs: ^Store, bin: ^loader.Binary, addr: u64) -> (added:
 }
 
 // The address execution starts at after reset (0 on AVR), which the file format may not
-// state. Add it after add_binary, so a symbol or entry point at the same address wins the
-// tie (see add_binary); the reset vector fact stays as a loser with the same value.
+// state. Add it after the symbols and entry points, so one of them at the same address wins
+// the tie (see add_binary); the reset vector fact stays as a loser with the same value.
 add_reset_vector :: proc(fs: ^Store, addr: u64 = 0) -> (Fact_Id, Error) {
 	return add(fs, make_key(.Function_Entry, code(addr)), Entry_Info{is_entry = true}, .Binary_Metadata, "reset vector")
 }

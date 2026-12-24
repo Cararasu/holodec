@@ -17,6 +17,7 @@ import "../src/blocks"
 import "../src/facts"
 import "../src/functions"
 import "../src/loader"
+import "../src/session"
 
 // Which kind of truth an address is (decision 2.1).
 Recall_Tier :: enum u8 {
@@ -283,16 +284,15 @@ Recall_Discover_Error :: enum u8 {
 
 // Discovery and function analysis as the CLI runs them, without the symbols and without
 // user facts. This is the only place the evaluation touches them, so an API change is
-// fixed here alone (risk R1). The seeds mirror session_setup (src/session.odin, risk R2),
-// minus the project file and the flags: the file's entry points, the reset vector when it
-// gives none, the vector table. It never calls facts.add_symbols (settled decision) and
-// checks that no fact brings a symbol in (decision 2.3). functions.update adds the entries
-// it guesses from tail calls and drops code behind calls that never return, so the entries,
-// block starts and lift failures are those of its last discovery. Returns the functions
-// with their byte ranges, the block starts and the reachable addresses that could not be
-// lifted, each sorted, in `allocator` (recall_found_destroy frees the functions). An entry
-// that failed to lift is still in `found`, as discovery lists it; recall_score leaves it
-// out.
+// fixed here alone (risk R1). The seeds are the CLI's (session.add_seeds) without the symbols
+// (settled decision): the file's entry points, the reset vector when it gives none, the
+// vector table. It checks that no fact brings a symbol in (decision 2.3).
+// functions.update adds the entries it guesses from tail calls and drops code behind calls
+// that never return, so the entries, block starts and lift failures are those of its last
+// discovery. Returns the functions with their byte ranges, the block starts and the
+// reachable addresses that could not be lifted, each sorted, in `allocator`
+// (recall_found_destroy frees the functions). An entry that failed to lift is still in
+// `found`, as discovery lists it; recall_score leaves it out.
 recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := context.allocator) -> (found: []Found_Function, block_starts: []u64, failed: []u64, err: Recall_Discover_Error) {
 	cfg := cfg
 	fe := avr.make_frontend(&cfg, &bin.memory)
@@ -303,11 +303,7 @@ recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := conte
 	facts.store_init(&fs)
 	defer facts.store_destroy(&fs)
 
-	if _, ferr := facts.add_entry_points(&fs, bin); ferr != .None do return nil, nil, nil, .Seed
-	if _, ferr := facts.add_default_entry(&fs, bin, 0); ferr != .None do return nil, nil, nil, .Seed
-	vectors, source := avr.vector_table_entries(&bin.memory, &cfg)
-	defer delete(vectors)
-	if _, ferr := facts.add_entries(&fs, vectors[:], source, "vector table"); ferr != .None do return nil, nil, nil, .Seed
+	if session.add_seeds(&fs, bin, &cfg, session.ALL_SEEDS - {.Symbols}) != .None do return nil, nil, nil, .Seed
 	seeds := len(fs.facts)
 	if !recall_facts_without_symbols(&fs, seeds) do return nil, nil, nil, .Symbol_Seed
 

@@ -532,11 +532,6 @@ Start only after phase 6 works for AVR.
   (130 stub entries over the 10 atmega2560 fnptr and switch_dense builds). They are the whole
   drop in entry precision from 97.4% to 90.5%, and in boundary F1 from 96.0% to 92.4%. A device
   profile avoids them; a fix would go into `src/avr/frontend.odin`.
-- **The recall evaluation copies the seed order:** `recall_discover` (`tests/recall.odin`)
-  mirrors `session_setup` (`src/session.odin`) without symbols, project file and flags,
-  because that proc lives in package `main` and exits on errors. A seed source added there
-  is not seen by the evaluation, and its numbers drift from the CLI. The session library
-  (2.3) gives both the same proc.
 - **Odin `core:encoding/json` quirks:** the project parser works around an unchecked integer
   parse (wraps on overflow), the missing nesting depth limit and lax `\u` escape handling.
   Recheck these workarounds whenever the Odin version changes.

@@ -8,6 +8,7 @@ import "../src/avr"
 import "../src/blocks"
 import "../src/facts"
 import "../src/functions"
+import "../src/session"
 
 // Largest tracked firmware: the input for the lifting and discovery budget (roadmap 1.5).
 MEDIA_UNIT_FW :: #load("../workingdir/media_unit_fw.hex", string)
@@ -33,17 +34,10 @@ LIFT_BUDGET_MS :: #config(HOLODEC_LIFT_BUDGET_MS, 0)
 @(private = "file")
 HANG_LIMIT :: 60 * time.Second
 
-// Adds the entry facts `main` starts from for any AVR file (session_setup): the file's own, the
-// default reset address 0, then the vector table.
+// Adds the entry facts a run of the CLI without flags starts from.
 add_session_entries :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, loc := #caller_location) {
-	_, ferr := facts.add_binary(fs, &f.bin, avr.PMEM)
-	testing.expectf(t, ferr == .None, "cannot add the binary's entries: %v", ferr, loc = loc)
-	_, ferr = facts.add_default_entry(fs, &f.bin, 0)
-	testing.expectf(t, ferr == .None, "cannot add the default entry: %v", ferr, loc = loc)
-	vectors, source := avr.vector_table_entries(&f.bin.memory, &f.cfg)
-	defer delete(vectors)
-	_, ferr = facts.add_entries(fs, vectors[:], source, "vector table")
-	testing.expectf(t, ferr == .None, "cannot add the vector table entries: %v", ferr, loc = loc)
+	err := session.add_seeds(fs, &f.bin, &f.cfg)
+	testing.expectf(t, err == .None, "cannot add the entry seeds: %v", err, loc = loc)
 }
 
 @(test)

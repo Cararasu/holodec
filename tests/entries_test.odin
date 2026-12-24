@@ -5,7 +5,7 @@ import "../src/avr"
 import "../src/facts"
 import "../src/loader"
 
-// Adds the file's entry points and then the default entry 0, like session_setup, and checks
+// Adds the file's entry points and then the default entry 0, like session.add_seeds, and checks
 // `added` and that the store holds exactly one entry fact, at `addr` with `note`.
 @(private = "file")
 expect_only_entry :: proc(t: ^testing.T, bin: ^loader.Binary, want_added: bool, addr: u64, note: string, loc := #caller_location) {

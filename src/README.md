@@ -14,6 +14,7 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
     functions  functions composed from blocks and facts: own CFG, calls,
              tail calls, shared code, call graph, proven no-return functions,
              entries guessed from tail calls
+    session  what programs built on holodec share: so far only the entry seeds
 L2+          signatures, SSA, AST: not written yet
 ```
 
@@ -245,11 +246,14 @@ once per run.
 into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
 the file's entry points (note "entry point"), and `add_reset_vector` address 0 (note "reset
 vector"). `add_default_entry` calls `add_reset_vector` only when the file gives no entry
-point; function symbols do not count as one. `add_binary` calls `add_symbols`, then
-`add_entry_points`, so the named fact wins a tie. Symbols seed discovery by default. The
-discovery-recall evaluation (`discovery_recall_against_elf_symbols`, see "How the semantics
-are checked") measures discovery against the symbols, so it must not call `add_symbols`; it
-keeps the entry points and the reset vector instead of disabling all of `Binary_Metadata`.
+point; function symbols do not count as one. `session.add_seeds` (`src/session/seeds.odin`)
+adds them all, then the vector table; the symbols come first, so the named fact wins a tie.
+Symbols seed discovery by default. The discovery-recall evaluation
+(`discovery_recall_against_elf_symbols`, see "How the semantics are checked") measures
+discovery against the symbols, so it calls `add_seeds` without `.Symbols`; that keeps the entry
+points and the reset vector, which disabling all of `Binary_Metadata` would not. A new source
+of entries is a new `Seed` value, so the evaluation uses it too; its note must also be allowed in
+`recall_facts_without_symbols` (`tests/recall.odin`), or the evaluation fails.
 Address lists from a frontend become facts through `add_entries`, with the source the frontend
 gives: the vector table is `Binary_Metadata` when the device profile gives its slot count, and
 `Heuristic` when it is guessed.
@@ -268,13 +272,12 @@ error, naming the entry where there is one, and the store stays unchanged,
 because a silent default would quietly change the analysis. `project_save` writes
 `<path>.tmp` and renames it over the file, so a failed write keeps the old file.
 
-**Command line.** `src/session.odin` builds the store in this order: project file, binary
-metadata, reset vector (`add_default_entry`, skipped with `-no-default-entry`), vector
-table, command-line flags. So saved suppressions
-apply to the recomputed facts, and flags replace saved user facts on the same key. Then `main`
-runs `functions.update`, which adds its own facts. `-save`
-writes only after that has found at least one entry, so a run that exits with "no entry
-points" changes no file. Facts of the analysis are never saved.
+**Command line.** `src/session.odin` builds the store in this order: project file, entry
+seeds (`session.add_seeds`; `-no-default-entry` leaves out `.Default_Entry`), command-line
+flags. So saved suppressions apply to the recomputed facts, and flags replace saved user facts
+on the same key. Then `main` runs `functions.update`, which adds its own facts. `-save` writes
+only after that has found at least one entry, so a run that exits with "no entry points"
+changes no file. Facts of the analysis are never saved.
 `-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
 and `-noreturn=ADDR` (also makes the address an entry, unless `-noentry` is given for it) add
 `User` facts with note "command line"; `-no-heuristic` disables the
@@ -566,13 +569,13 @@ function entries found; phase 2.2 exit: the bytes of the functions match), witho
     trampolines (`__trampolines_start/_end`), and from code that is itself direct (a fixed
     point that starts from the code outside all functions). The others are listed as
     indirect-only; the test pins them to fnptr's pointer targets.
-  * `functions.update` runs on the `.elf` without `facts.add_symbols`, otherwise seeded like
-    `session_setup` (entry points, reset vector, vector table; `recall_discover` is the
-    only call site), so entries guessed from tail calls count as found. Any error of the
-    analysis fails the test, `.Not_Converged` too. There are two configurations, `device` (as
-    `-device=<mcu>`) and `elf` (the core from `e_flags`, vector heuristic). Each must reach 95%
-    over the corpus and on every device, compared in integers. A miss is either reached as a
-    block only (a jump target that is not taken for an entry) or unreached.
+  * `functions.update` runs on the `.elf` with the seeds of the CLI except the symbols (entry
+    points, reset vector, vector table; `recall_discover` is the only call site), so
+    entries guessed from tail calls count as found. Any error of the analysis fails the test,
+    `.Not_Converged` too. There are two configurations, `device` (as `-device=<mcu>`) and `elf`
+    (the core from `e_flags`, vector heuristic). Each must reach 95% over the corpus and on
+    every device, compared in integers. A miss is either reached as a block only (a jump target
+    that is not taken for an entry) or unreached.
   * Discovery lists an entry it cannot lift among its functions. Such an entry has no
     code, so it counts as unreached, not found, and as no entry for precision. Every
     reachable address that fails to lift is counted (`; N lift failures` on each totals
@@ -591,7 +594,7 @@ function entries found; phase 2.2 exit: the bytes of the functions match), witho
     counts a lot, and the F1 also counts every false entry.
   * Under the device configuration the `.hex` must give the same functions (entries and
     bytes), block starts and lift failures as the `.elf` without symbols: leaving out
-    `add_symbols` equals stripping the file.
+    the symbol seeds equals stripping the file.
   * Known limits: code inside a direct function counts as reached even in a jump-table
     case, so a function called only from a case would count as a miss (none today; the
     one runtime routine like that is `__mulhi3` in attiny85 `switch_dense-Os`). An ISR

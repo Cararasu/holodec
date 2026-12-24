@@ -7,6 +7,7 @@ import "arch"
 import "avr"
 import "facts"
 import "loader"
+import "session"
 
 // The options that build the fact store; see USAGE in main.odin.
 Session_Options :: struct {
@@ -54,12 +55,12 @@ session_option :: proc(opts: ^Session_Options, arg: string) -> bool {
 	return true
 }
 
-// Builds the fact store in this order: the project file, binary metadata, the reset vector
-// (only when the file gives no entry point and without -no-default-entry), the vector
-// table, then the command-line flags. Suppressions and disabled sources from the file
-// therefore apply to the recomputed facts, and command-line facts replace the file's user
-// facts on the same key. Saving is a separate step (session_save), so main can still refuse
-// the run first. Exits on any error.
+// Builds the fact store in this order: the project file, the entry seeds of the file and the
+// device (session.add_seeds; -no-default-entry leaves out the reset vector), then the
+// command-line flags. Suppressions and disabled sources from the project file therefore apply to
+// the recomputed facts, and command-line facts replace its user facts on the same key. Saving
+// is a separate step (session_save), so main can still refuse the run first. Exits on any
+// error.
 session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binary, binary_path: string, a: ^arch.Architecture, cfg: ^avr.Config) {
 	fs := &sess.fs
 	facts.store_init(fs)
@@ -80,21 +81,10 @@ session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binar
 		project_error_exit(sess.project_path, perr)
 	}
 
-	if _, ferr := facts.add_binary(fs, bin, avr.PMEM); ferr != .None {
-		fmt.eprintfln("%s: cannot convert binary metadata to facts: %v", binary_path, ferr)
-		os.exit(1)
-	}
-	// 0 is the AVR reset vector.
-	if !opts.no_default_entry {
-		if _, ferr := facts.add_default_entry(fs, bin, 0); ferr != .None {
-			fmt.eprintfln("%s: cannot add the reset vector fact: %v", binary_path, ferr)
-			os.exit(1)
-		}
-	}
-	vectors, source := avr.vector_table_entries(&bin.memory, cfg)
-	defer delete(vectors)
-	if n, ferr := facts.add_entries(fs, vectors[:], source, "vector table"); ferr != .None {
-		fmt.eprintfln("cannot add entry 0x%04x as a fact: %v", vectors[n], ferr)
+	seeds := session.ALL_SEEDS
+	if opts.no_default_entry do seeds -= {.Default_Entry}
+	if ferr := session.add_seeds(fs, bin, cfg, seeds); ferr != .None {
+		fmt.eprintfln("internal error: cannot add the entries of %s as facts: %v", binary_path, ferr)
 		os.exit(1)
 	}
 	for f in opts.flags {
