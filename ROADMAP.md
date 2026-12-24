@@ -81,9 +81,8 @@ matches `avr-objdump` for every corpus binary.
       address bytes, RAM start/end, which of RAMPZ/EIND/RAMPD exist, the I/O map, and the
       interrupt vector count and size.
 - [x] Mark I/O ranges as **volatile memory regions** (needed by the optimiser in phase 5).
-- [ ] `-device=atmega328p` on the CLI; infer a default from the ELF `e_flags` where possible.
-      (`-device` is done, and `avr.resolve_config` takes the `e_flags`; `main` passes them
-      once the ELF loader lands.)
+- [x] `-device=atmega328p` on the CLI; infer a default from the ELF `e_flags` where possible.
+      (`fibrec.elf` prints `; device avr2 (avr2, from ELF)`; `-device` wins over the ELF.)
 
 ### 1.4 ELF loader
 - [x] Small ELF32 reader: program headers to segments, section headers, `.symtab`.

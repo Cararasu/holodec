@@ -87,7 +87,7 @@ come from:
 The profile is chosen by `avr.resolve_config`: `-device` wins over the ELF `e_flags` core,
 and with neither there is no device data (`UNKNOWN_PROFILE`, the classic layout). An avrtiny
 ELF is fatal, even with `-device`; an unknown `e_flags` number warns and falls back to no
-device data. `main` does not pass the ELF `e_flags` yet.
+device data. `main` passes the `e_flags` for ELF input only; a HEX file gives no core.
 
 From the profile come:
 

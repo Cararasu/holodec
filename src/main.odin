@@ -97,10 +97,11 @@ main :: proc() {
 		os.exit(1)
 	}
 
-	// nil: a HEX file says nothing about the core. With ELF input, pass bin.elf.flags only
-	// for an ELF and nil for HEX: a plain u32 converts silently to Maybe(u32), and a zero
-	// would warn on every HEX file.
-	cfg, note, cfg_ok := avr.resolve_config(device, nil, overrides)
+	// Only an ELF says which core it was built for; a HEX file passes nil. (A plain u32
+	// would convert silently to Maybe(u32), and a zero would warn on every HEX file.)
+	elf_flags: Maybe(u32)
+	if bin.format == .Elf do elf_flags = bin.elf.flags
+	cfg, note, cfg_ok := avr.resolve_config(device, elf_flags, overrides)
 	if note != "" do fmt.eprintln(note)
 	if !cfg_ok do os.exit(2)
 	device_line := format_device_line(device, cfg, overrides)
