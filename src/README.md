@@ -342,6 +342,12 @@ entries found), without simavr:
   * Precision is reported, not required. Each entry is correct (a function or runtime
     routine), structural (the entry point, 0, a real vector slot of the device) or false
     (in the trampolines, the target of an `rcall .+0`, inside a function, outside).
+  * Boundary metrics (`tests/recall_bounds.odin`) compare each discovered function's bytes
+    with `[addr, addr + size)` of its symbol: true, false (shared when inside another
+    function) and missed bytes, exact functions, and a boundary F1 that counts only exact
+    functions as matched. They stay unused, and the log and report unchanged, until 2.2
+    fills `Found_Function.ranges`. Its adapter must fill ranges for every function of a
+    build: in a build with ranges, a function without them counts as having no bytes.
   * Under the device configuration the `.hex` must give the same entries, block starts and
     lift failures as the `.elf` without symbols: leaving out `add_symbols` equals
     stripping the file.

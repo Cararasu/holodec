@@ -359,6 +359,7 @@ Recall_Counts :: struct {
 	runtime_other_found:  int,
 	entries:              [Recall_Bucket]int, // discovered entries per bucket, lifted ones only
 	failed:               int, // reachable addresses discovery could not lift: must be 0
+	bounds:               Recall_Bounds, // decision 2.10; zero while discovery gives no ranges
 }
 
 // The build a result or a listed item comes from.
@@ -456,6 +457,7 @@ recall_score :: proc(truth: ^Recall_Truth, functions: []Found_Function, block_st
 			append(&false_entries, Recall_False_Entry{addr, bucket, strings.clone(name, allocator), offset})
 		}
 	}
+	c.bounds = recall_bounds_score(truth, functions, failures)
 	r.misses = misses[:]
 	r.false_entries = false_entries[:]
 	r.indirect = indirect[:]
@@ -521,6 +523,7 @@ recall_counts_add :: proc(sum: ^Recall_Counts, c: Recall_Counts) {
 	sum.runtime_other_found += c.runtime_other_found
 	for n, b in c.entries do sum.entries[b] += n
 	sum.failed += c.failed
+	recall_bounds_add(&sum.bounds, c.bounds)
 }
 
 // The breakdown of decision 2.7: per configuration, per (configuration, device) and
@@ -572,6 +575,8 @@ recall_write_counts :: proc(sb: ^strings.Builder, label: string, c: Recall_Count
 	correct, wrong := recall_correct(c), recall_false(c)
 	recall_write_percent(sb, correct, correct + wrong)
 	fmt.sbprintf(sb, " (%d correct, %d false, %d structural); %d lift failures", correct, wrong, c.entries[.Structural], c.failed)
+	// Only once discovery gives ranges, so the phase 1 lines stay as they are.
+	if c.bounds.builds > 0 do recall_bounds_write(sb, c.bounds)
 }
 
 // "atmega328p evenodd-O2".
@@ -705,8 +710,9 @@ recall_log_lines :: proc(sums: ^Recall_Sums, results: []Recall_Build_Result, all
 RECALL_REPORT_ENV :: "HOLODEC_RECALL_REPORT"
 
 // The Markdown report of decision 2.7: the totals of each configuration and its
-// devices, a device x level recall table per configuration, the false entries per
-// bucket, then every miss, lift failure, indirect-only function and false entry.
+// devices, the function boundaries when discovery gave ranges, a device x level
+// recall table per configuration, the false entries per bucket, then every miss,
+// lift failure, indirect-only function and false entry.
 // Everything is sorted, so equal sums and results give equal text whatever order
 // the results come in.
 recall_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: []Recall_Build_Result) {
@@ -728,6 +734,8 @@ recall_write_report :: proc(sb: ^strings.Builder, sums: ^Recall_Sums, results: [
 			if c.builds > 0 do recall_report_totals_row(sb, recall_config_names[config], corpus_device_names[dev], c)
 		}
 	}
+	// Only once discovery gives ranges, so the phase 1 report stays as it is.
+	recall_bounds_write_report(sb, sums)
 
 	for config in Recall_Config {
 		fmt.sbprintf(sb, "\n## Recall by device and level: %s\n\n| device |", recall_config_names[config])
