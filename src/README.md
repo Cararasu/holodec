@@ -92,8 +92,10 @@ prints the options (`-ir`, `-pc3`, `-rampz`, `-eind`, `-entry=ADDR`, `-no-defaul
 * `media_unit_fw_*` (`tests/perf_test.odin`): every reached address is lifted exactly once and
   a second discovery lifts nothing. Lift plus discovery of `media_unit_fw.hex` (6902
   instructions, 906 blocks, 211 function entries) has a budget of 50 ms in an `-o:speed` build
-  (measured ~13-14 ms median, ~40 ms in the default build), checked by hand; the test itself
-  fails only above 2000 ms, so it does not flake on shared CI runners.
+  (measured ~13-14 ms median, ~40 ms in the default build). The default test run fails only
+  above 2000 ms, so it does not flake on shared CI runners; the CI job `lift-budget` builds
+  the test with `-o:speed -define:HOLODEC_LIFT_BUDGET_MS=50` and fails if the fastest of 5
+  runs exceeds 50 ms.
 
 Still missing: differential testing against a real simulator (e.g. simavr), so that the
 per-instruction expectations no longer depend on reading the manual by hand.

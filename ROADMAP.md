@@ -97,12 +97,12 @@ matches `avr-objdump` for every corpus binary.
       heuristic (keep the heuristic for unknown devices).
 - [x] Don't always add address 0 as an entry when the file format says otherwise; add
       `-no-default-entry`.
-- [ ] Measure lifting and discovery time on `media_unit_fw.hex`; set a budget (e.g. under
-      50 ms) and keep it in CI. (Progress: measured 6902 instructions, 906 blocks, 211
-      function entries from 127 initial entries; ~13-14 ms median with `-o:speed`, ~40 ms in
-      the default build. Budget 50 ms with `-o:speed`, checked by hand; CI has only the
-      lift-once guard and a 2000 ms bound, see "Perf bound in CI" below; an `-o:speed`
-      report job is open.)
+- [x] Measure lifting and discovery time on `media_unit_fw.hex`; set a budget (e.g. under
+      50 ms) and keep it in CI. (Done: 6902 instructions, 906 blocks, 211 function entries
+      from 127 initial entries; ~13-14 ms median with `-o:speed`, ~40 ms in the default
+      build. The CI job `lift-budget` runs the timing test with `-o:speed` and fails if the
+      fastest of 5 runs exceeds 50 ms; the default test run keeps the lift-once guard and a
+      2000 ms bound, see "Perf bound in CI" below.)
 - [x] Decide what happens on overlapping instructions (already representable: instructions are
       keyed by address); add a test with a deliberately overlapping jump. (Done: both are kept
       and listed in `Discovery.overlaps`; see `src/README.md`.)
@@ -318,6 +318,8 @@ Start only after phase 6 works for AVR.
   above roughly 40-50x (cubic cost); a 60 s runner timeout fails the two `media_unit_fw`
   tests on a hang (forced thread kill, which in rare cases, e.g. while a lock is held, may
   still not let the runner finish). Other tests have no timeout; a CI job timeout is the real
-  backstop and is not set yet. A quadratic lookup at 6902 instructions stays under the
+  backstop and is set only on the `lift-budget` job so far. That job checks the 50 ms
+  `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms locally), so a much
+  slower shared runner could fail it. A quadratic lookup at 6902 instructions stays under the
   2000 ms bound (measured ~130 ms). A ~10x larger synthetic input would let the bound catch
   quadratic cost; left open.

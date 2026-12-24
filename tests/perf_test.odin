@@ -13,16 +13,20 @@ MEDIA_UNIT_FW :: #load("../workingdir/media_unit_fw.hex", string)
 // The default (unoptimised) test build takes about 40 ms here, so this bound fails only on a
 // slowdown of more than about 50x, such as a cubic blow-up. A quadratic cost at 6902
 // instructions stays under it (a linear-scan store lookup measured ~130 ms), and
-// media_unit_fw_lifts_each_address_once guards double lifting, not lookup cost. The 50 ms
-// budget applies to an -o:speed build and is measured by hand: wall-clock limits on shared
-// CI runners flake.
+// media_unit_fw_lifts_each_address_once guards double lifting, not lookup cost.
 @(private = "file")
 TIME_LIMIT :: 2000 * time.Millisecond
+
+// The roadmap's 50 ms budget holds only for an -o:speed build, so it is off (0) by default.
+// CI's lift-budget job builds the tests with -o:speed and sets it to 50; the fastest run must
+// then stay under it. Taking the fastest of more runs keeps runner noise from failing the job.
+@(private = "file")
+LIFT_BUDGET_MS :: #config(HOLODEC_LIFT_BUDGET_MS, 0)
 
 // A hang never reaches the TIME_LIMIT check and the runner has no default timeout, so both
 // tests here fail after this (the runner kills the thread; in rare cases, such as a kill
 // while a lock is held, it may still not finish). Other tests have no timeout: a CI job
-// timeout is the real backstop (not set yet).
+// timeout is the real backstop (set only on the lift-budget job so far).
 @(private = "file")
 HANG_LIMIT :: 60 * time.Second
 
@@ -79,7 +83,7 @@ media_unit_fw_lifts_each_address_once :: proc(t: ^testing.T) {
 @(test)
 media_unit_fw_lift_and_discover_time :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, HANG_LIMIT)
-	RUNS :: 3
+	RUNS :: 5 when LIFT_BUDGET_MS > 0 else 3
 	fastest, slowest: time.Duration
 	instrs: int
 	for run in 0 ..< RUNS {
@@ -104,4 +108,9 @@ media_unit_fw_lift_and_discover_time :: proc(t: ^testing.T) {
 		instrs, time.duration_milliseconds(fastest), time.duration_milliseconds(slowest), RUNS)
 	testing.expectf(t, fastest <= TIME_LIMIT, "lift+discover took at least %.1f ms (limit %.0f ms)",
 		time.duration_milliseconds(fastest), time.duration_milliseconds(TIME_LIMIT))
+	when LIFT_BUDGET_MS > 0 {
+		budget := LIFT_BUDGET_MS * time.Millisecond
+		testing.expectf(t, fastest <= budget, "lift+discover took at least %.2f ms, over the %d ms budget",
+			time.duration_milliseconds(fastest), LIFT_BUDGET_MS)
+	}
 }

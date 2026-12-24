@@ -38,3 +38,37 @@ jobs:
         run: |
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex > build/fibrec.txt
           head -1 build/fibrec.txt
+
+  # Roadmap 1.5 budget: lift+discover of media_unit_fw.hex in an -o:speed build stays under
+  # 50 ms (fastest of 5 runs). The number also goes to the run's summary page.
+  lift-budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same pin as build-and-test; bump both together.
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: dev-2026-03
+
+      - name: Odin version
+        run: odin version
+
+      - name: Lift and discovery budget
+        shell: bash
+        run: |
+          mkdir -p build
+          status=0
+          odin test tests -o:speed -out:build/perf_tests -define:HOLODEC_LIFT_BUDGET_MS=50 -define:ODIN_TEST_NAMES=tests.media_unit_fw_lift_and_discover_time > build/perf.txt 2>&1 || status=$?
+          cat build/perf.txt
+          # The runner exits 0 when no test matches the name, so a missing timing line fails too.
+          if ! grep -o 'media_unit_fw\.hex: .*' build/perf.txt >> "$GITHUB_STEP_SUMMARY"; then
+            msg="media_unit_fw timing line missing (test renamed or not run?)"
+            echo "::error::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            status=1
+          fi
+          grep -o -m1 'lift+discover took .*budget' build/perf.txt >> "$GITHUB_STEP_SUMMARY" || true
+          exit $status
