@@ -162,8 +162,10 @@ Store :: struct {
 	// For read sets (reads.odin). kind_version[k] is bumped on every change to facts of kind k
 	// that can change a winner, generation also when only a suppression changes: analyses may
 	// ask is_suppressed, and an unchanged generation must mean that nothing has changed.
+	// user_version[k] is kind_version[k] for User facts only.
 	generation:       u64,
 	kind_version:     [Kind]u64,
+	user_version:     [Kind]u64,
 	next_producer:    Producer_Id,
 	// Strings and slices inside facts. A zero arena grows on first use.
 	arena:            virtual.Arena,
@@ -322,7 +324,7 @@ add :: proc(fs: ^Store, key: Key, value: Value, source: Source, note := "", prod
 		append(&list, id)
 		fs.by_key[key] = list
 	}
-	bump(fs, key.kind)
+	bump(fs, key.kind, source)
 	return id, .None
 }
 
@@ -340,7 +342,7 @@ disable :: proc(fs: ^Store, id: Fact_Id) -> Error {
 	if f.source != .User do return suppress(fs, f.key, f.source)
 	if f.state == .Active {
 		f.state = .Disabled
-		bump(fs, f.key.kind)
+		bump(fs, f.key.kind, f.source)
 	}
 	return .None
 }
@@ -353,7 +355,7 @@ enable :: proc(fs: ^Store, id: Fact_Id) -> Error {
 	if f.source != .User do return unsuppress(fs, f.key, f.source)
 	if f.state == .Disabled {
 		f.state = .Active
-		bump(fs, f.key.kind)
+		bump(fs, f.key.kind, f.source)
 	}
 	return .None
 }
@@ -365,7 +367,7 @@ retract :: proc(fs: ^Store, id: Fact_Id) -> Error {
 	f := fact_ptr(fs, id) or_return
 	if f.state == .Retracted do return .None
 	f.state = .Retracted
-	bump(fs, f.key.kind)
+	bump(fs, f.key.kind, f.source)
 	return .None
 }
 
@@ -375,7 +377,7 @@ retract_by_producer :: proc(fs: ^Store, p: Producer_Id) -> (n: int, err: Error) 
 	for &f in fs.facts {
 		if f.producer != p || f.state == .Retracted do continue
 		f.state = .Retracted
-		bump(fs, f.key.kind)
+		bump(fs, f.key.kind, f.source)
 		n += 1
 	}
 	return n, .None
@@ -393,6 +395,7 @@ set_source_enabled :: proc(fs: ^Store, source: Source, enabled: bool) {
 	else do fs.disabled_sources += {source}
 	fs.generation += 1
 	for &v in fs.kind_version do v += 1
+	if source == .User do for &v in fs.user_version do v += 1
 }
 
 source_enabled :: proc(fs: ^Store, source: Source) -> bool {
@@ -411,7 +414,7 @@ suppress :: proc(fs: ^Store, key: Key, source: Source) -> Error {
 		f := &fs.facts[id - 1]
 		if f.source == source && f.state == .Active {
 			f.state = .Disabled
-			bump(fs, key.kind)
+			bump(fs, key.kind, source)
 		}
 	}
 	return .None
@@ -433,7 +436,7 @@ unsuppress :: proc(fs: ^Store, key: Key, source: Source) -> Error {
 		f := &fs.facts[id - 1]
 		if f.source == source && f.state == .Disabled {
 			f.state = .Active
-			bump(fs, key.kind)
+			bump(fs, key.kind, source)
 		}
 	}
 	return .None
@@ -631,9 +634,10 @@ fact_ptr :: proc(fs: ^Store, id: Fact_Id) -> (f: ^Fact, err: Error) {
 }
 
 @(private = "file")
-bump :: proc(fs: ^Store, kind: Kind) {
+bump :: proc(fs: ^Store, kind: Kind, source: Source) {
 	fs.generation += 1
 	fs.kind_version[kind] += 1
+	if source == .User do fs.user_version[kind] += 1
 }
 
 @(private = "file")

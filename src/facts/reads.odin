@@ -1,5 +1,7 @@
 package facts
 
+import "core:slice"
+
 // Read sets: what an artifact (discovery, later a function) read from the store, so it can
 // tell later whether it is stale and must be rebuilt.
 //
@@ -8,15 +10,20 @@ package facts
 //   under the winner does not dirty the reader; a first fact where there was none does.
 // - An enumeration records the kind's version. Any change to a fact of that kind dirties
 //   it: coarse, but only whole-program artifacts enumerate.
+// - An enumeration of the User facts of a kind records a version that only User facts bump.
+//   Derived facts are never User facts, so an analysis can enumerate what the user said about
+//   a kind it derives facts of, without its own output making it stale.
 // - generation is a store generation at which every recorded read was still current, so an
 //   unchanged store is answered without looking at the reads.
 //
 // A read set belongs to one store. Use only the procs here to fill it.
 Read_Set :: struct {
-	points:     map[Key]Fact_Id, // winner seen; 0 = "no fact" was seen
-	kinds:      bit_set[Kind],   // kinds that were enumerated
-	kind_seen:  [Kind]u64,       // fs.kind_version[k] at enumeration time
-	generation: u64,             // fs.generation when last known clean
+	points:         map[Key]Fact_Id, // winner seen; 0 = "no fact" was seen
+	kinds:          bit_set[Kind],   // kinds that were enumerated
+	kind_seen:      [Kind]u64,       // fs.kind_version[k] at enumeration time
+	user_kinds:     bit_set[Kind],   // kinds whose User facts were enumerated
+	user_kind_seen: [Kind]u64,       // fs.user_version[k] at enumeration time
+	generation:     u64,             // fs.generation when last known clean
 }
 
 // The zero Read_Set works too; its map then allocates from context.allocator at the first
@@ -56,6 +63,24 @@ read_kind :: proc(fs: ^Store, rs: ^Read_Set, kind: Kind, allocator := context.al
 	return peek_kind(fs, kind, allocator)
 }
 
+// The User facts of `kind` that count (active, and the User source is enabled), sorted by
+// key_less, recording only that the User facts of the kind were looked at. There is at most
+// one per key, and it is the winner. The slice is the caller's, as for read_kind.
+read_user_kind :: proc(fs: ^Store, rs: ^Read_Set, kind: Kind, allocator := context.allocator) -> []Fact {
+	note_first_read(fs, rs)
+	if kind not_in rs.user_kinds {
+		rs.user_kinds += {kind}
+		rs.user_kind_seen[kind] = fs.user_version[kind]
+	}
+	out := make([dynamic]Fact, allocator)
+	if !source_enabled(fs, .User) do return out[:]
+	for f in fs.facts {
+		if f.source == .User && f.key.kind == kind && f.state == .Active do append(&out, f)
+	}
+	slice.sort_by(out[:], proc(a, b: Fact) -> bool { return key_less(a.key, b.key) })
+	return out[:]
+}
+
 // read_kind without recording, for printing and the UI only.
 peek_kind :: proc(fs: ^Store, kind: Kind, allocator := context.allocator) -> []Fact {
 	ks := keys_of_kind(fs, kind, allocator)
@@ -74,6 +99,9 @@ is_stale :: proc(fs: ^Store, rs: ^Read_Set) -> bool {
 	for k in rs.kinds {
 		if fs.kind_version[k] != rs.kind_seen[k] do return true
 	}
+	for k in rs.user_kinds {
+		if fs.user_version[k] != rs.user_kind_seen[k] do return true
+	}
 	for key, id in rs.points {
 		if winner(fs, key) != id do return true
 	}
@@ -83,7 +111,8 @@ is_stale :: proc(fs: ^Store, rs: ^Read_Set) -> bool {
 
 // Adds a fact derived by `producer` from the reads in `rs`. Refused with .Self_Dependency if
 // the producer read the key, or enumerated the key's kind: the new fact would change what
-// it read, so the producer would be stale the moment it finished. A derived fact needs a
+// it read, so the producer would be stale the moment it finished. Having enumerated only the
+// User facts of the kind (read_user_kind) is fine. A derived fact needs a
 // producer (for retract_by_producer) and is never a User fact (.Bad_Producer). Everything
 // else is checked as in add.
 add_derived :: proc(fs: ^Store, rs: ^Read_Set, key: Key, value: Value, source: Source, producer: Producer_Id, note := "") -> (id: Fact_Id, err: Error) {
@@ -97,5 +126,5 @@ add_derived :: proc(fs: ^Store, rs: ^Read_Set, key: Key, value: Value, source: S
 // and only is_stale may decide that.
 @(private = "file")
 note_first_read :: proc(fs: ^Store, rs: ^Read_Set) {
-	if len(rs.points) == 0 && rs.kinds == {} do rs.generation = fs.generation
+	if len(rs.points) == 0 && rs.kinds == {} && rs.user_kinds == {} do rs.generation = fs.generation
 }

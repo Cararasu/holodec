@@ -126,13 +126,14 @@ rebuild :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) {
 // before it.
 //
 // Usually two to four passes do. The bound is there because this can go in circles: whether a
-// jump target is an entry can depend on a claim, and a User No_Return fact on it that
-// contradicts its code counts only while it is one.
+// jump target is an entry can depend on a claim, and an answer that contradicts its code counts
+// only while it is one. A User No_Return fact makes its address an entry for that reason, so
+// it takes a User "not an entry" fact on the same address to get there.
 //
-// For the same reason there can be two answers that agree with themselves, and the old claims
-// decide which one is found. That happens if the user's fact says "returns", or if the claim on
-// the target is suppressed, which also makes it count as returning, but only while it is an
-// entry. The rule above holds for both answers.
+// In the same situation there can be several answers that agree with themselves, and the old
+// claims decide which one is found. The answer need not come from the user: while the claim on
+// a jump target is suppressed, the target counts as returning, but again only while it is an
+// entry. The rule above holds for each of the answers.
 @(private = "file")
 settle :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error {
 	most_functions := 0

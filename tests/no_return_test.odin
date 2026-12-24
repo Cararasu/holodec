@@ -101,9 +101,11 @@ update_checked :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) -
 	testing.expect_value(t, len(x.a.graph.scc_of), len(x.a.fns.list), loc = loc)
 	for &f in x.a.fns.list {
 		testing.expectf(t, !facts.is_stale(&x.fs, &f.reads), "function 0x%x is stale", f.entry, loc = loc)
-		w, ok := facts.peek(&x.fs, no_return_key(f.entry))
-		if !ok || w.producer != x.a.producer do continue
-		testing.expectf(t, !f.returns && !f.unknown_exit, "function 0x%x is claimed, but its code can return", f.entry, loc = loc)
+		can_return := f.returns || f.unknown_exit
+		for c in f.calls do if c.tail && !wins_no_return(&x.fs, c.target) do can_return = true
+		claimed := claim_id(x, f.entry) != 0
+		if err.kind == .Not_Converged do testing.expectf(t, !claimed, "function 0x%x has a claim", f.entry, loc = loc)
+		else do testing.expectf(t, claimed == !can_return, "function 0x%x: claimed is %v, but can return is %v", f.entry, claimed, can_return, loc = loc)
 	}
 	return err
 }
@@ -518,53 +520,114 @@ no_return_claim_goes_when_tail_call_appears :: proc(t: ^testing.T) {
 	}
 }
 
-// T is an entry only because G calls it after X. The user's "T does not return" contradicts
-// its code, so A does not return while T is an entry (a tail call) and returns while it is not
-// (T's code is part of A). X follows A, and T is an entry only if X returns: there is no
-// consistent answer.
+// T is called only after X, and X does not return if A does not. The user's fact on T always
+// contradicts its code, so what A does depends on whether its jump to T is a tail call, that
+// is, on whether T is an entry.
 //   0x100  G: rcall X
 //   0x102     rcall T
 //   0x104     ret
 //   0x106  X: rjmp A
 //   0x108  A: rjmp T
-//   0x10a  T: ret
+//   0x10a  T: ret, or rjmp T
 //   0x10c  E: rjmp E      only there to have a claim
 @(private = "file")
-CONTRADICTION := [?]u16{0xD002, 0xD003, RET, 0xC000, 0xC000, RET, 0xCFFF}
+contradiction :: proc(t_returns: bool) -> [7]u16 {
+	return {rcall(0x100, 0x106), rcall(0x102, 0x10a), RET, rjmp(0x106, 0x108), rjmp(0x108, 0x10a), t_returns ? RET : rjmp(0x10a, 0x10a), rjmp(0x10c, 0x10c)}
+}
 
+@(private = "file")
+user_denies_entry :: proc(t: ^testing.T, x: ^Claim_Prog, addr: u64, loc := #caller_location) -> facts.Fact_Id {
+	id, err := facts.set_user(&x.fs, facts.make_key(.Function_Entry, facts.code(addr)), facts.Entry_Info{is_entry = false})
+	testing.expect_value(t, err, facts.Error.None, loc = loc)
+	return id
+}
+
+// The user's fact names T an entry, so there is one answer, whenever the fact came.
+@(test)
+no_return_contradicting_user_fact_has_one_answer :: proc(t: ^testing.T) {
+	Case :: struct {
+		no_return: bool,  // what the user says; T's code does the opposite
+		before:    []u64, // claims without the user's fact
+		after:     []u64,
+	}
+	cases := [?]Case{
+		{true, {0x10c}, {0x100, 0x106, 0x108, 0x10c}}, // not T, its code returns
+		{false, {0x100, 0x106, 0x108, 0x10c}, {0x10a, 0x10c}},
+	}
+	for c in cases {
+		words := contradiction(t_returns = c.no_return)
+		x, y: Claim_Prog
+		claim_prog_init(t, &x, words[:], {0x100, 0x108, 0x10c})
+		defer claim_prog_destroy(&x)
+		settle(t, &x)
+		expect_claims(t, &x, c.before)
+		user := user_says(t, &x, 0x10a, c.no_return)
+		settle(t, &x)
+		expect_claims(t, &x, c.after)
+		expect_entries(t, &x, {0x100, 0x106, 0x108, 0x10a, 0x10c})
+
+		claim_prog_init(t, &y, words[:], {0x100, 0x108, 0x10c})
+		defer claim_prog_destroy(&y)
+		user_says(t, &y, 0x10a, c.no_return)
+		settle(t, &y)
+		expect_same_results(t, &x, &y)
+
+		facts.retract(&x.fs, user)
+		settle(t, &x)
+		expect_claims(t, &x, c.before)
+	}
+}
+
+// With a User "not an entry" on T, the user's "does not return" on it leaves no consistent
+// answer: A returns if T is no entry, but then X does, and G calls T.
 @(test)
 no_return_contradiction_falls_back_to_no_claims :: proc(t: ^testing.T) {
-	x: Claim_Prog
-	claim_prog_init(t, &x, CONTRADICTION[:], {0x100, 0x108, 0x10c})
-	defer claim_prog_destroy(&x)
-	settle(t, &x)
-	expect_claims(t, &x, {0x10c})
-	user := user_says(t, &x, 0x10a, true)
-	expect_fallback(t, &x)
-	expect_entries(t, &x, {0x100, 0x106, 0x108, 0x10a, 0x10c})
-	testing.expect(t, has_block(&x, 0x102))
+	words := contradiction(t_returns = true)
+	Order :: enum { Facts_First, Update_First, No_Return_First, Not_Entry_First }
+	first: Claim_Prog
+	for order in Order {
+		x: Claim_Prog
+		p := order == min(Order) ? &first : &x
+		claim_prog_init(t, p, words[:], {0x100, 0x108, 0x10c})
+		defer if order != min(Order) do claim_prog_destroy(p)
+		if order == .Update_First {
+			settle(t, p)
+			expect_claims(t, p, {0x10c})
+		}
+		user, denied: facts.Fact_Id
+		if order == .Not_Entry_First {
+			denied = user_denies_entry(t, p, 0x10a)
+			settle(t, p)
+			user = user_says(t, p, 0x10a, true)
+		} else {
+			user = user_says(t, p, 0x10a, true)
+			if order == .No_Return_First do settle(t, p)
+			denied = user_denies_entry(t, p, 0x10a)
+		}
+		expect_fallback(t, p)
+		expect_entries(t, p, {0x100, 0x106, 0x108, 0x10a, 0x10c})
+		testing.expect(t, has_block(p, 0x102))
+		if order == min(Order) do continue
+		expect_same_results(t, p, &first)
 
-	// The same facts, given before the first update.
-	y: Claim_Prog
-	claim_prog_init(t, &y, CONTRADICTION[:], {0x100, 0x108, 0x10c})
-	defer claim_prog_destroy(&y)
-	user_says(t, &y, 0x10a, true)
-	expect_fallback(t, &y)
-	expect_same_results(t, &x, &y)
-
-	testing.expect_value(t, facts.retract(&x.fs, user), facts.Error.None)
-	settle(t, &x)
-	expect_claims(t, &x, {0x10c})
-	expect_entries(t, &x, {0x100, 0x106, 0x108, 0x10a, 0x10c})
+		// Without one of the two facts it converges again.
+		facts.retract(&p.fs, order == .Update_First ? user : denied)
+		settle(t, p)
+		if order == .Update_First do expect_claims(t, p, {0x10c})
+		else do expect_claims(t, p, {0x100, 0x106, 0x108, 0x10c})
+	}
+	claim_prog_destroy(&first)
 }
 
 // A suppression is a change too, although no fact changes: the fallback has no claim on A.
 @(test)
 no_return_fallback_ends_with_a_suppression :: proc(t: ^testing.T) {
 	x: Claim_Prog
-	claim_prog_init(t, &x, CONTRADICTION[:], {0x100, 0x108, 0x10c})
+	words := contradiction(t_returns = true)
+	claim_prog_init(t, &x, words[:], {0x100, 0x108, 0x10c})
 	defer claim_prog_destroy(&x)
 	user_says(t, &x, 0x10a, true)
+	user_denies_entry(t, &x, 0x10a)
 	expect_fallback(t, &x)
 	testing.expect_value(t, facts.suppress(&x.fs, no_return_key(0x108), .Proven), facts.Error.None)
 	settle(t, &x)
@@ -574,11 +637,11 @@ no_return_fallback_ends_with_a_suppression :: proc(t: ^testing.T) {
 	expect_fallback(t, &x)
 }
 
-// Documented behaviour, not a goal: while the claim on T is suppressed, T counts as returning,
-// but only while it is an entry, and it is one only while G gets past the call of A. Both
-// answers agree with themselves (settle checks that); the claims from before decide.
+// Documented behaviour, not a goal. T counts as returning, against its code, but only while it
+// is an entry, and it is one only while G gets past the call of A. Both answers agree with
+// themselves (settle checks that); the claims from before decide.
 @(test)
-no_return_suppression_can_have_two_answers :: proc(t: ^testing.T) {
+no_return_two_answers_if_entry_depends_on_claims :: proc(t: ^testing.T) {
 	// 0x100  G: rcall A
 	// 0x102     rcall T
 	// 0x104     ret
@@ -588,21 +651,103 @@ no_return_suppression_can_have_two_answers :: proc(t: ^testing.T) {
 	A :: u64(0x106)
 	T :: u64(0x108)
 	words := [?]u16{rcall(G, A), rcall(0x102, T), RET, rjmp(A, T), rjmp(T, T)}
-	for settle_first in ([]bool{false, true}) {
+	Why :: enum { Claim_Suppressed, User_Says_Returns_But_No_Entry }
+	for why in Why do for settle_first in ([]bool{false, true}) {
 		x: Claim_Prog
 		claim_prog_init(t, &x, words[:], {G})
 		defer claim_prog_destroy(&x)
 		if settle_first do settle(t, &x)
-		testing.expect_value(t, facts.suppress(&x.fs, no_return_key(T), .Proven), facts.Error.None)
+		switch why {
+		case .Claim_Suppressed:
+			testing.expect_value(t, facts.suppress(&x.fs, no_return_key(T), .Proven), facts.Error.None)
+		case .User_Says_Returns_But_No_Entry:
+			user_says(t, &x, T, false)
+			user_denies_entry(t, &x, T)
+		}
 		settle(t, &x)
 		if settle_first {
 			// The claim on A was there: G stops at the call, and T's loop is part of A.
 			expect_entries(t, &x, {G, A})
 			expect_claims(t, &x, {G, A})
 		} else {
-			// A tail-calls T and so returns. T's own claim is there, but switched off.
+			// A tail-calls T and so returns. T's own claim is there, but it does not count.
 			expect_entries(t, &x, {G, A, T})
 			expect_claims(t, &x, {T})
+		}
+	}
+}
+
+// The old claims keep T's contradiction alive: G stops at the call of A, and only H calls T.
+// Without them A returns, G calls T whatever X does, and there is an answer. update must find
+// it, as a new analysis would.
+@(test)
+no_return_old_claims_do_not_cause_a_fallback :: proc(t: ^testing.T) {
+	// 0x100  G: rcall A
+	// 0x102     rcall P
+	// 0x104     rcall T
+	// 0x106     ret
+	// 0x108  A: rjmp P
+	// 0x10a  P: rjmp P      the user: returns, no entry
+	// 0x10c  H: rcall X
+	// 0x10e     rcall T
+	// 0x110     ret
+	// 0x112  X: rjmp B
+	// 0x114  B: rjmp T
+	// 0x116  T: ret         the user: does not return, no entry
+	A, P, X, B, T :: u64(0x108), u64(0x10a), u64(0x112), u64(0x114), u64(0x116)
+	words := [?]u16{
+		rcall(0x100, A), rcall(0x102, P), rcall(0x104, T), RET, rjmp(A, P), rjmp(P, P),
+		rcall(0x10c, X), rcall(0x10e, T), RET, rjmp(X, B), rjmp(B, T), RET,
+	}
+	progs: [2]Claim_Prog
+	for &x, i in progs {
+		claim_prog_init(t, &x, words[:], {0x100, 0x10c, B})
+		if i == 0 {
+			settle(t, &x)
+			expect_claims(t, &x, {0x100, A})
+		}
+		for addr in ([]u64{P, T}) {
+			user_says(t, &x, addr, addr == T)
+			user_denies_entry(t, &x, addr)
+		}
+		settle(t, &x)
+		expect_claims(t, &x, {0x100, P, 0x10c, X, B})
+	}
+	expect_same_results(t, &progs[0], &progs[1])
+	for &x in progs do claim_prog_destroy(&x)
+}
+
+// Documented behaviour, not a goal. Each of T and U is called only while the other is no entry,
+// so one of them is. From nothing update does not find that; it does if the facts on T were
+// there first.
+@(test)
+no_return_two_contradictions_depend_on_order :: proc(t: ^testing.T) {
+	// 0x100  G: rcall A     0x10a  H: rcall B
+	// 0x102     rcall U     0x10c     rcall T
+	// 0x104     ret         0x10e     ret
+	// 0x106  A: rjmp T      0x110  B: rjmp U
+	// 0x108  T: ret         0x112  U: ret
+	G, A, T, H, B, U :: u64(0x100), u64(0x106), u64(0x108), u64(0x10a), u64(0x110), u64(0x112)
+	words := [?]u16{
+		rcall(G, A), rcall(0x102, U), RET, rjmp(A, T), RET,
+		rcall(H, B), rcall(0x10c, T), RET, rjmp(B, U), RET,
+	}
+	for update_between in ([]bool{false, true}) {
+		x: Claim_Prog
+		claim_prog_init(t, &x, words[:], {G, H})
+		defer claim_prog_destroy(&x)
+		for addr in ([]u64{T, U}) {
+			user_says(t, &x, addr, true)
+			user_denies_entry(t, &x, addr)
+			if addr == T && update_between do settle(t, &x)
+		}
+		if update_between {
+			settle(t, &x)
+			expect_entries(t, &x, {G, A, T, H, B})
+			expect_claims(t, &x, {G, A, H}) // H calls T
+		} else {
+			expect_fallback(t, &x)
+			expect_entries(t, &x, {G, A, T, H, B, U})
 		}
 	}
 }
@@ -984,6 +1129,86 @@ no_return_random_programs_with_changing_entries :: proc(t: ^testing.T) {
 				e.proven_off = !e.proven_off
 				facts.set_source_enabled(&x.fs, .Proven, !e.proven_off)
 			}
+		}
+	}
+}
+
+// What the user says about each instruction of a program, kept apart from the store.
+@(private = "file")
+User_Says :: struct {
+	no_return: [FN_COUNT * FN_SIZE]enum { Nothing, Returns, No_Return },
+	entry:     [FN_COUNT * FN_SIZE]enum { Nothing, Entry, Not_Entry },
+}
+
+@(private = "file")
+tell :: proc(t: ^testing.T, x: ^Claim_Prog, u: ^User_Says, i: int) {
+	keys := [2]facts.Key{no_return_key(addr_of(i)), facts.make_key(.Function_Entry, facts.code(addr_of(i)))}
+	values: [2]facts.Value
+	if u.no_return[i] != .Nothing do values[0] = facts.No_Return_Info{no_return = u.no_return[i] == .No_Return}
+	if u.entry[i] != .Nothing do values[1] = facts.Entry_Info{is_entry = u.entry[i] == .Entry}
+	for key, k in keys {
+		old, found := facts.peek(&x.fs, key)
+		if values[k] != nil {
+			_, err := facts.set_user(&x.fs, key, values[k])
+			testing.expect_value(t, err, facts.Error.None)
+		} else if found && old.source == .User {
+			testing.expect_value(t, facts.retract(&x.fs, old.id), facts.Error.None)
+		}
+	}
+}
+
+// User facts anywhere, also in the middle of functions. An analysis that has seen every change
+// gives the same as a new one that sees only the final facts. The exception is an address with
+// both a No_Return fact and "not an entry" (see no_return_two_answers_if_entry_depends_on_claims):
+// then the results only have to agree with themselves, and where the first one falls back, the
+// new one must do so too.
+@(test)
+no_return_random_user_facts_anywhere :: proc(t: ^testing.T) {
+	state := rand.create(3)
+	context.random_generator = rand.default_random_generator(&state)
+	for n in 0 ..< RANDOM_PROGRAMS {
+		p := random_prog()
+		x: Claim_Prog
+		random_prog_init(t, &x, &p, {0, 1})
+		defer claim_prog_destroy(&x)
+		u: User_Says
+		u.entry[0], u.entry[FN_SIZE] = .Entry, .Entry
+		for step in 0 ..= 2 * RANDOM_CHANGES {
+			err := update_checked(t, &x)
+
+			y: Claim_Prog
+			random_prog_init(t, &y, &p, {})
+			defer claim_prog_destroy(&y)
+			for i in 0 ..< len(p) do tell(t, &y, &u, i)
+			fresh_err := update_checked(t, &y)
+
+			mixed := false
+			for i in 0 ..< len(p) do if u.no_return[i] != .Nothing && u.entry[i] == .Not_Entry do mixed = true
+			if !mixed {
+				testing.expect_value(t, err, functions.Update_Error{})
+				testing.expect_value(t, fresh_err, functions.Update_Error{})
+				expect_same_results(t, &x, &y)
+			} else if err.kind != .None {
+				testing.expect_value(t, fresh_err, err)
+				expect_same_results(t, &x, &y)
+			}
+			if testing.failed(t) {
+				fmt.eprintfln("program %d, step %d: %v, the user says %v", n, step, p, u)
+				return
+			}
+
+			i := rand.int_max(len(p))
+			if rand.int_max(2) == 0 do i -= i % FN_SIZE
+			switch rand.int_max(8) {
+			case 0: u.no_return[i] = .Returns
+			case 1: u.no_return[i] = .No_Return
+			case 2: u.no_return[i] = .Nothing
+			case 3: u.entry[i] = .Entry
+			case 4: u.entry[i] = .Not_Entry
+			case 5: u.entry[i] = .Nothing
+			case 6 ..< 8: u.no_return[i], u.entry[i] = .No_Return, .Not_Entry
+			}
+			tell(t, &x, &u, i)
 		}
 	}
 }

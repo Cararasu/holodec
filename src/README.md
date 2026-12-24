@@ -133,11 +133,12 @@ defines RAMPZ and EIND.
 
 The output says why each function is one, e.g.
 `function_0000:    ; entry (Binary_Metadata: reset vector) (Call_Target)`: the source and note
-of the winning `Function_Entry` fact, then `(Call_Target)` if a reachable call reaches the
-address. The fact part is printed only when the winning fact says the address is an entry:
-a winning "not an entry" (`-noentry`) removes the seed, so an address that is still called
-shows only `(Call_Target)`. A block whose computed call has targets from a `Call_Target`
-fact lists them on its edge line as `call 0x....`.
+of the winning `Function_Entry` fact, then `(User: No_Return fact)` if the user named the
+address with one (`-noreturn`), then `(Call_Target)` if a reachable call reaches the
+address. The first part is printed only when the winning fact says the address is an entry:
+a winning "not an entry" (`-noentry`) removes the seed, also that of a `-noreturn`, so an
+address that is still called shows only `(Call_Target)`. A block whose computed call has
+targets from a `Call_Target` fact lists them on its edge line as `call 0x....`.
 
 ## Rules for layer 1
 
@@ -149,15 +150,21 @@ fact lists them on its edge line as `call 0x....`.
   `Flow_Hint.Call` is only a hint; "a call returns to the next instruction" is recorded as an
   assumed edge (`Call_Return`). `flow_of` is a pure function of the lifted IR.
 * Discovery is a function of the lifted IR plus facts read through a recorded read set
-  (`Discovery.reads`): `Function_Entry` facts give the seeds, a `No_Return` fact on the
-  callee drops a call's `Call_Return` edge, and `Jump_Targets` / `Call_Target` facts add
-  jump edges and call targets to computed jumps and calls. `flow_in` applies the
-  `No_Return`, `Jump_Targets` and `Call_Target` facts on top of `flow_of` (the seeds come
-  from `Function_Entry` facts in `discover_facts`). It can be given assumed `No_Return`
+  (`Discovery.reads`): `Function_Entry` facts and `User` `No_Return` facts give the seeds, a
+  `No_Return` fact on the callee drops a call's `Call_Return` edge, and `Jump_Targets` /
+  `Call_Target` facts add jump edges and call targets to computed jumps and calls. `flow_in`
+  applies the `No_Return`, `Jump_Targets` and `Call_Target` facts on top of `flow_of` (the
+  seeds are added in `discover_facts`). It can be given assumed `No_Return`
   answers (`assumed`), for an analysis that derives them: these win over the facts, and nothing
   is read or recorded for them. Discovery passes none. The `Store` of lifted instructions is
   never modified, so a changed fact means rerunning discovery over the cached lifted
   instructions; only newly reached addresses are lifted.
+* An active `User` `No_Return` fact, "returns" or "does not return", names its address a function
+  entry: the user calls it a function, and otherwise the fact would count only while something
+  else makes the address an entry. A `User` "not an entry" fact on the address wins over that.
+  `No_Return` facts of other sources never name an entry; they are derived for functions that
+  are already known. `Function_Start` keeps every reason: `fact`, `no_return_fact` and
+  `call_target`.
 * `form_block` builds one block from a set of leaders (addresses where a block starts) given
   by its caller, so discovery and later layers with their own leaders share one definition of
   a block. `Block.unresolved` says which computed targets the facts do not fully give: after
@@ -203,7 +210,9 @@ for a callee must dirty its caller). Ids name immutable values, so a losing fact
 the winner does not dirty the reader. An enumeration (`read_kind`, how discovery gets every
 entry) records a per-kind version, so any change to that kind dirties it: coarse, but only
 whole-program artifacts enumerate. If the store's generation has not moved since the last
-clean check, `is_stale` answers without looking at the reads. `peek`, `peek_kind`, `winner`,
+clean check, `is_stale` answers without looking at the reads. `read_user_kind` enumerates only
+the `User` facts of a kind and records a version that only they bump, so derived facts of that
+kind neither dirty the reader nor are refused. `peek`, `peek_kind`, `winner`,
 `get` and `facts_of` record nothing and are only for output, saving and the UI.
 
 **Derived facts.** `add_derived` adds a fact tagged with its producer and refuses
@@ -246,7 +255,8 @@ apply to the recomputed facts, and flags replace saved user facts on the same ke
 writes only after discovery found at least one entry, so a run that exits with "no entry
 points" changes no file.
 `-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
-and `-noreturn=ADDR` add `User` facts with note "command line"; `-no-heuristic` disables the
+and `-noreturn=ADDR` (also makes the address an entry, unless `-noentry` is given for it) add
+`User` facts with note "command line"; `-no-heuristic` disables the
 `Heuristic` source; `-facts` prints every key with its winner and the other facts;
 `-project=FILE` names the project file (it must exist unless `-save` is given); `-save`
 writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
@@ -303,11 +313,17 @@ Package `functions` groups layer 1's instructions into functions. It imports `bl
   discovery, functions and graph are what the other facts give without them. The next `update`
   returns the same without a new search until something in the store changes. After `.Fact`
   (the store refused a claim) the `Analysis` is empty and its claims are retracted.
-* Known case for `.Not_Converged`: a `User` `No_Return` fact that contradicts the code of a
-  function counts only while its address is an entry, and claims that depend on it can decide
-  whether it is one. If the fact says "returns", such a program can instead have two consistent
-  answers, and which one `update` finds depends on the claims it starts from.
-* The same two answers are possible if the claim on a function is suppressed (`disable`) and the
+* A `User` `No_Return` fact that contradicts the code of its function is not a problem in itself:
+  it also makes the address an entry (see "Rules for layer 1"), so it always counts, and the
+  result does not depend on when it was added.
+* Known case for `.Not_Converged`: a `User` `No_Return` fact that contradicts the code, on an
+  address that the user also says is not an entry (`-noreturn=T -noentry=T`), if T is called. The
+  fact counts only while the call makes T an entry, and claims that depend on it can decide
+  whether the call is reached. With "returns" instead, or with two such addresses, there can
+  be several consistent answers. Which one `update` finds, or whether it finds one, then
+  depends on the claims it starts from, so on the order of fact changes and updates. A first
+  `update` depends on the facts alone.
+* Two answers are also possible if the claim on a function is suppressed (`disable`) and the
   function is an entry only through a call: it then counts as returning, but only while it is
   an entry. For G `rcall A; rcall T; ret`, A `rjmp T`, T `rjmp T` with T's claim suppressed: if A
   is already claimed, G never gets to T, so T is no entry and its loop is part of A, which

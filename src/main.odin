@@ -30,7 +30,8 @@ project file):
   -entry=ADDR     ADDR is a function entry
   -noentry=ADDR   ADDR is not a function entry: removes it from the discovery seeds
                   (an address that is called still becomes a function)
-  -noreturn=ADDR  the function at ADDR never returns
+  -noreturn=ADDR  the function at ADDR never returns; also makes ADDR an entry, unless
+                  -noentry says otherwise
   -no-heuristic   ignore heuristic facts (vector-table guesses)
   -facts          print every fact with its source and state after the blocks
   -project=FILE   project file with saved facts (default: <file>.holodec.json,

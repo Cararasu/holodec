@@ -10,6 +10,7 @@ import "core:strings"
 //	-entry=ADDR    Function_Entry Code(ADDR): is an entry
 //	-noentry=ADDR  Function_Entry Code(ADDR): not an entry
 //	-noreturn=ADDR No_Return Function(ADDR): does not return
+//	               (a User fact of this kind also makes ADDR an entry, see blocks.discover_facts)
 //	-no-heuristic  disables the Heuristic source (not a fact; see Cli_Flag_Kind)
 //
 // ADDR is a byte address, "0x" hex or decimal (parse_number).

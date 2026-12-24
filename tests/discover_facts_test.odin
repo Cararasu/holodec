@@ -147,9 +147,21 @@ discovery_records_absent_no_return_read :: proc(t: ^testing.T) {
 	defer blocks.discovery_destroy(&d)
 	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
 
-	// 0x108 is never called, so discovery never asked about it.
-	add_no_return(t, &s.fs, 0x108)
+	// 0x108 is never called, so discovery never asked about it. A fact that an analysis
+	// derives there changes nothing, and discovery's own reads do not forbid it.
+	proven := facts.No_Return_Info{no_return = true}
+	key := facts.make_key(.No_Return, facts.function(0x108))
+	id, err := facts.add_derived(&s.fs, &d.reads, key, proven, .Proven, facts.new_producer(&s.fs))
+	testing.expect_value(t, err, facts.Error.None)
 	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
+	testing.expect_value(t, facts.retract(&s.fs, id), facts.Error.None)
+	testing.expect(t, !facts.is_stale(&s.fs, &d.reads))
+	// The user's fact on the same address makes it an entry.
+	user := add_no_return(t, &s.fs, 0x108)
+	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
+	testing.expect_value(t, facts.retract(&s.fs, user), facts.Error.None)
+	blocks.discovery_destroy(&d)
+	d = blocks.discover_facts(&s.f.store, &s.fs)
 	// 0x106 is called; discovery saw "no fact" there, and now there is one.
 	add_no_return(t, &s.fs, 0x106)
 	testing.expect(t, facts.is_stale(&s.fs, &d.reads))
@@ -294,6 +306,87 @@ discovery_entry_reasons_name_source_note_and_call :: proc(t: ^testing.T) {
 	not_entry := blocks.discover_facts(&s.f.store, &s.fs)
 	defer blocks.discovery_destroy(&not_entry)
 	testing.expect_value(t, reasons(&sb, &s.fs, &not_entry, 0x106), " (Call_Target)")
+}
+
+// A User No_Return fact, whatever it says, makes its address an entry.
+@(test)
+discovery_user_no_return_names_an_entry :: proc(t: ^testing.T) {
+	expect_named :: proc(t: ^testing.T, s: ^Setup, want: Maybe(blocks.Function_Start), reasons: string, loc := #caller_location) {
+		d := blocks.discover_facts(&s.f.store, &s.fs)
+		defer blocks.discovery_destroy(&d)
+		start, ok := function_at(&d, 0x108)
+		w, wanted := want.?
+		testing.expect_value(t, ok, wanted, loc = loc)
+		testing.expect_value(t, start, w, loc = loc)
+		testing.expect_value(t, 0x108 in d.block_at, wanted, loc = loc)
+		if !ok do return
+		sb := strings.builder_make(context.temp_allocator)
+		blocks.write_entry_reasons(&sb, &s.fs, start)
+		testing.expect_value(t, strings.to_string(sb), reasons, loc = loc)
+	}
+	key := facts.make_key(.No_Return, facts.function(0x108))
+	for no_return in ([]bool{false, true}) {
+		s: Setup
+		setup(&s)
+		defer teardown(&s)
+		add_entry(t, &s.fs, 0x200, .Binary_Metadata) // behind 0x108; the seeds stay sorted
+		value := facts.No_Return_Info{no_return = no_return}
+		// Other sources only speak about functions that are known.
+		facts.add(&s.fs, key, value, .Proven, producer = facts.new_producer(&s.fs))
+		expect_named(t, &s, nil, "")
+
+		id, err := facts.set_user(&s.fs, key, value, facts.CLI_NOTE)
+		testing.expect_value(t, err, facts.Error.None)
+		named := blocks.Function_Start{addr = 0x108, no_return_fact = id}
+		expect_named(t, &s, named, " (User: No_Return fact)")
+		{
+			d := blocks.discover_facts(&s.f.store, &s.fs)
+			defer blocks.discovery_destroy(&d)
+			testing.expect(t, len(d.functions) == 2 && d.functions[0].addr == 0x108 && d.functions[1].addr == 0x200)
+		}
+
+		// Only an active fact counts, and only while the User source is on.
+		facts.disable(&s.fs, id)
+		expect_named(t, &s, nil, "")
+		facts.enable(&s.fs, id)
+		facts.set_source_enabled(&s.fs, .User, false)
+		expect_named(t, &s, nil, "")
+		facts.set_source_enabled(&s.fs, .User, true)
+
+		// Other reasons are kept apart: this fact next to a guess, and next to the user's own.
+		guess := add_entry(t, &s.fs, 0x108, .Heuristic)
+		both := named
+		both.fact = guess
+		expect_named(t, &s, both, " (Heuristic) (User: No_Return fact)")
+		both.fact = add_entry(t, &s.fs, 0x108, .User)
+		expect_named(t, &s, both, " (User) (User: No_Return fact)")
+
+		// "Not an entry" wins if the user says it, and not from another source.
+		facts.retract(&s.fs, both.fact)
+		facts.retract(&s.fs, guess)
+		add_entry(t, &s.fs, 0x108, .Binary_Metadata, is_entry = false)
+		expect_named(t, &s, named, " (User: No_Return fact)")
+		denied := add_entry(t, &s.fs, 0x108, .User, is_entry = false)
+		expect_named(t, &s, nil, "")
+		facts.disable(&s.fs, denied)
+		expect_named(t, &s, named, " (User: No_Return fact)")
+		facts.enable(&s.fs, denied)
+
+		// It can still be called, and then that is the only reason.
+		add_entry(t, &s.fs, 0x100, .Binary_Metadata)
+		ct := facts.make_key(.No_Return, facts.function(0x106))
+		facts.set_user(&s.fs, ct, value)
+		add_entry(t, &s.fs, 0x106, .User, is_entry = false)
+		d := blocks.discover_facts(&s.f.store, &s.fs)
+		defer blocks.discovery_destroy(&d)
+		callee, ok := function_at(&d, 0x106)
+		testing.expect(t, ok)
+		testing.expect_value(t, callee, blocks.Function_Start{addr = 0x106, call_target = true})
+
+		facts.retract(&s.fs, id)
+		facts.retract(&s.fs, denied)
+		expect_named(t, &s, nil, "")
+	}
 }
 
 // --- Jump_Targets and Call_Target facts for computed jumps and calls --------------------

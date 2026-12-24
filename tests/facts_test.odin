@@ -739,6 +739,67 @@ reads_unchanged_store_is_clean :: proc(t: ^testing.T) {
 	testing.expect(t, !facts.is_stale(&fs, &zero))
 }
 
+@(test)
+reads_user_enumeration_sees_only_user_facts :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	yes, no :: facts.No_Return_Info{true}, facts.No_Return_Info{false}
+	p := facts.new_producer(&fs)
+	b := add_ok(t, &fs, no_return_key(0x20), no, .User)
+	a := add_ok(t, &fs, no_return_key(8), yes, .User)
+	off := add_ok(t, &fs, no_return_key(0x30), yes, .User)
+	testing.expect_value(t, facts.disable(&fs, off), facts.Error.None)
+	gone := add_ok(t, &fs, no_return_key(0x40), yes, .User)
+	testing.expect_value(t, facts.retract(&fs, gone), facts.Error.None)
+	add_ok(t, &fs, no_return_key(0x50), yes, .Proven, producer = p)
+
+	expect_ids :: proc(t: ^testing.T, fs: ^facts.Store, rs: ^facts.Read_Set, want: []facts.Fact_Id, loc := #caller_location) {
+		got := facts.read_user_kind(fs, rs, .No_Return)
+		defer delete(got)
+		if !testing.expect_value(t, len(got), len(want), loc = loc) do return
+		for id, i in want do testing.expect_value(t, got[i].id, id, loc = loc)
+	}
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	defer facts.read_set_destroy(&rs)
+	expect_ids(t, &fs, &rs, {a, b}) // by address
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+
+	// Other sources come and go without dirtying it, and the reader may derive such facts.
+	id, err := facts.add_derived(&fs, &rs, no_return_key(0x60), yes, .Proven, p)
+	testing.expect_value(t, err, facts.Error.None)
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+	testing.expect_value(t, facts.disable(&fs, id), facts.Error.None)
+	testing.expect_value(t, facts.enable(&fs, id), facts.Error.None)
+	testing.expect_value(t, facts.retract(&fs, id), facts.Error.None)
+	facts.retract_by_producer(&fs, p)
+	facts.set_source_enabled(&fs, .Proven, false)
+	add_ok(t, &fs, entry_key(8), ENTRY, .User) // another kind
+	testing.expect(t, !facts.is_stale(&fs, &rs))
+
+	// Every change to the User facts of the kind does.
+	expect_dirty :: proc(t: ^testing.T, fs: ^facts.Store, rs: ^facts.Read_Set, want: []facts.Fact_Id, loc := #caller_location) {
+		testing.expect(t, facts.is_stale(fs, rs), loc = loc)
+		facts.read_set_destroy(rs)
+		facts.read_set_init(rs)
+		expect_ids(t, fs, rs, want, loc)
+		testing.expect(t, !facts.is_stale(fs, rs), loc = loc)
+	}
+	facts.enable(&fs, off)
+	expect_dirty(t, &fs, &rs, {a, b, off})
+	facts.disable(&fs, a)
+	expect_dirty(t, &fs, &rs, {b, off})
+	facts.retract(&fs, off)
+	expect_dirty(t, &fs, &rs, {b})
+	c := add_ok(t, &fs, no_return_key(0x20), yes, .User) // replaces b
+	expect_dirty(t, &fs, &rs, {c})
+	facts.set_source_enabled(&fs, .User, false)
+	expect_dirty(t, &fs, &rs, {})
+	facts.set_source_enabled(&fs, .User, true)
+	expect_dirty(t, &fs, &rs, {c})
+}
+
 // A read after a change must not hide that an earlier read went stale.
 @(test)
 reads_later_read_keeps_earlier_staleness :: proc(t: ^testing.T) {
@@ -774,6 +835,16 @@ reads_later_read_keeps_earlier_staleness :: proc(t: ^testing.T) {
 	add_ok(t, &fs, entry_key(8), ENTRY, .Heuristic)
 	enumerate(&fs, &kinds, .Function_Entry)
 	testing.expect(t, facts.is_stale(&fs, &kinds))
+
+	// And for the User facts of a kind.
+	user: facts.Read_Set
+	facts.read_set_init(&user)
+	defer facts.read_set_destroy(&user)
+	delete(facts.read_user_kind(&fs, &user, .Function_Entry))
+	add_ok(t, &fs, entry_key(12), ENTRY, .User)
+	delete(facts.read_user_kind(&fs, &user, .Function_Entry))
+	facts.read(&fs, &user, k)
+	testing.expect(t, facts.is_stale(&fs, &user))
 }
 
 @(test)

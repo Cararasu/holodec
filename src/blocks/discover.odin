@@ -97,24 +97,27 @@ block_destroy :: proc(b: ^Block) {
 	b^ = {}
 }
 
-// A candidate function entry. Both can hold: a seed that is also called. `fact` is an id in
+// A candidate function entry, with every reason for it; at least one is set. The ids are from
 // the store given to discover_facts.
 Function_Start :: struct {
-	addr:        u64,
-	fact:        facts.Fact_Id, // the Function_Entry fact that seeded it; 0 if only called
-	call_target: bool,          // target of a reachable call: constant, or from a Call_Target fact
+	addr:           u64,
+	fact:           facts.Fact_Id, // the winning Function_Entry fact, if it says "is an entry"; else 0
+	no_return_fact: facts.Fact_Id, // the User No_Return fact that names it, or 0
+	call_target:    bool,          // target of a reachable call: constant, or from a Call_Target fact
 }
 
 // Writes why `f` is a function, each reason as " (...)": the source of its Function_Entry
-// fact with the fact's note, then "Call_Target" if a reachable call reaches it. The note
-// tells apart entries of one source (reset vector, ELF entry point, symbol). Examples:
-// " (Binary_Metadata: reset vector)", " (User: command line) (Call_Target)", " (Call_Target)".
+// fact with the fact's note, then "User: No_Return fact" if the user named it with one, then
+// "Call_Target" if a reachable call reaches it. The note tells apart entries of one source
+// (reset vector, ELF entry point, symbol). Examples: " (Binary_Metadata: reset vector)",
+// " (User: command line) (Call_Target)", " (User: No_Return fact)", " (Call_Target)".
 write_entry_reasons :: proc(sb: ^strings.Builder, fs: ^facts.Store, f: Function_Start) {
 	if fact, ok := facts.get(fs, f.fact); ok {
 		fmt.sbprintf(sb, " (%v", fact.source)
 		if fact.note != "" do fmt.sbprintf(sb, ": %s", fact.note)
 		strings.write_byte(sb, ')')
 	}
+	if f.no_return_fact != 0 do strings.write_string(sb, " (User: No_Return fact)")
 	if f.call_target do strings.write_string(sb, " (Call_Target)")
 }
 
@@ -139,11 +142,17 @@ discovery_destroy :: proc(d: ^Discovery) {
 	facts.read_set_destroy(&d.reads)
 }
 
-// Recursive traversal from the Function_Entry facts that say "is an entry", following the
-// control flow found in the lifted IR and the targets that Jump_Targets and Call_Target
-// facts give for computed jumps and calls (see flow_in). A call that cannot return by the
-// No_Return facts gets no Call_Return edge. Every fact consulted is recorded in d.reads
-// (read/read_kind, never peek), so facts.is_stale(fs, &d.reads) tells exactly when to rerun.
+// Recursive traversal from the Function_Entry facts that say "is an entry" and the User
+// No_Return facts, following the control flow found in the lifted IR and the targets that
+// Jump_Targets and Call_Target facts give for computed jumps and calls (see flow_in). A call
+// that cannot return by the No_Return facts gets no Call_Return edge. Every fact consulted is
+// recorded in d.reads (never peeked at), so facts.is_stale(fs, &d.reads) tells exactly when to
+// rerun.
+//
+// A User No_Return fact, whatever it says, names its address a function, unless the user also
+// says that it is not an entry. Otherwise the fact would count only while something else makes
+// the address an entry, and that can depend on No_Return facts again. Facts derived by an
+// analysis do not name entries: they are about functions that are already known.
 discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocator) -> (d: Discovery) {
 	d.blocks = make([dynamic]Block, allocator)
 	d.block_at = make(map[u64]int, allocator)
@@ -158,16 +167,27 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 	work := make([dynamic]u64, context.temp_allocator)
 	reached := make([dynamic]u32, context.temp_allocator)
 
-	// read_kind sorts by key, so the seeds come in address order.
-	seeds := facts.read_kind(fs, &d.reads, .Function_Entry, context.temp_allocator)
-	for f in seeds {
-		info := f.value.(facts.Entry_Info)
-		if !info.is_entry do continue
+	denied := make(map[u64]bool, context.temp_allocator) // the user says "not an entry"
+	for f in facts.read_kind(fs, &d.reads, .Function_Entry, context.temp_allocator) {
 		addr := f.key.subject.addr
-		function_at[addr] = len(d.functions)
-		append(&d.functions, Function_Start{addr = addr, fact = f.id})
-		leaders[addr] = true
-		append(&work, addr)
+		if f.value.(facts.Entry_Info).is_entry {
+			function_at[addr] = len(d.functions)
+			append(&d.functions, Function_Start{addr = addr, fact = f.id})
+		} else if f.source == .User {
+			denied[addr] = true
+		}
+	}
+	for f in facts.read_user_kind(fs, &d.reads, .No_Return, context.temp_allocator) {
+		addr := f.key.subject.addr
+		if addr in denied do continue
+		if i, seen := function_at[addr]; seen do d.functions[i].no_return_fact = f.id
+		else do append(&d.functions, Function_Start{addr = addr, no_return_fact = f.id})
+	}
+	slice.sort_by(d.functions[:], proc(a, b: Function_Start) -> bool { return a.addr < b.addr })
+	for start, i in d.functions {
+		function_at[start.addr] = i
+		leaders[start.addr] = true
+		append(&work, start.addr)
 	}
 
 	for len(work) > 0 {
