@@ -92,10 +92,16 @@ prints the options (`-ir`, `-pc3`, `-rampz`, `-eind`, `-entry=ADDR`, `-no-defaul
 * `media_unit_fw_*` (`tests/perf_test.odin`): every reached address is lifted exactly once and
   a second discovery lifts nothing. Lift plus discovery of `media_unit_fw.hex` (6902
   instructions, 906 blocks, 211 function entries) has a budget of 50 ms in an `-o:speed` build
-  (measured ~13-14 ms median, ~40 ms in the default build). The default test run fails only
-  above 2000 ms, so it does not flake on shared CI runners; the CI job `lift-budget` builds
-  the test with `-o:speed -define:HOLODEC_LIFT_BUDGET_MS=50` and fails if the fastest of 5
-  runs exceeds 50 ms.
+  (measured ~13-14 ms median; in the default build ~40 ms alone, up to ~65 ms within the
+  parallel test run). In the default test run this test fails only above 2000 ms, about 30x
+  that, so it does not flake on shared CI runners; the CI job `lift-budget` builds the test
+  with `-o:speed -define:HOLODEC_LIFT_BUDGET_MS=50` and fails if the fastest of 5 runs
+  exceeds 50 ms.
+* `tiled_firmware_lift_and_discover_time` (same file): ten copies of `media_unit_fw.hex`,
+  built in memory with their `jmp`/`call` targets moved into their own copy, must give exactly
+  ten times the instructions and blocks and lift and discover within 3000 ms (measured
+  510-660 ms), which the measured quadratic variants exceed. The margin is small: a runner
+  more than ~4x slower than the development machine fails it.
 
 Still missing: differential testing against a real simulator (e.g. simavr), so that the
 per-instruction expectations no longer depend on reading the manual by hand.

@@ -99,10 +99,11 @@ matches `avr-objdump` for every corpus binary.
       `-no-default-entry`.
 - [x] Measure lifting and discovery time on `media_unit_fw.hex`; set a budget (e.g. under
       50 ms) and keep it in CI. (Done: 6902 instructions, 906 blocks, 211 function entries
-      from 127 initial entries; ~13-14 ms median with `-o:speed`, ~40 ms in the default
-      build. The CI job `lift-budget` runs the timing test with `-o:speed` and fails if the
-      fastest of 5 runs exceeds 50 ms; the default test run keeps the lift-once guard and a
-      2000 ms bound, see "Perf bound in CI" below.)
+      from 127 initial entries; ~13-14 ms median with `-o:speed`; in the default build
+      ~40 ms alone, up to ~65 ms within the parallel test run. The CI job `lift-budget` runs
+      the timing test with `-o:speed` and fails if the fastest of 5 runs exceeds 50 ms; the
+      default test run keeps the lift-once guard, a 2000 ms bound and a 3000 ms bound on ten
+      copies of the firmware, see "Perf bound in CI" below.)
 - [x] Decide what happens on overlapping instructions (already representable: instructions are
       keyed by address); add a test with a deliberately overlapping jump. (Done: both are kept
       and listed in `Discovery.overlaps`; see `src/README.md`.)
@@ -315,11 +316,14 @@ Start only after phase 6 works for AVR.
 - **Scope creep:** types, a GUI and the second architecture are the usual time sinks. Each
   starts only after its prerequisite phase meets its exit criteria.
 - **Perf bound in CI:** the 2000 ms timing test on `media_unit_fw.hex` only catches slowdowns
-  above roughly 40-50x (cubic cost); a 60 s runner timeout fails the two `media_unit_fw`
-  tests on a hang (forced thread kill, which in rare cases, e.g. while a lock is held, may
-  still not let the runner finish). Other tests have no timeout; a CI job timeout is the real
-  backstop and is set only on the `lift-budget` job so far. That job checks the 50 ms
-  `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms locally), so a much
-  slower shared runner could fail it. A quadratic lookup at 6902 instructions stays under the
-  2000 ms bound (measured ~130 ms). A ~10x larger synthetic input would let the bound catch
-  quadratic cost; left open.
+  above roughly 30-50x (cubic cost). Quadratic cost is caught by a synthetic input built in
+  the test: ten relocated copies of the firmware (69020 instructions) must lift and discover
+  within 3000 ms in the default build (measured 510-660 ms; a linear-scan store lookup took
+  10.5-12 s, a pairwise overlap check ran into the 60 s timeout). The margin is only ~3-6x
+  each way: a runner more than ~4x slower than the development machine would fail it, and a
+  quadratic term that costs less than ~4x at 69020 instructions passes. A 60 s runner timeout
+  fails the three perf tests on a hang (forced thread kill, which in rare cases, e.g. while a
+  lock is held, may still not let the runner finish). Other tests have no timeout; a CI job
+  timeout is the real backstop and is set only on the `lift-budget` job so far. That job
+  checks the 50 ms `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms
+  locally), so a much slower shared runner could fail it.

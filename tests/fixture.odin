@@ -27,7 +27,12 @@ fixture_init :: proc(f: ^Fixture, words: []u16, cfg := avr.DEFAULT_CONFIG) {
 		data[2 * i] = u8(w)
 		data[2 * i + 1] = u8(w >> 8)
 	}
-	loader.add_segment(&f.bin.memory, loader.Segment{space = avr.PMEM, base = BASE, data = data, perms = {.Read, .Exec}})
+	fixture_init_bytes(f, data, BASE, cfg)
+}
+
+// Takes ownership of `data` (allocated with context.allocator) as program memory at `base`.
+fixture_init_bytes :: proc(f: ^Fixture, data: []u8, base: u64, cfg := avr.DEFAULT_CONFIG) {
+	loader.add_segment(&f.bin.memory, loader.Segment{space = avr.PMEM, base = base, data = data, perms = {.Read, .Exec}})
 	fixture_attach(f, cfg)
 }
 
