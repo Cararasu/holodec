@@ -1,0 +1,250 @@
+// Allow-list of the differential single-step test (oracle plan, decision 11): the
+// differences between simavr and the lifted IR that are explained, as data.
+//
+// An entry applies to a state of its `run` when the instruction's mnemonic is in
+// `mnemonics`, the device matches `only_mcu` ("" = every step device) and `match`
+// (nil = always) holds. It then absorbs the differing fields in `ignore`, or all of
+// them if `skip` is set, but only those differences whose values `check` (nil = any)
+// accepts: a difference with other values than the explained ones stays a mismatch.
+// An entry is used when it absorbed a difference that really occurred, not
+// merely when it applied: so a fixed bug leaves its entry unused, and the run fails
+// until the entry is removed (see oracle_allow_expect_used).
+package tests
+
+import "core:slice"
+import "core:strings"
+import "core:testing"
+import "../src/avr"
+
+Oracle_Allow_Kind :: enum u8 {
+	Modelling_Choice, // permanent; listed in src/README.md "AVR modelling assumptions"
+	Known_Bug,        // a lifter bug, until it is fixed; listed in src/README.md "Known bugs"
+	Oracle_Bug,       // simavr is wrong; the reason cites the manual
+}
+
+// The run whose states an entry is meant for, and which checks that it was used.
+Oracle_Allow_Run :: enum u8 {
+	Random_States, // oracle_single_step_<mcu>
+	Pointer_Probe, // oracle_pointer_to_registers_diverges_as_documented
+}
+
+Oracle_Mnemonics :: bit_set[avr.Mnemonic; u128]
+
+Oracle_Allow_Entry :: struct {
+	name:      string,
+	mnemonics: Oracle_Mnemonics,
+	match:     proc(g: ^Oracle_Gen, s: ^Oracle_State) -> bool,
+	ignore:    Oracle_Fields,
+	check:     proc(g: ^Oracle_Gen, s: ^Oracle_State, d: Oracle_Diff) -> bool,
+	skip:      bool,
+	kind:      Oracle_Allow_Kind,
+	run:       Oracle_Allow_Run,
+	only_mcu:  string,
+	// Modelling_Choice and Known_Bug: text that src/README.md has in the section of
+	// the kind, so the entry and its documentation cannot drift apart.
+	readme:    string,
+	reason:    string,
+}
+
+ORACLE_SKIP_INSTRUCTIONS :: Oracle_Mnemonics{.Cpse, .Sbrc, .Sbrs, .Sbic, .Sbis}
+
+ORACLE_ALL_REGISTERS :: Oracle_Fields{
+	.R0, .R1, .R2, .R3, .R4, .R5, .R6, .R7, .R8, .R9, .R10, .R11, .R12, .R13, .R14, .R15,
+	.R16, .R17, .R18, .R19, .R20, .R21, .R22, .R23, .R24, .R25, .R26, .R27, .R28, .R29, .R30, .R31,
+}
+ORACLE_ALL_FLAGS :: Oracle_Fields{.Flag_C, .Flag_Z, .Flag_N, .Flag_V, .Flag_S, .Flag_H, .Flag_T, .Flag_I}
+
+oracle_allow_list := [?]Oracle_Allow_Entry {
+	{
+		name      = "taken skip over adiw/sbiw with K low nibble C..F",
+		mnemonics = ORACLE_SKIP_INSTRUCTIONS,
+		match     = oracle_allow_skip_over_adiw_sbiw_c_to_f,
+		ignore    = {.Pc},
+		check     = oracle_allow_skip_moves_4_bytes,
+		kind      = .Oracle_Bug,
+		reason    = "simavr 1.6 _avr_is_instruction_32_bits masks the following opcode with 0xFC0F, so adiw/sbiw " +
+			"0x96xC..F and 0x97xC..F match its jmp/call patterns 0x940C..F and a taken skip moves 4 bytes instead " +
+			"of 2. AVR Instruction Set Manual (DS40002198), ADIW and SBIW: 16-bit opcode, one word; only LDS, STS, " +
+			"JMP and CALL are 32-bit.",
+	},
+	{
+		name      = "lpm/elpm r30, Z+",
+		mnemonics = {.Lpm, .Elpm},
+		match     = oracle_allow_lpm_post_inc_into_r30,
+		ignore    = {.R30},
+		check     = oracle_allow_lpm_byte_vs_pointer,
+		kind      = .Modelling_Choice,
+		readme    = "lpm r30, Z+",
+		reason    = "Undefined in the manual (LPM, ELPM: \"the result of these combinations is undefined\"). The " +
+			"lifter lets the loaded byte win, as for ld r26, X+; simavr 1.6 writes Rd first and then the " +
+			"incremented Z, so the pointer wins there.",
+	},
+	{
+		name      = "lpm/elpm r31, Z+",
+		mnemonics = {.Lpm, .Elpm},
+		match     = oracle_allow_lpm_post_inc_into_r31,
+		ignore    = {.R31},
+		check     = oracle_allow_lpm_byte_vs_pointer,
+		kind      = .Modelling_Choice,
+		readme    = "lpm r31, Z+",
+		reason    = "As lpm/elpm r30, Z+, for the high byte of Z.",
+	},
+	{
+		name      = "pointer access to a register address",
+		mnemonics = {.Ld, .Ldd, .St, .Std},
+		match     = oracle_allow_pointer_hits_register,
+		ignore    = ORACLE_ALL_REGISTERS | ORACLE_ALL_FLAGS | {.Sp, .Rampz, .Eind, .Ir_Stray},
+		kind      = .Modelling_Choice,
+		run       = .Pointer_Probe,
+		readme    = "pointer-based accesses do not",
+		reason    = "ld/st through X/Y/Z whose effective address is r0..r31, SPL/SPH/SREG or (where present) " +
+			"RAMPZ/EIND: simavr reads and writes the register, the lifter plain data memory. The random states " +
+			"keep pointers in SRAM; the probe test asserts the exact divergence.",
+	},
+}
+
+// A taken skip whose following word is adiw or sbiw with a low K nibble of C..F.
+// Only taken skips: on those the bug always shows, so an unused entry means a fix.
+oracle_allow_skip_over_adiw_sbiw_c_to_f :: proc(g: ^Oracle_Gen, s: ^Oracle_State) -> bool {
+	if s.next_size != 2 do return false
+	w := oracle_next_word(s)
+	return w & 0xFE00 == 0x9600 && w & 0xF >= 0xC && oracle_skip_taken(s)
+}
+
+// simavr skips the 2-byte following word as if it had 4 bytes; the IR skips 2.
+oracle_allow_skip_moves_4_bytes :: proc(g: ^Oracle_Gen, s: ^Oracle_State, d: Oracle_Diff) -> bool {
+	after := s.cpu.pc + int(s.inst.size)
+	return d.field == .Pc && d.oracle == after + 4 && d.ir == after + 2
+}
+
+// The IR's r30/r31 is the byte loaded from flash (loaded value wins), simavr's the
+// byte of the incremented pointer (pointer wins).
+oracle_allow_lpm_byte_vs_pointer :: proc(g: ^Oracle_Gen, s: ^Oracle_State, d: Oracle_Diff) -> bool {
+	a := int(s.cpu.regs[30]) | int(s.cpu.regs[31]) << 8
+	if s.inst.mnemonic == .Elpm do a |= int(s.cpu.rampz) << 16
+	loaded, found := oracle_window_byte(s, avr.PMEM, a)
+	if !found do return false
+	inc := a + 1
+	#partial switch d.field {
+	case .R30: return d.ir == int(loaded) && d.oracle == inc & 0xFF
+	case .R31: return d.ir == int(loaded) && d.oracle == inc >> 8 & 0xFF
+	}
+	return false
+}
+
+oracle_allow_lpm_post_inc_into_r30 :: proc(g: ^Oracle_Gen, s: ^Oracle_State) -> bool {
+	return s.inst.mode == .Post_Inc && s.inst.d == 30
+}
+
+oracle_allow_lpm_post_inc_into_r31 :: proc(g: ^Oracle_Gen, s: ^Oracle_State) -> bool {
+	return s.inst.mode == .Post_Inc && s.inst.d == 31
+}
+
+// Whether a cpse/sbrc/sbrs/sbic/sbis skips, from the state before the step (the
+// manual's condition, independent of the lifter).
+oracle_skip_taken :: proc(s: ^Oracle_State) -> bool {
+	#partial switch s.inst.mnemonic {
+	case .Cpse:
+		return s.cpu.regs[s.inst.d] == s.cpu.regs[s.inst.r]
+	case .Sbrc, .Sbrs:
+		set := s.cpu.regs[s.inst.d] >> s.inst.b & 1 == 1
+		return set == (s.inst.mnemonic == .Sbrs)
+	case .Sbic, .Sbis:
+		if v, found := oracle_window_byte(s, avr.DMEM, int(s.inst.io) + 0x20); found {
+			set := v >> s.inst.b & 1 == 1
+			return set == (s.inst.mnemonic == .Sbis)
+		}
+	}
+	return false
+}
+
+oracle_allow_pointer_hits_register :: proc(g: ^Oracle_Gen, s: ^Oracle_State) -> bool {
+	return oracle_addr_is_register(g, oracle_pointer_ea(s))
+}
+
+// The data addresses that are registers in simavr and in the hardware, and that the
+// lifter maps to registers for constant-address accesses: r0..r31, SPL, SPH, SREG,
+// and RAMPZ/EIND where the device has them.
+oracle_addr_is_register :: proc(g: ^Oracle_Gen, addr: int) -> bool {
+	switch {
+	case 0 <= addr && addr < 0x20:                  return true
+	case 0x5D <= addr && addr <= 0x5F:              return true
+	case g.rampz_addr != 0 && addr == g.rampz_addr: return true
+	case g.eind_addr != 0 && addr == g.eind_addr:   return true
+	}
+	return false
+}
+
+// The effective data address of ld/ldd/st/std, from the state before the step.
+oracle_pointer_ea :: proc(s: ^Oracle_State) -> int {
+	base := 30
+	#partial switch s.inst.ptr {
+	case .X: base = 26
+	case .Y: base = 28
+	}
+	p := int(s.cpu.regs[base]) | int(s.cpu.regs[base + 1]) << 8
+	#partial switch s.inst.mode {
+	case .Pre_Dec: p -= 1
+	case .Disp:    p += int(s.inst.k)
+	}
+	return p & 0xFFFF
+}
+
+// The first word placed after the instruction.
+oracle_next_word :: proc(s: ^Oracle_State) -> u16 {
+	code := s.windows[0]
+	i := int(s.inst.size)
+	return u16(code.bytes[i]) | u16(code.bytes[i + 1]) << 8
+}
+
+// --- the list's own checks (no oracle needed) ------------------------------------
+
+@(private="file")
+oracle_readme := string(#load("../src/README.md"))
+
+// The text of the `## <title>` section of src/README.md, "" if it is missing. Line
+// ends are normalised: a Windows checkout may have CRLF.
+@(private="file")
+oracle_readme_section :: proc(title: string) -> string {
+	text, _ := strings.replace_all(oracle_readme, "\r\n", "\n", context.temp_allocator)
+	head := strings.concatenate({"\n## ", title, "\n"}, context.temp_allocator)
+	i := strings.index(text, head)
+	if i < 0 do return ""
+	rest := text[i + len(head):]
+	if j := strings.index(rest, "\n## "); j >= 0 do rest = rest[:j]
+	return rest
+}
+
+// Whether every entry was used is only known where the states ran: the oracle runs
+// count each entry's use (oracle_allow_apply) and check it at their end
+// (oracle_allow_expect_used), each for the entries meant for its run and device. So a
+// Random_States entry for all devices must be used on each device, and a
+// Pointer_Probe entry by the probe test. This test needs no oracle: it checks that
+// every entry is well-formed and reachable by one of those checks, and that its
+// documentation exists, so the run-time check is the only thing left to the oracle.
+@(test)
+oracle_allow_list_entries_all_used :: proc(t: ^testing.T) {
+	modelling := oracle_readme_section("AVR modelling assumptions")
+	known := oracle_readme_section("Known bugs")
+	testing.expect(t, modelling != "", "src/README.md has no \"AVR modelling assumptions\" section")
+	for &e, i in oracle_allow_list {
+		testing.expectf(t, e.name != "" && e.reason != "", "entry %d has no name or reason", i)
+		for j in 0 ..< i {
+			testing.expectf(t, oracle_allow_list[j].name != e.name, "entry %q is listed twice", e.name)
+		}
+		testing.expectf(t, e.mnemonics != {}, "%q applies to no mnemonic", e.name)
+		testing.expectf(t, e.skip || e.ignore != {}, "%q ignores nothing", e.name)
+		testing.expectf(t, e.only_mcu == "" || slice.contains(oracle_step_devices[:], e.only_mcu),
+			"%q is for %q, which is not single-stepped, so no run would check its use", e.name, e.only_mcu)
+		switch e.kind {
+		case .Modelling_Choice:
+			testing.expectf(t, e.readme != "" && strings.contains(modelling, e.readme),
+				"%q: src/README.md \"AVR modelling assumptions\" does not mention %q", e.name, e.readme)
+		case .Known_Bug:
+			testing.expectf(t, e.readme != "" && strings.contains(known, e.readme),
+				"%q: src/README.md \"Known bugs\" does not mention %q", e.name, e.readme)
+		case .Oracle_Bug:
+			testing.expectf(t, strings.contains(e.reason, "AVR Instruction Set Manual"), "%q: an oracle bug must cite the manual", e.name)
+		}
+	}
+}

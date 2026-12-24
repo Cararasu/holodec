@@ -288,7 +288,13 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
   which have no register window;
 * constant-address data accesses to the register window and to SPL/SPH/SREG/RAMPZ/EIND map
   to registers, but only for registers the profile has; an absent one is plain memory.
-  Pointer-based accesses do not map. RAMPD is not modelled;
+  Pointer-based accesses do not map (simavr and the hardware reach the registers there).
+  RAMPD is not modelled;
 * the core check is off without a known device (no `-device`, no ELF core), so then every
   decodable instruction is lifted;
 * `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins".
+  So do `lpm r30, Z+`, `lpm r31, Z+` and the same `elpm` forms, where simavr 1.6 lets the
+  incremented pointer win.
+
+The differential test against simavr (`tests/oracle_step_test.odin`) lists these choices as
+`Modelling_Choice` entries in `tests/oracle_allow.odin`.
