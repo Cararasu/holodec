@@ -1247,6 +1247,7 @@ cli_flags_become_user_facts :: proc(t: ^testing.T) {
 		{"-entry=0x28", entry_key(0x28), ENTRY},
 		{"-noentry=4", entry_key(4), NOT_ENTRY},
 		{"-noreturn=0x106", facts.make_key(.No_Return, facts.function(0x106)), facts.No_Return_Info{no_return = true}},
+		{"-returns=0x10a", facts.make_key(.No_Return, facts.function(0x10a)), facts.No_Return_Info{no_return = false}},
 	}
 	for c in cases {
 		f, err := facts.fact_from_flag(c.flag)
@@ -1272,16 +1273,20 @@ cli_flags_become_user_facts :: proc(t: ^testing.T) {
 	facts.apply_flag(&fs, f)
 	w, _ := facts.peek(&fs, entry_key(4))
 	testing.expect_value(t, w.value.(facts.Entry_Info).is_entry, true)
+	f, _ = facts.fact_from_flag("-returns=0x106") // -noreturn and -returns have the same key
+	facts.apply_flag(&fs, f)
+	w, _ = facts.peek(&fs, facts.make_key(.No_Return, facts.function(0x106)))
+	testing.expect_value(t, w.value.(facts.No_Return_Info).no_return, false)
 	ids := facts.user_facts(&fs)
 	defer delete(ids)
 	testing.expect_value(t, len(ids), len(cases))
 
-	bad := [?]string{"-noreturn=zz", "-entry=", "-noentry=0x", "-entry=0x1_0", "-entry=0x10000000000000000"}
+	bad := [?]string{"-noreturn=zz", "-returns=", "-returns=zz", "-entry=", "-noentry=0x", "-entry=0x1_0", "-entry=0x10000000000000000"}
 	for flag in bad {
 		_, err := facts.fact_from_flag(flag)
 		testing.expectf(t, err == .Bad_Address, "%s: %v, want Bad_Address", flag, err)
 	}
-	other := [?]string{"-ir", "-entry", "-project=x.json", "-save", "-facts", "fibrec.hex"}
+	other := [?]string{"-ir", "-entry", "-returns", "-no-proven=1", "-no-guess", "-project=x.json", "-save", "-facts", "fibrec.hex"}
 	for flag in other {
 		_, err := facts.fact_from_flag(flag)
 		testing.expectf(t, err == .Not_A_Fact_Flag, "%s: %v, want Not_A_Fact_Flag", flag, err)
@@ -1309,6 +1314,22 @@ cli_no_heuristic_disables_the_source :: proc(t: ^testing.T) {
 	testing.expect_value(t, facts.winner(&fs, entry_key(0)), meta)
 	// A source toggle, not a fact: nothing was added.
 	testing.expect_value(t, len(fs.facts), 2)
+
+	// -no-proven does the same for the other source, and only for that one.
+	no_return := facts.make_key(.No_Return, facts.function(0))
+	proven := add_ok(t, &fs, no_return, facts.No_Return_Info{no_return = true}, .Proven)
+	testing.expect_value(t, facts.winner(&fs, no_return), proven)
+	facts.set_source_enabled(&fs, .Heuristic, true)
+	f, err = facts.fact_from_flag("-no-proven")
+	testing.expect_value(t, err, facts.Cli_Error.None)
+	testing.expect_value(t, f.kind, facts.Cli_Flag_Kind.Disable_Source)
+	testing.expect_value(t, f.source, facts.Source.Proven)
+	id, ferr = facts.apply_flag(&fs, f)
+	testing.expect_value(t, id, facts.Fact_Id(0))
+	testing.expect_value(t, ferr, facts.Error.None)
+	testing.expect_value(t, facts.winner(&fs, no_return), facts.Fact_Id(0))
+	testing.expect(t, facts.source_enabled(&fs, .Heuristic))
+	testing.expect_value(t, len(fs.facts), 3)
 }
 
 // Only function symbols seed discovery: an Object (PROGMEM table) or an untyped label in code

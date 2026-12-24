@@ -155,9 +155,9 @@ before calls to the next instruction stopped making entries); see "Open question
       to several functions.
       (Done. A constant unconditional jump to an address that is no known entry can be a tail
       call too: `functions.update` then guesses an entry there, a `Heuristic` fact that
-      `-noentry=ADDR` or `-no-heuristic` turns off. The jump must be the only way in, and the
-      code there must lie outside the function, never come back and release no stack it did not
-      push. Exact rules: `propose` in `src/functions/tail_guess.odin`.)
+      `-noentry=ADDR`, `-no-guess` or `-no-heuristic` turns off. The jump must be the only way
+      in, and the code there must lie outside the function, never come back and release no stack
+      it did not push. Exact rules: `propose` in `src/functions/tail_guess.odin`.)
 - [x] No-return detection: a function with no reachable return (e.g. `_exit`'s infinite loop)
       produces a `No_Return` fact (Proven), which removes the assumed `Call_Return` edges at its
       call sites, which can remove blocks. This is the first real feedback loop: test it.

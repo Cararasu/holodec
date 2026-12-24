@@ -690,6 +690,125 @@ session_rebuild_lifts_nothing :: proc(t: ^testing.T) {
 	}
 }
 
+// -returns and -no-proven, given as the command line gives them, are in the state file.
+@(test)
+session_returns_and_no_proven_are_saved :: proc(t: ^testing.T) {
+	Case :: struct {
+		flags:   []string,
+		returns: bool, // the user says that 0x754 does
+		proven:  bool, // whether claims count
+	}
+	cases := [?]Case{
+		{{"-returns=0x754"}, true, true},
+		{{"-noreturn=0x754", "-returns=0x754"}, true, true}, // the last one wins
+		{{"-no-proven"}, false, false},
+		{{"-returns=0x754", "-no-proven"}, true, false},
+	}
+	state := "build/session_returns_and_no_proven.json"
+	os.remove(state)
+	defer os.remove(state)
+	for c in cases {
+		check :: proc(t: ^testing.T, s: ^session.Session, c: Case, loc := #caller_location) {
+			f, found := facts.peek(&s.fs, no_return_key(0x754))
+			testing.expectf(t, found == c.returns, "%v: the winning fact is %v", c.flags, f, loc = loc)
+			if found {
+				testing.expect_value(t, f.source, facts.Source.User, loc = loc)
+				testing.expect_value(t, f.value.(facts.No_Return_Info).no_return, false, loc = loc)
+				testing.expect_value(t, f.note, facts.CLI_NOTE, loc = loc)
+			}
+			testing.expect_value(t, facts.source_enabled(&s.fs, .Proven), c.proven, loc = loc)
+			testing.expect_value(t, facts.source_enabled(&s.fs, .Heuristic), true, loc = loc)
+			proven := 0
+			for k in facts.keys(&s.fs, context.temp_allocator) {
+				if w, ok := facts.peek(&s.fs, k); ok && w.source == .Proven do proven += 1
+			}
+			testing.expectf(t, (proven > 0) == c.proven, "%v: %d claims count", c.flags, proven, loc = loc)
+		}
+
+		s := open_ok(t, {binary = INETSEC, state_path = state})
+		if s == nil do return
+		update_ok(t, s)
+		f, _ := facts.peek(&s.fs, no_return_key(0x754))
+		testing.expect_value(t, f.source, facts.Source.Proven)
+		before := results_text(s)
+		for arg in c.flags {
+			flag, err := facts.fact_from_flag(arg)
+			testing.expect_value(t, err, facts.Cli_Error.None)
+			testing.expect_value(t, session.apply_flag(s, flag), facts.Error.None)
+		}
+		update_ok(t, s)
+		check(t, s, c)
+		results, winners := results_text(s), winners_text(s)
+		testing.expectf(t, results != before, "%v: changes nothing", c.flags)
+		no_error(t, session.save(s))
+		session.close(s)
+
+		s = open_ok(t, {binary = INETSEC, state_path = state, state_must_exist = true})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.state_facts, c.returns ? 1 : 0)
+		update_ok(t, s)
+		check(t, s, c)
+		expect_same_text(t, results_text(s), results, "results")
+		expect_same_text(t, winners_text(s), winners, "winning facts")
+		testing.expect_value(t, os.remove(state), nil)
+	}
+}
+
+// The one entry guessed from a tail call goes, the ones guessed from the vector table stay, and
+// a new fact store does not bring the guess back.
+@(test)
+session_no_guesses :: proc(t: ^testing.T) {
+	GUESS :: 0x5658
+	heuristic :: proc(s: ^session.Session) -> (from_vectors, from_tail_calls: int) {
+		for k in facts.keys(&s.fs, context.temp_allocator) {
+			f := facts.peek(&s.fs, k) or_continue
+			if f.source != .Heuristic do continue
+			if f.note == "vector table" do from_vectors += 1
+			else do from_tail_calls += 1
+		}
+		return
+	}
+	binary := transmute([]u8)string(MEDIA_UNIT_FW)
+	plain := open_ok(t, {binary = binary})
+	if plain == nil do return
+	defer session.close(plain)
+	s := open_ok(t, {binary = binary, options = {.No_Guesses}})
+	if s == nil do return
+	defer session.close(s)
+	fresh := open_ok(t, {binary = binary, options = {.No_Guesses}})
+	if fresh == nil do return
+	defer session.close(fresh)
+	update_ok(t, plain)
+	update_ok(t, s)
+	update_ok(t, fresh)
+
+	vectors, guesses := heuristic(plain)
+	testing.expect(t, vectors > 0, "no entry is guessed from the vector table, so this tests little")
+	testing.expect_value(t, guesses, 1)
+	testing.expect(t, is_function(plain, GUESS), "the guess is missing")
+	expect_no_guess :: proc(t: ^testing.T, s: ^session.Session, vectors, functions: int, loc := #caller_location) {
+		v, g := heuristic(s)
+		testing.expect_value(t, v, vectors, loc = loc)
+		testing.expect_value(t, g, 0, loc = loc)
+		testing.expect(t, !is_function(s, GUESS), "the guess is still a function", loc = loc)
+		testing.expect_value(t, len(s.analysis.fns.list), functions, loc = loc)
+	}
+	n := len(plain.analysis.fns.list) - 1
+	expect_no_guess(t, s, vectors, n)
+
+	if !force_rebuild(t, s) do return
+	testing.expect_value(t, s.options, session.Options{.No_Guesses})
+	expect_no_guess(t, s, vectors, n)
+	expect_same_text(t, results_text(s), results_text(fresh), "results")
+	// The next update works on the new store, too.
+	testing.expect_value(t, session.remove_fact(s, facts.make_key(.Stack_Delta, facts.function(0))), facts.Error.None)
+	update_ok(t, s)
+	expect_no_guess(t, s, vectors, n)
+	expect_same_text(t, results_text(s), results_text(fresh), "results")
+	expect_same_text(t, winners_text(s), winners_text(fresh), "winning facts")
+}
+
 // If the new store cannot be made, the session goes on with the old one. No proc can bring that
 // about, so this puts a fact into the store that the store itself would refuse. The fact before it
 // is copied first, so there is a half-built store to free: if it is not, the test runner reports a

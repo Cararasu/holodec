@@ -10,8 +10,10 @@ import "core:strings"
 //	-entry=ADDR    Function_Entry Code(ADDR): is an entry
 //	-noentry=ADDR  Function_Entry Code(ADDR): not an entry
 //	-noreturn=ADDR No_Return Function(ADDR): does not return
-//	               (a User fact of this kind also makes ADDR an entry, see blocks.discover_facts)
+//	-returns=ADDR  No_Return Function(ADDR): returns, whatever a Proven claim says
+//	               (a User No_Return fact also makes ADDR an entry, see blocks.discover_facts)
 //	-no-heuristic  disables the Heuristic source (not a fact; see Cli_Flag_Kind)
+//	-no-proven     disables the Proven source, the same way
 //
 // ADDR is a byte address, "0x" hex or decimal (parse_number).
 
@@ -37,7 +39,10 @@ Cli_Error :: enum u8 {
 
 // Parses one command-line argument.
 fact_from_flag :: proc(flag: string) -> (f: Cli_Flag, err: Cli_Error) {
-	if flag == "-no-heuristic" do return Cli_Flag{kind = .Disable_Source, source = .Heuristic}, .None
+	switch flag {
+	case "-no-heuristic": return Cli_Flag{kind = .Disable_Source, source = .Heuristic}, .None
+	case "-no-proven":    return Cli_Flag{kind = .Disable_Source, source = .Proven}, .None
+	}
 
 	Fact_Flag :: struct {
 		prefix: string,
@@ -48,6 +53,7 @@ fact_from_flag :: proc(flag: string) -> (f: Cli_Flag, err: Cli_Error) {
 		{"-entry=", .Function_Entry, Entry_Info{is_entry = true}},
 		{"-noentry=", .Function_Entry, Entry_Info{is_entry = false}},
 		{"-noreturn=", .No_Return, No_Return_Info{no_return = true}},
+		{"-returns=", .No_Return, No_Return_Info{no_return = false}},
 	}
 	for t in table {
 		if !strings.has_prefix(flag, t.prefix) do continue

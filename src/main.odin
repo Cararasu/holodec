@@ -28,21 +28,28 @@ options:
   -no-default-entry  do not assume an entry at 0 when the file gives none
 
 facts (ADDR is a byte address, hex with 0x or decimal; repeatable: the last of
--entry/-noentry on an address wins, likewise -noreturn, and replaces a fact from the
-project file):
+-entry/-noentry on an address wins, likewise -noreturn/-returns, and replaces a fact
+from the project file):
   -entry=ADDR     ADDR is a function entry
   -noentry=ADDR   ADDR is not a function entry: removes it from the discovery seeds
                   (an address that is called still becomes a function)
   -noreturn=ADDR  the function at ADDR never returns; also makes ADDR an entry, unless
                   -noentry says otherwise
-  -no-heuristic   ignore heuristic facts (vector-table guesses, entries guessed from tail
-                  calls)
+  -returns=ADDR   the function at ADDR returns, whatever the analysis has proven; also
+                  makes ADDR an entry, unless -noentry says otherwise
+  -no-heuristic   ignore both kinds of guessed entries: from the vector table and from
+                  tail calls
+  -no-guess       ignore only the entries guessed from tail calls (not saved by -save)
+  -no-proven      ignore what the analysis has proven, namely that functions never return.
+                  More code is reached then, so entries may be guessed differently
   -facts          print every fact with its source and state after the blocks
   -project=FILE   project file with saved facts (default: <file>.holodec.json,
                   read if it exists)
   -save           write the user facts, suppressions and disabled sources to the project
-                  file; nothing is written without it. To undo a saved fact, edit or
-                  delete the file.
+                  file; nothing is written without it. -no-heuristic and -no-proven are
+                  disabled sources. -no-guess, -no-default-entry, -device and the overrides
+                  are not saved: give them again. To undo a saved decision, edit or delete
+                  the file.
 `
 
 main :: proc() {
@@ -67,6 +74,7 @@ main :: proc() {
 		case arg == "-eind":             input.overrides.eind = true
 		case arg == "-no-isa-check":     input.overrides.no_isa_check = true
 		case arg == "-no-default-entry": input.options += {.No_Default_Entry}
+		case arg == "-no-guess":         input.options += {.No_Guesses}
 		case strings.has_prefix(arg, "-device="):
 			input.device = arg[len("-device="):]
 			if input.device == "" {

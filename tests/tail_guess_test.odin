@@ -1048,6 +1048,65 @@ tail_guess_hidden_by_no_heuristic :: proc(t: ^testing.T) {
 	expect_entries(t, &x, {0xb4, 0xc2, 0xc8})
 }
 
+// `no_guesses` alone changes, no fact does, and still the next update notices.
+@(test)
+tail_guess_switched_off_and_on :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	add_entry(t, &x, 0xc6, true, .Heuristic) // stands for the vector table heuristic
+	settle(t, &x)
+	expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc6, 0xc8})
+	proposed := x.a.proposed
+	for _ in 0 ..< 2 {
+		x.a.no_guesses = true
+		testing.expect(t, !functions.is_up_to_date(&x.a, &x.fs), "the switch does not count as a change")
+		settle(t, &x)
+		testing.expect(t, functions.is_up_to_date(&x.a, &x.fs), "not up to date after an update")
+		expect_guess_facts(t, &x, {})
+		expect_entries(t, &x, {0xb4, 0xc2, 0xc6, 0xc8})
+		testing.expect(t, slice.equal(x.a.built[:], []u64{0xb4}))
+		testing.expect_value(t, len(fn_at(&x, 0xb4).instrs), 12) // is_odd's code too
+		generation := x.fs.generation
+		settle(t, &x)
+		testing.expect_value(t, len(x.a.built), 0)
+		testing.expect_value(t, x.fs.generation, generation)
+
+		x.a.no_guesses = false
+		testing.expect(t, !functions.is_up_to_date(&x.a, &x.fs), "the switch does not count as a change")
+		settle(t, &x)
+		expect_guess_facts(t, &x, IS_ODD_GUESS[:])
+		expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc6, 0xc8})
+		testing.expect(t, slice.equal(x.a.built[:], []u64{0xa6, 0xb4}))
+	}
+	testing.expect_value(t, x.a.proposed, proposed) // what was found before is still right
+
+	// Facts that change while it is off count when it is on again.
+	x.a.no_guesses = true
+	settle(t, &x)
+	facts.retract(&x.fs, facts.winner(&x.fs, entry_key(0xc2)))
+	settle(t, &x)
+	expect_entries(t, &x, {0xc6, 0xc8})
+	x.a.no_guesses = false
+	settle(t, &x)
+	expect_guess_facts(t, &x, {})
+	expect_entries(t, &x, {0xc6, 0xc8})
+}
+
+// With is_odd an entry for another reason, both jumps go to known entries. They stay tail calls.
+@(test)
+tail_guess_switch_keeps_other_tail_calls :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	is_odd_init(t, &x)
+	defer claim_prog_destroy(&x)
+	x.a.no_guesses = true
+	add_entry(t, &x, 0xa6, true, .Heuristic)
+	settle(t, &x)
+	expect_entries(t, &x, {0xa6, 0xb4, 0xc2, 0xc8})
+	testing.expect(t, slice.equal(fn_at(&x, 0xa6).calls[:], []functions.Call{{0xb0, 0xb4, true}}))
+	testing.expect(t, slice.equal(fn_at(&x, 0xb4).calls[:], []functions.Call{{0xbe, 0xa6, true}}))
+}
+
 @(test)
 tail_guess_rebuilds_only_the_caller :: proc(t: ^testing.T) {
 	x: Claim_Prog
@@ -1288,6 +1347,16 @@ tail_guess_contradiction_falls_back :: proc(t: ^testing.T) {
 	expect_fallback(t, &x)
 	expect_guess_facts(t, &x, {})
 	expect_entries(t, &x, {H, F, K})
+
+	// It takes a guess to get there, so without guesses there is an answer. T is no entry then.
+	x.a.no_guesses = true
+	settle(t, &x)
+	expect_entries(t, &x, {H, F, K})
+	expect_claims(t, &x, {H, F})
+	x.a.no_guesses = false
+	expect_fallback(t, &x)
+	expect_guess_facts(t, &x, {})
+
 	testing.expect_value(t, facts.unsuppress(&x.fs, no_return_key(T), .Proven), facts.Error.None)
 	settle(t, &x)
 	expect_guess_facts(t, &x, guess[:])
@@ -1420,8 +1489,8 @@ tail_guess_refused_fact_is_an_error :: proc(t: ^testing.T) {
 }
 
 // Programs made of short pieces of code that mostly end with a jump to another piece, and facts
-// that come and go. update_checked compares every result with that of a new analysis and with
-// the definition of a guess.
+// that come and go. Guessing is switched off and on, too. update_checked compares every result
+// with that of a new analysis and with the definition of a guess.
 @(test)
 tail_guess_random_programs :: proc(t: ^testing.T) {
 	PIECES     :: 6
@@ -1433,6 +1502,7 @@ tail_guess_random_programs :: proc(t: ^testing.T) {
 	piece :: proc() -> u64 { return BASE + 2 * PIECE_SIZE * u64(rand.int_max(PIECES)) }
 
 	guesses, with_guesses, fell_back, lost_guesses, changed := 0, 0, 0, 0, 0
+	switched_off, off_fell_back := 0, 0
 	for n in 0 ..< PROGRAMS {
 		// Half of the programs get suppressed claims, and addresses that the user says do not
 		// return and are no entries. Both can leave no answer.
@@ -1480,7 +1550,9 @@ tail_guess_random_programs :: proc(t: ^testing.T) {
 			if err.kind != .None {
 				fell_back += 1
 				if len(last) > 0 do lost_guesses += 1
+				if x.a.no_guesses do off_fell_back += 1
 			}
+			if x.a.no_guesses && len(last) > 0 do switched_off += 1
 			if !wild do testing.expect_value(t, err, functions.Update_Error{})
 			if testing.failed(t) {
 				log.errorf("program %d, step %d: %04x", n, step, words)
@@ -1501,7 +1573,7 @@ tail_guess_random_programs :: proc(t: ^testing.T) {
 			last = notes
 
 			addr := piece()
-			switch rand.int_max(wild ? 16 : 12) {
+			switch rand.int_max(wild ? 17 : 13) {
 			case 0, 1:
 				add_entry(t, &x, addr, rand.int_max(2) == 0, .User)
 			case 2, 3:
@@ -1531,19 +1603,22 @@ tail_guess_random_programs :: proc(t: ^testing.T) {
 					else do facts.set_user(&x.fs, key, facts.Targets{addrs = {addr}, complete = true})
 				}
 			case 12:
+				x.a.no_guesses = !x.a.no_guesses
+			case 13:
 				if facts.is_suppressed(&x.fs, no_return_key(addr), .Proven) do facts.unsuppress(&x.fs, no_return_key(addr), .Proven)
 				else do facts.suppress(&x.fs, no_return_key(addr), .Proven)
-			case 13 ..< 16:
+			case 14 ..< 17:
 				addr = BASE + 2 * PIECE_SIZE * u64(T)
 				user_says(t, &x, addr, true)
 				user_denies_entry(t, &x, addr)
 			}
 		}
 	}
-	log.infof("%d updates, %d with guesses (%d in all), the guesses changed %d times, %d updates fell back, %d of them with guesses before",
-		PROGRAMS * (CHANGES + 1), with_guesses, guesses, changed, fell_back, lost_guesses)
+	log.infof("%d updates, %d with guesses (%d in all), the guesses changed %d times, %d updates fell back, %d of them with guesses before and %d with guessing off; guessing was switched off %d times when there were guesses",
+		PROGRAMS * (CHANGES + 1), with_guesses, guesses, changed, fell_back, lost_guesses, off_fell_back, switched_off)
 	testing.expect(t, with_guesses > 500 && changed > 50, "too few guesses")
 	testing.expect(t, lost_guesses > 0, "no update with guesses fell back")
+	testing.expect(t, switched_off > 20 && off_fell_back > 0, "guessing was switched off too rarely")
 }
 
 @(test)
@@ -1557,6 +1632,14 @@ tail_guess_media_unit_fw :: proc(t: ^testing.T) {
 	settle(t, &x)
 	expect_guess_facts(t, &x, {{0x5658, "tail call from 0x4f96"}})
 	testing.expect(t, 0x5658 in x.a.fns.index)
+
+	count := len(x.a.fns.list)
+	x.a.no_guesses = true
+	settle(t, &x)
+	expect_guess_facts(t, &x, {})
+	testing.expect_value(t, len(x.a.fns.list), count - 1)
+	testing.expect(t, 0x5658 not_in x.a.fns.index)
+	testing.expect(t, slice.equal(x.a.built[:], []u64{0, 0x4f90})) // the two that jump there
 }
 
 // Every build of the corpus, with the entries the CLI starts from. is_odd is found where only a

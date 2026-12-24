@@ -35,9 +35,10 @@ import "../facts"
 import "../functions"
 import "../loader"
 
-// Decisions of the user that are no facts.
+// Decisions of the user that are no facts. They are not saved yet, see save.
 Option :: enum u8 {
 	No_Default_Entry, // do not assume an entry at 0 when the file gives none
+	No_Guesses,       // do not guess entries from tail calls, see functions.Analysis.no_guesses
 }
 
 Options :: bit_set[Option; u8]
@@ -315,6 +316,7 @@ add_session_seeds :: proc(s: ^Session, fs: ^facts.Store) -> facts.Error {
 @(private = "file")
 start_analysis :: proc(s: ^Session) {
 	functions.analysis_init(&s.analysis, &s.fs)
+	s.analysis.no_guesses = .No_Guesses in s.options
 	s.fresh_facts = nil
 }
 

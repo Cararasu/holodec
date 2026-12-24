@@ -82,10 +82,11 @@ prints the options (see below).
 
 `holodec.exe` with no arguments prints the options: `-ir`, `-functions`, `-device=NAME`, `-no-isa-check`,
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
-flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-no-heuristic`, `-facts`,
-`-project=FILE`, `-save`. User facts are read from `<file>.holodec.json` if it exists and
-written there (or to `-project=FILE`) only with `-save`. `-device` takes a device (`atmega328p`) or a
-generic core (`avr5`), case-insensitive; an unknown name exits 2 and lists the known ones.
+flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-returns=ADDR`, `-no-heuristic`,
+`-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`. User facts are read from
+`<file>.holodec.json` if it exists and written there (or to `-project=FILE`) only with `-save`.
+`-device` takes a device (`atmega328p`) or a generic core (`avr5`), case-insensitive; an unknown
+name exits 2 and lists the known ones.
 The inputs are checked in the order project file, input file, device, and only the first error is
 printed. The exit code is 2 for a bad option, no input file given, an unknown device, an ELF for a
 core that is not supported (avrtiny, where no other argument helps) and no entry points, and 1 for
@@ -144,11 +145,11 @@ defines RAMPZ and EIND.
 The output says why each function is one, e.g.
 `function_0000:    ; entry (Binary_Metadata: reset vector) (Call_Target)`: the source and note
 of the winning `Function_Entry` fact, then `(User: No_Return fact)` if the user named the
-address with one (`-noreturn`), then `(Call_Target)` if a reachable call reaches the
+address with one (`-noreturn`, `-returns`), then `(Call_Target)` if a reachable call reaches the
 address (a constant call to its own next instruction does not count, see "Rules for layer 1").
 The first part is printed only when the winning fact says the address is an entry: a winning
-"not an entry" (`-noentry`) removes the seed, also that of a `-noreturn`, so an address that is
-still called shows only `(Call_Target)`. A block whose computed call has targets from a
+"not an entry" (`-noentry`) removes the seed, also that of a `-noreturn` or `-returns`, so an address
+that is still called shows only `(Call_Target)`. A block whose computed call has targets from a
 `Call_Target` fact lists them on its edge line as `call 0x....`. What the output says about
 functions beyond that is described at the end of "Functions".
 
@@ -227,7 +228,7 @@ whole store now and then, see "Session library"), so `-facts` can say
 **Turning facts off.** `disable`/`enable` switch one user fact. For any other source they act
 on the pair (key, source), as a suppression: heuristics and metadata are recomputed with new
 ids on every run, so the pair is what can be saved and applied to facts added later.
-`set_source_enabled` hides a whole source (`-no-heuristic`). `retract` is permanent, for
+`set_source_enabled` hides a whole source (`-no-heuristic`, `-no-proven`). `retract` is permanent, for
 replaced user facts and producer output.
 
 **Read sets and staleness.** Analyses read facts through `read`, `read_kind` and
@@ -288,16 +289,24 @@ applies the command-line flags. So saved suppressions apply to the recomputed fa
 replace saved user facts on the same key. Then `session.update` adds the facts of the analysis.
 `-save` writes only after that has found at least one entry, so a run that exits with "no entry
 points" changes no file. Facts of the analysis are never saved.
-`-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function)
-and `-noreturn=ADDR` (also makes the address an entry, unless `-noentry` is given for it) add
-`User` facts with note "command line"; `-no-heuristic` disables the
-`Heuristic` source, vector-table guesses and entries guessed from tail calls alike;
+`-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function),
+`-noreturn=ADDR` and `-returns=ADDR` add `User` facts with note "command line". The last two are
+about the same key, so the last one on an address wins, and both also make the address an entry,
+unless `-noentry` is given for it. `-returns` is for a function that the analysis wrongly takes for
+one that never returns. `-no-heuristic` disables the `Heuristic` source, vector-table guesses and
+entries guessed from tail calls alike, and `-no-proven` the `Proven` source: no function counts as
+never returning unless the user says so. Entries are still guessed then, but code after calls that
+never return is reached, which can change a guess. `-no-guess` hides only the entries guessed from
+tail calls. It is no source but an option of the session
+(`session.Option.No_Guesses`), so like `-no-default-entry` and the device it is not saved: a run
+that reads the project file has to be given it again.
 `-facts` prints every key with its winner and the other facts, except those that an analysis
 added and took back itself (`facts.is_discarded`);
 `-project=FILE` names the project file (it must exist unless `-save` is given); `-save`
 writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
-is worse than retyping a flag. A saved `-noentry` or `-no-heuristic` is undone only by
-editing or deleting the file.
+is worse than retyping a flag. A saved disabled source (`-no-heuristic`, `-no-proven`) is undone only
+by editing or deleting the file, and so is a saved fact; the opposite flag (`-entry` for `-noentry`,
+`-returns` for `-noreturn`) can only replace it.
 
 ## Functions
 
@@ -348,15 +357,16 @@ imports it, and it never changes a lifted instruction.
   either. A function that can return gets no fact.
 * `update` repeats discovery (over the cached instructions), composition and the solver until
   no claim changes, then looks for guessed entries (below) and starts over if a guess changed.
-  Call it again after any fact change. A claim whose answer did not change
+  Call it again after any change to the facts or to `no_guesses`. A claim whose answer did not change
   keeps its fact id; a function that is gone loses its claim. A `User` fact on a function
   counts instead of the analysis's own answer, which stays visible as the overruled fact. A
   claim that is switched off (`disable`, or the whole `Proven` source) supports no other claim.
 * **Incremental updates.** The results of `update` are always those of a new `Analysis` with the
-  same input facts, whatever the facts were before; only the work differs. Functions that are up
-  to date are kept (see `recompose`), and since an unchanged claim keeps its id, a change stops
-  spreading where the answer stays the same. `Analysis.built` lists the functions the last
-  update built, `Function.builds` counts the builds. If no fact has changed, `update` does nothing.
+  same input facts and the same `no_guesses` (see "Guessed entries" below), whatever both were
+  before; only the work differs. Functions that are up to date are kept (see `recompose`), and since
+  an unchanged claim keeps its id, a change stops spreading where the answer stays the same.
+  `Analysis.built` lists the functions the last update built, `Function.builds` counts the builds.
+  If neither a fact nor `no_guesses` has changed, `update` does nothing.
   Discovery always runs over the whole program, but only if a fact it read has changed.
 * An SCC is solved again only if something its last `Solution` depends on has changed: the
   members, their claims, the answers fixed by the user or by switching claims off, the facts the
@@ -365,7 +375,7 @@ imports it, and it never changes a lifted instruction.
 * `update` returns errors as `Update_Error`. `.Not_Converged` is a warning with valid results: no
   set of claims and guesses was found that agrees with the facts, so all of them are retracted,
   and discovery, functions and graph are what the other facts give without them. The next
-  `update` returns the same without a new search until something in the store changes. `update`
+  `update` returns the same without a new search until a fact or `no_guesses` changes. `update`
   gives up as soon as a pass starts with the same claims and guesses as an earlier one. After
   `.Fact` (the store refused a claim or guess) the `Analysis` is empty and its facts are
   retracted.
@@ -411,6 +421,10 @@ imports it, and it never changes a lifted instruction.
   final state every guessed function is closed, so the guesses are right. Old guesses that a fact
   change makes wrong can take a pass each to go: G's `rcall .+0` right before a guessed T is a
   call as long as T is an entry, so G looks closed although T has become open.
+* `Analysis.no_guesses` (`-no-guess`) switches guessing off for one analysis: `update` retracts its
+  guesses and makes no new ones, as if it had never guessed. Unlike switching off the `Heuristic`
+  source it leaves the vector-table guesses alone. It is no fact, and it can change between two
+  updates.
 * If two functions jump to the same guessed entry, each has a fact of its own, and one can go
   without the other. The one added first wins, so which note is printed as the reason can
   depend on the order of earlier changes. Nothing else does.
@@ -510,6 +524,8 @@ save_err := session.save(s)  // to fw.hex.holodec.json
   refuses the run before it saves).
 * `save` writes the decisions whatever the results look like, to the file `open` was given or found.
   Device, overrides and options are not saved.
+* `Open_Options.options` holds the decisions that are no facts, for as long as the session is open:
+  `No_Default_Entry` (`-no-default-entry`) and `No_Guesses` (`-no-guess`).
 * `write_listing` and `write_facts` append what the command line prints (the listing, and `-facts` with
   its empty line in front) to a `strings.Builder` of the caller. Call `update` first, also after a
   change of the facts: they print the results as they are.

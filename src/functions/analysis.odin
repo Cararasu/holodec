@@ -22,6 +22,9 @@ Analysis :: struct {
 	graph:       Graph,
 	producer:    facts.Producer_Id, // of the No_Return claims
 	guesser:     facts.Producer_Id, // of the Function_Entry facts for guessed entries
+	// Set by the caller, any time after analysis_init: the next update guesses no entries from
+	// tail calls and retracts the guesses there are. Heuristic facts of others are not affected.
+	no_guesses:  bool,
 	// Entries of the functions in `fns` that the last update built, new ones and old ones whose
 	// code or calls could have changed; sorted, each once. The other functions are the ones
 	// from before that update. Function.builds counts the builds, also several in one update.
@@ -31,10 +34,11 @@ Analysis :: struct {
 	proposed:    int,                // propose runs so far, each for one function
 	solutions:   map[u64]Solution,   // per SCC of the last pass, by its lowest entry
 	proposals:   map[u64]Proposal,   // per function that is an entry without the guesses, by entry
-	// The result of the last update and the fs.generation it belongs to; nil if the next update
-	// must run even though no fact has changed.
+	// The result of the last update, and the fs.generation and `no_guesses` it belongs to.
+	// `updated_at` is nil if the next update must run even though nothing has changed.
 	outcome:     Update_Error,
 	updated_at:  Maybe(u64),
+	updated_no_guesses: bool,
 	allocator:   mem.Allocator,
 }
 
@@ -76,15 +80,17 @@ analysis_destroy :: proc(a: ^Analysis) {
 }
 
 // Brings the claims and guesses in `fs` and the results in `a` up to date with the facts. Call
-// it again after any change to the facts. On success nothing in `a` is stale; replaced results
-// are freed, so pointers into them are invalid, also those to functions that were kept.
+// it again after any change to the facts or to a.no_guesses. On success nothing in `a` is stale;
+// replaced results are freed, so pointers into them are invalid, also those to functions that
+// were kept.
 //
-// The results are always the ones a new Analysis would give for the same input facts, whatever
-// the facts were before. Only the work done differs: a function is built again only if a fact it
-// read or the entry status of one of its jump targets has changed (see recompose), and an SCC is
-// solved again only if something its solution depends on has (see Solution). Guesses are looked
-// for again only in a function where that can change something (see Proposal). If no fact has
-// changed since the last update, this one does nothing and a.built is empty.
+// The results are always the ones a new Analysis would give for the same input facts and the same
+// a.no_guesses, whatever those were before. Only the work done differs: a function is built again
+// only if a fact it read or the entry status of one of its jump targets has changed (see
+// recompose), and an SCC is solved again only if something its solution depends on has (see
+// Solution). Guesses are looked for again only in a function where that can change something (see
+// Proposal). If neither a fact nor a.no_guesses has changed since the last update, this one does
+// nothing and a.built is empty.
 // One thing does depend on what was there before: if two functions guess the same entry, the
 // fact that came first wins, so Function_Start.fact can be the one or the other.
 //
@@ -92,7 +98,7 @@ analysis_destroy :: proc(a: ^Analysis) {
 // and guesses was found that agrees with them. The results are then what the input facts alone
 // give: all claims and guesses are retracted, and discovery, functions and graph are current for
 // the store without them. a.built and a.discoveries count what it took to find that out, too.
-// Until the facts change, update returns the same again without a new search.
+// Until the facts or a.no_guesses change, update returns the same again without a new search.
 //
 // After .Fact there are no results: discovery, functions and graph are empty and the claims and
 // guesses are retracted, because claims from an unfinished run are not proven.
@@ -107,7 +113,10 @@ update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
 
-	retract_guesses_before_input(fs, a.guesser)
+	// Before the first pass, so that no old guess has a part in the search. a.proposals can stay:
+	// guess_all checks them before use, and adds a retracted guess again.
+	if a.no_guesses do facts.retract_by_producer(fs, a.guesser) // cannot fail, the producer is ours
+	else do retract_guesses_before_input(fs, a.guesser)
 	// With several possible answers the old claims and guesses would decide which one is found.
 	from_nothing := claims_decide_what_counts(fs, a.producer)
 	if from_nothing do retract_active(a, fs)
@@ -130,6 +139,7 @@ update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 	a.outcome = err
 	a.updated_at = nil
 	if err.kind != .Fact do a.updated_at = fs.generation
+	a.updated_no_guesses = a.no_guesses
 
 	// Several passes can build a function, or build one that a later pass drops.
 	sort_unique(&a.built, proc(a, b: u64) -> bool { return a < b })
@@ -143,11 +153,11 @@ update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 	return err
 }
 
-// Whether no fact has changed since the last update, so that the next one does nothing. False before
-// the first update and after .Fact.
+// Whether neither a fact nor a.no_guesses has changed since the last update, so that the next one
+// does nothing. False before the first update and after .Fact.
 is_up_to_date :: proc(a: ^Analysis, fs: ^facts.Store) -> bool {
 	at, ok := a.updated_at.?
-	return ok && at == fs.generation
+	return ok && at == fs.generation && a.updated_no_guesses == a.no_guesses
 }
 
 // Retracts everything the analysis has added to the store.
@@ -221,9 +231,10 @@ rebuild :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) {
 }
 
 // Repeats discovery, composition and the No_Return solver until a pass changes no claim, then
-// looks for guesses and starts over if one of them changed. In the last pass all of them have
-// seen the same facts. What a pass does depends only on the facts, claims and guesses included:
-// keeping functions, solutions and proposals that are current saves work and changes nothing.
+// looks for guesses (unless a.no_guesses) and starts over if one of them changed. In the last pass
+// all of them have seen the same facts. What a pass does depends only on the facts, claims and
+// guesses included: keeping functions, solutions and proposals that are current saves work and
+// changes nothing.
 //
 // Whatever the claims were before, the ones left at the end are right. In the last pass no claim
 // changed, so every claim agrees with the winning facts and with the other claims. That is
@@ -268,7 +279,7 @@ settle :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 		rebuild(a, s, fs)
 		most_functions = max(most_functions, len(a.fns.list))
 		changed, err := solve_all(a, s, fs)
-		if err.kind == .None && !changed do changed, err = guess_all(a, s, fs)
+		if err.kind == .None && !changed && !a.no_guesses do changed, err = guess_all(a, s, fs)
 		if err.kind != .None do return err
 		if !changed do return {}
 	}

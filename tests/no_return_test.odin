@@ -86,8 +86,8 @@ settle :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) {
 }
 
 // An update that may fail to converge. Either way its results must agree with the facts and be
-// what a new analysis of the same input facts gives, `built` must say what was built, and the
-// guessed entries must be the right ones.
+// what a new analysis of the same input facts, with the same `no_guesses`, gives. `built` must say
+// what was built, and the guessed entries must be the right ones.
 update_checked :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) -> functions.Update_Error {
 	before := make(map[u64]int, context.temp_allocator)
 	for f in x.a.fns.list do before[f.entry] = f.builds
@@ -117,18 +117,24 @@ update_checked :: proc(t: ^testing.T, x: ^Claim_Prog, loc := #caller_location) -
 	blocks.store_init(&fresh.f.store, &x.f.fe)
 	copy_input_facts(t, &fresh.fs, &x.fs, loc)
 	functions.analysis_init(&fresh.a, &fresh.fs)
+	fresh.a.no_guesses = x.a.no_guesses
 	testing.expect_value(t, functions.update(&fresh.a, &fresh.f.store, &fresh.fs), err, loc = loc)
+	if x.a.no_guesses {
+		// Not even one that was retracted again: this is what never guessing gives.
+		for f in fresh.fs.facts do testing.expect(t, f.producer != fresh.a.guesser, "a guess was made", loc = loc)
+	}
 	expect_same_results(t, x, &fresh, loc)
 	expect_right_guesses(t, x, err.kind == .None, loc)
 	return err
 }
 
 // The guesses in the store are the ones the definition asks for: those `propose` gives for every
-// function there is without them. If update did not converge, there are none.
+// function there is without them. If update did not converge or guesses are switched off, there
+// are none.
 @(private = "file")
 expect_right_guesses :: proc(t: ^testing.T, x: ^Claim_Prog, converged: bool, loc := #caller_location) {
 	want := make([dynamic]string, context.temp_allocator)
-	if converged {
+	if converged && !x.a.no_guesses {
 		// The same facts, but the claims as input and no guesses.
 		y: Claim_Prog
 		defer claim_prog_destroy(&y)
@@ -598,6 +604,27 @@ no_return_user_fact_overrules_own_code :: proc(t: ^testing.T) {
 	expect_claims(t, &x, {0x106})
 	testing.expect_value(t, claim_id(&x, 0x106), id)
 	testing.expect(t, has_block(&x, 0x102))
+}
+
+// -returns on the endless loop: the claim on it stays as the overruled fact, but the one on its
+// caller goes, and the code after the call is back.
+@(test)
+no_return_user_returns_flag_overrides_claim :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	claim_prog_init(t, &x, CALLS_ENDLESS_LOOP[:], {0x100})
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	expect_claims(t, &x, {0x100, 0x106})
+	flag, err := facts.fact_from_flag("-returns=0x106")
+	testing.expect_value(t, err, facts.Cli_Error.None)
+	_, ferr := facts.apply_flag(&x.fs, flag)
+	testing.expect_value(t, ferr, facts.Error.None)
+	settle(t, &x)
+	expect_claims(t, &x, {0x106})
+	testing.expect(t, has_block(&x, 0x102))
+	sb := strings.builder_make(context.temp_allocator)
+	facts.explain(&x.fs, no_return_key(0x106), &sb)
+	testing.expect_value(t, strings.to_string(sb), "No_Return function 0x0106: User says returns (command line); overrides Proven does not return (no reachable return)")
 }
 
 @(test)
