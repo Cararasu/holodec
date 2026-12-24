@@ -85,9 +85,9 @@ session_setup :: proc(sess: ^Session, opts: ^Session_Options, bin: ^loader.Binar
 		fmt.eprintfln("%s: cannot convert binary metadata to facts: %v", binary_path, ferr)
 		os.exit(1)
 	}
-	// 0, the AVR reset vector, only when the file gives no entry of its own.
-	if len(bin.entry_points) == 0 && !opts.no_default_entry {
-		if _, ferr := facts.add_reset_vector(fs, 0); ferr != .None {
+	// 0 is the AVR reset vector.
+	if !opts.no_default_entry {
+		if _, ferr := facts.add_default_entry(fs, bin, 0); ferr != .None {
 			fmt.eprintfln("%s: cannot add the reset vector fact: %v", binary_path, ferr)
 			os.exit(1)
 		}

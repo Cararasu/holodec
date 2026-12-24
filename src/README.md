@@ -50,8 +50,9 @@ prints the options (see below).
   its RAM copy and prints `; skipped load copy at physical ...`. Loaded segments that overlap
   in one space are an error.
 * Entries: the format's entry points (ELF `e_entry` when it maps to code, a HEX start record
-  03/05); only when there are none is 0, the reset vector, added. `-no-default-entry` drops that
-  0 but not the vector heuristic; `-entry=` and the vector heuristic are added in any case
+  03/05); only when there are none is 0, the reset vector, added
+  (`facts.add_default_entry`). `-no-default-entry` drops that 0 but not the vector heuristic;
+  `-entry=` and the vector heuristic are added in any case
   (facts can still remove them: `-noentry=`, `-no-heuristic`, a project file). With no
   entries at all holodec exits with "no entry points; give -entry=ADDR".
 * Symbols from `.symtab` go to `Binary.symbols` with size, kind (`Function`, `Object`, `Other`
@@ -205,13 +206,14 @@ before a rerun. Both are built and tested, but nothing produces facts until road
 **Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`)
 into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
 the file's entry points (note "entry point"), and `add_reset_vector` address 0 (note "reset
-vector"). `add_binary` calls the first
-two, symbols first, so the named fact wins a tie. Symbols seed discovery by default. The
+vector"). `add_default_entry` calls `add_reset_vector` only when the file gives no entry
+point; function symbols do not count as one. `add_binary` calls `add_symbols`, then
+`add_entry_points`, so the named fact wins a tie. Symbols seed discovery by default. The
 discovery-recall evaluation (`discovery_recall_against_elf_symbols`, see "How the semantics
 are checked") measures discovery against the symbols, so it must not call `add_symbols`; it
-keeps the other two instead of disabling all of `Binary_Metadata`. Entry
-lists from a frontend become facts through `blocks.add_entry_facts` (the vector-table guess
-is `Heuristic`).
+keeps the entry points and the reset vector instead of disabling all of `Binary_Metadata`.
+Entry lists from a frontend become facts through `blocks.add_entry_facts` (the vector-table
+guess is `Heuristic`).
 
 **Project file.** `<file.hex>.holodec.json`, or `-project=FILE`, holds the user facts
 (disabled ones marked `"disabled": true`), the suppressions and the disabled sources.
@@ -228,8 +230,8 @@ because a silent default would quietly change the analysis. `project_save` write
 `<path>.tmp` and renames it over the file, so a failed write keeps the old file.
 
 **Command line.** `src/session.odin` builds the store in this order: project file, binary
-metadata, reset vector (only when the file gives no entry point and without
-`-no-default-entry`), vector-table heuristic, command-line flags. So saved suppressions
+metadata, reset vector (`add_default_entry`, skipped with `-no-default-entry`), vector-table
+heuristic, command-line flags. So saved suppressions
 apply to the recomputed facts, and flags replace saved user facts on the same key. `-save`
 writes only after discovery found at least one entry, so a run that exits with "no entry
 points" changes no file.

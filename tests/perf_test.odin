@@ -33,17 +33,17 @@ LIFT_BUDGET_MS :: #config(HOLODEC_LIFT_BUDGET_MS, 0)
 @(private = "file")
 HANG_LIMIT :: 60 * time.Second
 
-// Adds the entry facts `main` starts from (session_setup): the default reset address 0, then
-// the vector heuristic.
+// Adds the entry facts `main` starts from (session_setup): the file's own, the default reset
+// address 0, then the vector heuristic.
 @(private = "file")
 media_unit_fw_facts :: proc(t: ^testing.T, f: ^Fixture, fs: ^facts.Store, loc := #caller_location) {
-	entries := blocks.initial_entries(&f.bin, 0)
-	defer delete(entries)
-	err := blocks.add_entry_facts(fs, entries[:], "reset vector")
-	testing.expectf(t, err.kind == .None, "cannot add the initial entries: %v", err, loc = loc)
+	_, ferr := facts.add_binary(fs, &f.bin, avr.PMEM)
+	testing.expectf(t, ferr == .None, "cannot add the binary's entries: %v", ferr, loc = loc)
+	_, ferr = facts.add_default_entry(fs, &f.bin, 0)
+	testing.expectf(t, ferr == .None, "cannot add the default entry: %v", ferr, loc = loc)
 	vectors := avr.vector_table_entries(&f.bin.memory, &f.cfg)
 	defer delete(vectors)
-	err = blocks.add_entry_facts(fs, vectors[:], "vector table")
+	err := blocks.add_entry_facts(fs, vectors[:], "vector table")
 	testing.expectf(t, err.kind == .None, "cannot add the vector table entries: %v", err, loc = loc)
 }
 
