@@ -84,8 +84,9 @@ matches `avr-objdump` for every corpus binary.
 - [ ] `-device=atmega328p` on the CLI; infer a default from the ELF `e_flags` where possible.
 
 ### 1.4 ELF loader
-- [ ] Small ELF32 reader: program headers to segments, section headers, `.symtab`.
+- [x] Small ELF32 reader: program headers to segments, section headers, `.symtab`.
       (AVR ELFs map `.data` to 0x800000+; translate to `dmem` and the load address in flash.)
+      (Done: `.data` is in both; symbols label the output but do not seed discovery yet.)
 - [ ] Symbols become `Binary_Metadata` facts (function names and sizes). This is the ground
       truth for evaluating function discovery.
 - [ ] Optional: read DWARF just enough for function parameters/return types, as ground truth
@@ -94,12 +95,17 @@ matches `avr-objdump` for every corpus binary.
 ### 1.5 Robustness and performance
 - [ ] Vector table entries from the device profile instead of the "jumps before reset"
       heuristic (keep the heuristic for unknown devices).
-- [ ] Don't always add address 0 as an entry when the file format says otherwise; add
+- [x] Don't always add address 0 as an entry when the file format says otherwise; add
       `-no-default-entry`.
 - [ ] Measure lifting and discovery time on `media_unit_fw.hex`; set a budget (e.g. under
-      50 ms) and keep it in CI.
-- [ ] Decide what happens on overlapping instructions (already representable: instructions are
-      keyed by address); add a test with a deliberately overlapping jump.
+      50 ms) and keep it in CI. (Progress: measured 6902 instructions, 906 blocks, 211
+      function entries from 127 initial entries; ~13-14 ms median with `-o:speed`, ~40 ms in
+      the default build. Budget 50 ms with `-o:speed`, checked by hand; CI has only the
+      lift-once guard and a 2000 ms bound, see "Perf bound in CI" below; an `-o:speed`
+      report job is open.)
+- [x] Decide what happens on overlapping instructions (already representable: instructions are
+      keyed by address); add a test with a deliberately overlapping jump. (Done: both are kept
+      and listed in `Discovery.overlaps`; see `src/README.md`.)
 
 **Phase 1 exit:** the oracle tests pass, the corpus disassembles identically to objdump, and
 discovered function entries reach ≥95% recall against ELF symbols for non-indirect code.
@@ -312,6 +318,6 @@ Start only after phase 6 works for AVR.
   above roughly 40-50x (cubic cost); a 60 s runner timeout fails the two `media_unit_fw`
   tests on a hang (forced thread kill, which in rare cases, e.g. while a lock is held, may
   still not let the runner finish). Other tests have no timeout; a CI job timeout is the real
-  backstop and is not set yet. A quadratic lookup at 6902
-  instructions passes it (measured ~130 ms). A ~10x larger synthetic input would let the bound
-  catch quadratic cost; left open.
+  backstop and is not set yet. A quadratic lookup at 6902 instructions stays under the
+  2000 ms bound (measured ~130 ms). A ~10x larger synthetic input would let the bound catch
+  quadratic cost; left open.
