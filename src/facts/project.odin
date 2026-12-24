@@ -24,8 +24,12 @@
 //   string: "0x" hex or decimal, as on the command line. Writing uses hex. JSON numbers are
 //   only used for small integers ("holodec_project", "loc_size", "delta"); they must be
 //   integers that fit in i64, anything else is an error rather than a wrapped value.
-// - "disabled": true marks a disabled user fact (omitted when active); "note" is omitted when
-//   empty. Retracted facts are not saved.
+// - "disabled": true marks a disabled user fact (omitted when active). Retracted facts are
+//   not saved.
+// - "note" is the fact's own note (e.g. "command line" for a fact saved from a flag). A fact
+//   loaded without one gets PROJECT_NOTE, so -facts says where it came from; saving omits
+//   PROJECT_NOTE again, so loading and saving a file gives the same bytes. (An explicit
+//   "note": "project file" is therefore dropped on the next save; it means the same.)
 // - Names (kind, subject, source, register, space) and fields are checked: an unknown name,
 //   an unknown field, a field that does not belong to the fact kind or a missing one is an
 //   error that names the entry, never a silent default.
@@ -47,6 +51,8 @@ import "../arch"
 
 PROJECT_VERSION :: 1
 PROJECT_SUFFIX :: ".holodec.json"
+// The note of a loaded user fact whose file entry has none; never written back.
+PROJECT_NOTE :: "project file"
 
 Project_Error_Kind :: enum u8 {
 	None,
@@ -166,7 +172,7 @@ project_to_json :: proc(fs: ^Store, a: ^arch.Architecture, allocator := context.
 		if !utf8.valid_string(ff.name) do return nil, {kind = .Encode_Failed, section = .Facts, index = i, field = "name"}
 		if !utf8.valid_string(f.note) do return nil, {kind = .Encode_Failed, section = .Facts, index = i, field = "note"}
 		if f.state == .Disabled do ff.disabled = true
-		ff.note = f.note
+		if f.note != PROJECT_NOTE do ff.note = f.note
 	}
 
 	sups := suppressions(fs, sa)
@@ -248,7 +254,7 @@ project_from_json :: proc(fs: ^Store, data: []byte, a: ^arch.Architecture) -> Pr
 		if _, dup := seen[p.key]; dup do return {kind = .Duplicate_Fact, section = .Facts, index = i}
 		seen[p.key] = i
 		p.disabled = ff.disabled.? or_else false
-		p.note = ff.note
+		p.note = ff.note != "" ? ff.note : PROJECT_NOTE
 		append(&pending, p)
 	}
 
@@ -912,8 +918,9 @@ value_from_file :: proc(ff: ^File_Fact, present: Fields, kind: Kind, value: ^Val
 }
 
 // "0x" followed by hex digits, or decimal digits; at most 64 bits. Stricter than
-// strconv.parse_u64_maybe_prefixed, which wraps on overflow and accepts '_'.
-@(private = "file")
+// strconv.parse_u64_maybe_prefixed, which wraps on overflow and accepts '_'. Also used for
+// command-line addresses (cli.odin), so both accept the same syntax.
+@(private)
 parse_number :: proc(s: string) -> (v: u64, ok: bool) {
 	digits := s
 	base: u64 = 10

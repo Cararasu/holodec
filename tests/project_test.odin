@@ -41,7 +41,8 @@ values_equal :: proc(a, b: facts.Value) -> bool {
 	return b == nil
 }
 
-// Same user facts (key, value, note, state), suppressions and disabled sources.
+// Same user facts (key, value, note, state), suppressions and disabled sources. A fact of
+// `a` without a note comes back with facts.PROJECT_NOTE.
 @(private = "file")
 expect_same_project :: proc(t: ^testing.T, a, b: ^facts.Store, loc := #caller_location) {
 	ua := facts.user_facts(a)
@@ -54,7 +55,8 @@ expect_same_project :: proc(t: ^testing.T, a, b: ^facts.Store, loc := #caller_lo
 		fb, _ := facts.get(b, ub[i])
 		testing.expectf(t, fa.key == fb.key, "fact %d: key %v vs %v", i, fa.key, fb.key, loc = loc)
 		testing.expectf(t, values_equal(fa.value, fb.value), "fact %d: value %v vs %v", i, fa.value, fb.value, loc = loc)
-		testing.expectf(t, fa.note == fb.note, "fact %d: note %q vs %q", i, fa.note, fb.note, loc = loc)
+		want_note := fa.note != "" ? fa.note : facts.PROJECT_NOTE
+		testing.expectf(t, fb.note == want_note, "fact %d: note %q vs %q", i, want_note, fb.note, loc = loc)
 		testing.expectf(t, fa.state == fb.state, "fact %d: state %v vs %v", i, fa.state, fb.state, loc = loc)
 		testing.expect_value(t, fb.source, facts.Source.User, loc = loc)
 	}
@@ -317,6 +319,40 @@ project_reads_string_escapes :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect_value(t, f.value.(facts.Entry_Info).name, "f\u00fcb \U0001F600 \"q\" \\ / \b\f\n\r\t")
 	testing.expect_value(t, f.note, "\U0010FFFF")
+}
+
+@(test)
+project_notes_on_load_and_save :: proc(t: ^testing.T) {
+	// Formatted as project_to_json writes it, so a re-save can be compared byte for byte.
+	doc := project_doc_with_notes()
+	defer delete(doc)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	testing.expect_value(t, facts.project_from_json(&fs, transmute([]byte)doc, avr.architecture()).kind, facts.Project_Error_Kind.None)
+	f, _ := facts.peek(&fs, facts.make_key(.Function_Entry, facts.code(0x10)))
+	testing.expect_value(t, f.note, facts.PROJECT_NOTE)
+	f, _ = facts.peek(&fs, facts.make_key(.No_Return, facts.function(0x28)))
+	testing.expect_value(t, f.note, facts.CLI_NOTE)
+
+	again, err := facts.project_to_json(&fs, avr.architecture())
+	defer delete(again)
+	testing.expect_value(t, err.kind, facts.Project_Error_Kind.None)
+	testing.expect_value(t, string(again), doc)
+	testing.expect(t, !strings.contains(string(again), facts.PROJECT_NOTE), string(again))
+}
+
+// A document with a fact without a note and one with the -noreturn note, in the writer's
+// own format (taken from the writer, so the test does not pin its whitespace).
+@(private = "file")
+project_doc_with_notes :: proc() -> string {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	facts.set_user(&fs, facts.make_key(.Function_Entry, facts.code(0x10)), facts.Entry_Info{is_entry = true}, "")
+	facts.set_user(&fs, facts.make_key(.No_Return, facts.function(0x28)), facts.No_Return_Info{no_return = true}, facts.CLI_NOTE)
+	data, _ := facts.project_to_json(&fs, avr.architecture())
+	return string(data)
 }
 
 // The reader refuses invalid UTF-8, so the writer must not produce it.

@@ -2,7 +2,6 @@ package main
 
 import "core:fmt"
 import "core:os"
-import "core:strconv"
 import "core:strings"
 import "avr"
 import "blocks"
@@ -23,8 +22,22 @@ options:
   -pc3          override: 3-byte return addresses (devices with more than 128 KiB flash)
   -rampz        override: device has RAMPZ (I/O 0x3B)
   -eind         override: device has EIND (I/O 0x3C)
-  -entry=ADDR   add a function entry (byte address, hex with 0x or decimal); repeatable
   -no-default-entry  do not assume an entry at 0 when the file gives none
+
+facts (ADDR is a byte address, hex with 0x or decimal; repeatable: the last of
+-entry/-noentry on an address wins, likewise -noreturn, and replaces a fact from the
+project file):
+  -entry=ADDR     ADDR is a function entry
+  -noentry=ADDR   ADDR is not a function entry: removes it from the discovery seeds
+                  (an address that is called still becomes a function)
+  -noreturn=ADDR  the function at ADDR never returns
+  -no-heuristic   ignore heuristic facts (vector-table guesses)
+  -facts          print every fact with its source and state after the blocks
+  -project=FILE   project file with saved facts (default: <file>.holodec.json,
+                  read if it exists)
+  -save           write the user facts, suppressions and disabled sources to the project
+                  file; nothing is written without it. To undo a saved fact, edit or
+                  delete the file.
 `
 
 main :: proc() {
@@ -35,11 +48,10 @@ main :: proc() {
 
 	path := ""
 	show_ir := false
-	no_default_entry := false
 	device := ""
 	overrides: avr.Overrides
-	extra_entries := make([dynamic]blocks.Entry)
-	defer delete(extra_entries)
+	opts: Session_Options
+	defer delete(opts.flags)
 
 	for arg in os.args[1:] {
 		switch {
@@ -48,21 +60,15 @@ main :: proc() {
 		case arg == "-rampz": overrides.rampz = true
 		case arg == "-eind":  overrides.eind = true
 		case arg == "-no-isa-check": overrides.no_isa_check = true
-		case arg == "-no-default-entry": no_default_entry = true
+		case arg == "-no-default-entry": opts.no_default_entry = true
 		case strings.has_prefix(arg, "-device="):
 			device = arg[len("-device="):]
 			if device == "" {
 				fmt.eprintln("missing name in -device=")
 				os.exit(2)
 			}
-		case strings.has_prefix(arg, "-entry="):
-			v, ok := strconv.parse_u64_maybe_prefixed(arg[len("-entry="):])
-			if !ok {
-				fmt.eprintfln("bad address in %s", arg)
-				os.exit(2)
-			}
-			append(&extra_entries, blocks.Entry{v, .User})
 		case strings.has_prefix(arg, "-"):
+			if session_option(&opts, arg) do continue // project file and fact flags
 			fmt.eprintfln("unknown option %s\n", arg)
 			fmt.eprint(USAGE)
 			os.exit(2)
@@ -112,40 +118,21 @@ main :: proc() {
 	blocks.store_init(&store, &fe)
 	defer blocks.store_destroy(&store)
 
-	// Function entries are facts: binary metadata (symbols, the file's entry points), the
-	// reset vector 0 when the file gives no entry, then the vector table and -entry (User).
-	fs: facts.Store
-	facts.store_init(&fs)
-	defer facts.store_destroy(&fs)
-	if _, ferr := facts.add_binary(&fs, &bin, avr.PMEM); ferr != .None {
-		fmt.eprintfln("%s: cannot convert binary metadata to facts: %v", path, ferr)
-		os.exit(1)
-	}
-	if len(bin.entry_points) == 0 && !no_default_entry {
-		if _, ferr := facts.add_reset_vector(&fs, 0); ferr != .None {
-			fmt.eprintfln("%s: cannot add the reset vector fact: %v", path, ferr)
-			os.exit(1)
-		}
-	}
-	entries := make([dynamic]blocks.Entry)
-	defer delete(entries)
-	vectors := avr.vector_table_entries(&bin.memory, &cfg)
-	defer delete(vectors)
-	append(&entries, ..vectors[:])
-	append(&entries, ..extra_entries[:])
-	if eerr := blocks.add_entry_facts(&fs, entries[:]); eerr.kind != .None {
-		fmt.eprintfln("cannot add entry 0x%04x as a fact: %v %v", entries[eerr.index].addr, eerr.kind, eerr.fact)
-		os.exit(1)
-	}
+	// Function entries and No_Return are facts (session.odin): project file, binary
+	// metadata, reset vector, vector table, command-line flags.
+	sess: Session
+	session_setup(&sess, &opts, &bin, path, fe.arch, &cfg)
+	defer session_destroy(&sess)
 
-	d := blocks.discover(&store, &fs)
+	d := blocks.discover(&store, &sess.fs)
 	defer blocks.discovery_destroy(&d)
 	if len(d.functions) == 0 {
 		fmt.eprintln("no entry points; give -entry=ADDR")
 		os.exit(2)
 	}
 
-	print_discovery(&bin, &store, &fs, &d, show_ir, device_line)
+	print_discovery(&bin, &store, &sess.fs, &d, show_ir, device_line, session_project_line(&sess))
+	if opts.show_facts do print_facts(&sess, fe.arch)
 }
 
 // "; device NAME (CORE, from -device; overrides -pc3 ...)", or "" without device data, so
@@ -181,7 +168,7 @@ entry_label :: proc(fs: ^facts.Store, f: blocks.Function_Start) -> string {
 	return fmt.tprint(fact.source)
 }
 
-print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store, d: ^blocks.Discovery, show_ir: bool, device_line: string) {
+print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store, d: ^blocks.Discovery, show_ir: bool, device_line: string, project_line := "") {
 	a := s.fe.arch
 	is_function := make(map[u64]string, context.temp_allocator)
 	for f in d.functions do is_function[f.addr] = entry_label(fs, f)
@@ -189,6 +176,7 @@ print_discovery :: proc(bin: ^loader.Binary, s: ^blocks.Store, fs: ^facts.Store,
 	fmt.printfln("; %d blocks, %d function entries, %d instructions lifted", len(d.blocks), len(d.functions), len(s.instrs))
 	if device_line != "" do fmt.println(device_line)
 	for addr in d.failed do fmt.printfln("; could not lift 0x%04x: %s", addr, blocks.instr(s, s.by_addr[addr]).text)
+	if project_line != "" do fmt.println(project_line)
 	if bin.format == .Elf {
 		fmt.printfln("; ELF e_machine %d, e_flags 0x%x", bin.elf.machine, bin.elf.flags)
 		for sk in bin.elf.skipped {

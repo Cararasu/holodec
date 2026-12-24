@@ -63,7 +63,10 @@ prints the options (see below).
   code and stop at "could not lift 0x000a". holodec follows `e_entry` as given; the functions
   are found once symbols seed discovery, or with `-entry=`.
 `holodec.exe` with no arguments prints the options: `-ir`, `-device=NAME`, `-no-isa-check`,
-`-pc3`, `-rampz`, `-eind`, `-entry=ADDR` and `-no-default-entry`. `-device` takes a device (`atmega328p`) or a
+`-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
+flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-no-heuristic`, `-facts`,
+`-project=FILE`, `-save`. User facts are read from `<file>.holodec.json` if it exists and
+written there (or to `-project=FILE`) only with `-save`. `-device` takes a device (`atmega328p`) or a
 generic core (`avr5`), case-insensitive; an unknown name exits 2 and lists the known ones
 (checked after the input file has loaded, so a missing file exits 1 first).
 `-pc3`, `-rampz` and `-eind` override the chosen profile. When a device is known, the second

@@ -1,5 +1,6 @@
 package tests
 
+import "core:fmt"
 import "core:reflect"
 import "core:strings"
 import "core:testing"
@@ -1052,4 +1053,83 @@ entries_at_one_address :: proc(t: ^testing.T) {
 			testing.expect_value(t, f.state, facts.Fact_State.Active)
 		}
 	}
+}
+
+@(test)
+cli_flags_become_user_facts :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+
+	Case :: struct {
+		flag:  string,
+		key:   facts.Key,
+		value: facts.Value,
+	}
+	cases := [?]Case{
+		{"-entry=0x28", entry_key(0x28), ENTRY},
+		{"-noentry=4", entry_key(4), NOT_ENTRY},
+		{"-noreturn=0x106", facts.make_key(.No_Return, facts.function(0x106)), facts.No_Return_Info{no_return = true}},
+	}
+	for c in cases {
+		f, err := facts.fact_from_flag(c.flag)
+		testing.expectf(t, err == .None, "%s: %v", c.flag, err)
+		testing.expect_value(t, f.kind, facts.Cli_Flag_Kind.Fact)
+		testing.expect_value(t, f.key, c.key)
+		id, ferr := facts.apply_flag(&fs, f)
+		testing.expect_value(t, ferr, facts.Error.None)
+		w, ok := facts.peek(&fs, c.key)
+		if testing.expectf(t, ok, "%s: no winner", c.flag) {
+			testing.expect_value(t, w.id, id)
+			testing.expect_value(t, w.source, facts.Source.User)
+			testing.expect_value(t, w.note, facts.CLI_NOTE)
+			// The CLI values have no strings or slices, so their printed form is exact.
+			got, want := fmt.tprint(w.value), fmt.tprint(c.value)
+			testing.expectf(t, got == want, "%s: value %s, want %s", c.flag, got, want)
+		}
+	}
+	testing.expect_value(t, len(fs.facts), len(cases))
+
+	// A later flag on the same key replaces the earlier one.
+	f, _ := facts.fact_from_flag("-entry=4")
+	facts.apply_flag(&fs, f)
+	w, _ := facts.peek(&fs, entry_key(4))
+	testing.expect_value(t, w.value.(facts.Entry_Info).is_entry, true)
+	ids := facts.user_facts(&fs)
+	defer delete(ids)
+	testing.expect_value(t, len(ids), len(cases))
+
+	bad := [?]string{"-noreturn=zz", "-entry=", "-noentry=0x", "-entry=0x1_0", "-entry=0x10000000000000000"}
+	for flag in bad {
+		_, err := facts.fact_from_flag(flag)
+		testing.expectf(t, err == .Bad_Address, "%s: %v, want Bad_Address", flag, err)
+	}
+	other := [?]string{"-ir", "-entry", "-project=x.json", "-save", "-facts", "fibrec.hex"}
+	for flag in other {
+		_, err := facts.fact_from_flag(flag)
+		testing.expectf(t, err == .Not_A_Fact_Flag, "%s: %v, want Not_A_Fact_Flag", flag, err)
+	}
+}
+
+@(test)
+cli_no_heuristic_disables_the_source :: proc(t: ^testing.T) {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	add_ok(t, &fs, entry_key(4), ENTRY, .Heuristic)
+	meta := add_ok(t, &fs, entry_key(0), ENTRY, .Binary_Metadata)
+
+	f, err := facts.fact_from_flag("-no-heuristic")
+	testing.expect_value(t, err, facts.Cli_Error.None)
+	testing.expect_value(t, f.kind, facts.Cli_Flag_Kind.Disable_Source)
+	testing.expect_value(t, f.source, facts.Source.Heuristic)
+	id, ferr := facts.apply_flag(&fs, f)
+	testing.expect_value(t, id, facts.Fact_Id(0))
+	testing.expect_value(t, ferr, facts.Error.None)
+
+	testing.expect(t, !facts.source_enabled(&fs, .Heuristic))
+	testing.expect_value(t, facts.winner(&fs, entry_key(4)), facts.Fact_Id(0))
+	testing.expect_value(t, facts.winner(&fs, entry_key(0)), meta)
+	// A source toggle, not a fact: nothing was added.
+	testing.expect_value(t, len(fs.facts), 2)
 }
