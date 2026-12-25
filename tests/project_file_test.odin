@@ -3,18 +3,26 @@
 // or by changing bytes of a good one.
 package tests
 
+import "base:runtime"
 import "core:archive"
 import "core:archive/zip"
 import "core:bytes"
+import "core:crypto/hash"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
+import win32 "core:sys/windows"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "../src/project"
+
+_ :: win32 // used on Windows only
 
 @(private = "file")
 EMPTY_DECISIONS :: `{"holodec_project": 1, "facts": [], "suppressed": [], "disabled_sources": []}`
@@ -58,6 +66,27 @@ make_zip :: proc(t: ^testing.T, path: string, members: []Zip_Member, loc := #cal
 		testing.expect_value(t, zip.write_entry(&zw, fi, data, opts), nil, loc = loc)
 	}
 	testing.expect_value(t, zip.commit(&zw), nil, loc = loc)
+}
+
+// Writes a project with revision 1, in place of the file at `path`. As it does not wait for the
+// disk (a save takes 100 ms and more), it is for tests that need a project but do not test the save.
+make_project :: proc(t: ^testing.T, path: string, c: project.Contents, loc := #caller_location) {
+	context.allocator = context.temp_allocator
+	sum: [32]byte
+	hash.hash_bytes_to_buffer(.SHA256, c.binary, sum[:])
+	sb := strings.builder_make()
+	fmt.sbprintf(&sb, "{{\n\t\"holodec_project\": 2,\n\t\"revision\": 1,\n\t\"binary\": \"%s%s\",\n\t\"binary_sha256\": \"", project.BINARY_DIR, c.binary_name)
+	for b in sum do fmt.sbprintf(&sb, "%02x", b)
+	strings.write_byte(&sb, '"')
+	if c.device != "" do fmt.sbprintf(&sb, ",\n\t\"device\": \"%s\"", c.device)
+	if len(c.overrides) > 0 do fmt.sbprintf(&sb, ",\n\t\"overrides\": [\"%s\"]", strings.join(c.overrides, `", "`))
+	if len(c.options) > 0 do fmt.sbprintf(&sb, ",\n\t\"options\": [\"%s\"]", strings.join(c.options, `", "`))
+	strings.write_string(&sb, "\n}\n")
+	make_zip(t, path, {
+		{path = project.MANIFEST_PATH, data = strings.to_string(sb)},
+		{path = project.DECISIONS_PATH, data = string(c.decisions)},
+		{path = strings.concatenate({project.BINARY_DIR, c.binary_name}), data = string(c.binary)},
+	}, loc)
 }
 
 // Reads `path`, which must fail, and returns the error.
@@ -108,9 +137,9 @@ container_round_trip :: proc(t: ^testing.T) {
 		{binary_name = "empty"}, // nothing in it at all
 	}
 	paths := [2]string{"build/container_round_trip.holodec", "build/container_round_trip2.holodec"}
-	for &want in cases {
+	for &want, n in cases {
 		data: [2][]byte
-		for path, i in paths {
+		for path, i in paths[:n == 0 ? 2 : 1] { // one case is enough for "the same bytes"
 			os.remove(path)
 			written: project.Seen
 			got: project.Contents
@@ -138,7 +167,7 @@ container_round_trip :: proc(t: ^testing.T) {
 			testing.expect_value(t, os_err, nil)
 			testing.expect(t, !os.exists(fmt.tprintf("%s-temp", path)), "a temporary file is left")
 		}
-		testing.expect(t, bytes.equal(data[0], data[1]), "the same contents give other bytes")
+		testing.expect(t, n > 0 || bytes.equal(data[0], data[1]), "the same contents give other bytes")
 		for d in data do delete(d)
 	}
 	for path in paths do os.remove(path)
@@ -231,16 +260,18 @@ container_write_errors :: proc(t: ^testing.T) {
 	c = small_contents()
 	seen := project.Seen{exists = true}
 	err := project.write(PATH, &c, &seen)
-	testing.expect_value(t, err.kind, project.Error_Kind.Exists)
+	testing.expect_value(t, err.kind, project.Error_Kind.Changed_On_Disk)
+	testing.expect_value(t, error_text(err), "the file is gone since it was last read or saved here")
 	testing.expect(t, seen.exists && seen.manifest == nil && c.revision == 0, "an error has changed something")
 	testing.expect(t, !os.exists(PATH) && !os.exists(PATH + "-temp"), "a refused project was written")
 }
 
-// Creates a file at `path` when it is first asked for memory.
+// Creates a file with `data` at `path` when it is first asked for memory.
 @(private = "file")
 Intruder :: struct {
 	backing: mem.Allocator,
 	path:    string,
+	data:    []byte,
 	done:    bool,
 }
 
@@ -248,7 +279,7 @@ Intruder :: struct {
 intruder_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	i := (^Intruder)(data)
 	if mode != .Free && !i.done {
-		i.done = os.write_entire_file(i.path, "mine") == nil
+		i.done = os.write_entire_file(i.path, i.data) == nil
 	}
 	return i.backing.procedure(i.backing.data, mode, size, alignment, old, old_size, loc)
 }
@@ -260,7 +291,7 @@ container_file_that_appears_during_a_write :: proc(t: ^testing.T) {
 	PATH :: "build/container_appears.holodec"
 	os.remove(PATH)
 	defer os.remove(PATH)
-	intruder := Intruder{context.allocator, PATH, false}
+	intruder := Intruder{context.allocator, PATH, as_bytes("mine"), false}
 	c := small_contents()
 	seen: project.Seen
 	err := project.write(PATH, &c, &seen, mem.Allocator{intruder_proc, &intruder})
@@ -271,6 +302,18 @@ container_file_that_appears_during_a_write :: proc(t: ^testing.T) {
 	defer delete(data)
 	testing.expect_value(t, string(data), "mine")
 	testing.expect(t, !os.exists(PATH + "-temp"), "a temporary file is left")
+
+	// With `overwrite` it is saved over, if it is a project.
+	other := small_project(t, PATH)
+	defer delete(other)
+	os.remove(PATH)
+	intruder = Intruder{context.allocator, PATH, other, false}
+	c.device = "atmega8"
+	err = project.write(PATH, &c, &seen, mem.Allocator{intruder_proc, &intruder}, overwrite = true)
+	defer project.seen_destroy(&seen)
+	testing.expect(t, intruder.done, "no file has appeared, so this tests nothing")
+	testing.expectf(t, err.kind == .None && c.revision == 2, "revision %d: %s", c.revision, error_text(err))
+	expect_clean(t, PATH)
 }
 
 // A rename that is refused after everything has been written. On Windows this name is a stream of the
@@ -509,7 +552,7 @@ container_refuses_bad_members :: proc(t: ^testing.T) {
 		testing.expect_value(t, os.write_entire_file(PATH, data), nil)
 		read_fails(t, PATH, .Not_A_Project, what = data)
 	}
-	read_fails(t, "build", .Read_Failed, what = "a folder")
+	read_fails(t, "build", .Is_Folder, what = "a folder")
 	read_fails(t, "build/no_such_file.holodec", .Not_Found, what = "no file")
 	read_fails(t, "", .Not_Found, what = "no name")
 }
@@ -529,12 +572,7 @@ size_fields :: proc(t: ^testing.T, data: []byte, path: string, loc := #caller_lo
 
 @(private = "file")
 small_project :: proc(t: ^testing.T, path: string, loc := #caller_location) -> []byte {
-	os.remove(path)
-	c := small_contents()
-	seen: project.Seen
-	err := project.write(path, &c, &seen)
-	project.seen_destroy(&seen)
-	testing.expectf(t, err.kind == .None, "%s", error_text(err), loc = loc)
+	make_project(t, path, small_contents(), loc)
 	data, os_err := os.read_entire_file(path, context.allocator)
 	testing.expect_value(t, os_err, nil, loc = loc)
 	return data
@@ -745,7 +783,15 @@ container_binary_names :: proc(t: ^testing.T) {
 		contents.binary_name = c.name
 		seen, seen2: project.Seen
 		got: project.Contents
-		err := project.write(PATH, &contents, &seen)
+		// A good name fails only when all members are packed. Not every one needs a whole save, which is slow.
+		whole := name != c.name || c.name == "ファーム.elf"
+		ration := Rationed{context.allocator, 0}
+		err := project.write(PATH, &contents, &seen, whole ? context.allocator : mem.Allocator{rationed_proc, &ration})
+		if !whole {
+			testing.expectf(t, err.kind == .Write_Failed && err.cause == archive.Error(mem.Allocator_Error.Out_Of_Memory), "%q: %s", name, error_text(err))
+			make_project(t, PATH, contents)
+			err = {}
+		}
 		if name != c.name {
 			testing.expectf(t, err.kind == .Bad_Value && err.field == "binary", "%q: %s", c.name, error_text(err))
 			testing.expect(t, !os.exists(PATH))
@@ -758,4 +804,737 @@ container_binary_names :: proc(t: ^testing.T) {
 		project.seen_destroy(&seen)
 		project.seen_destroy(&seen2)
 	}
+}
+
+// --- saving over a file -----------------------------------------------------------------
+
+// Long enough for one more try. The default would make the tests slow.
+@(private = "file")
+SHORT_WAIT :: 30 * time.Millisecond
+
+@(private = "file")
+file_bytes :: proc(t: ^testing.T, path: string, loc := #caller_location) -> []byte {
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	testing.expect_value(t, err, nil, loc = loc)
+	return data
+}
+
+// None of the files that a save needs is there.
+@(private = "file")
+expect_clean :: proc(t: ^testing.T, path: string, loc := #caller_location) {
+	for suffix in ([?]string{archive.TEMP_SUFFIX, archive.JOURNAL_SUFFIX, project.LOCK_SUFFIX}) {
+		testing.expectf(t, !os.exists(fmt.tprintf("%s%s", path, suffix)), "a %s file is left", suffix, loc = loc)
+	}
+}
+
+// Writes `c`, which must be refused and change nothing.
+@(private = "file")
+write_refused :: proc(t: ^testing.T, path: string, c: project.Contents, seen: ^project.Seen, kind: project.Error_Kind, overwrite := false, loc := #caller_location) -> project.Error {
+	c := c
+	revision, manifest := c.revision, raw_data(seen.manifest)
+	before := file_bytes(t, path, loc)
+	draws: int
+	count_draws :: proc(data: rawptr, mode: runtime.Random_Generator_Mode, p: []byte) { (^int)(data)^ += 1 }
+	err: project.Error
+	{
+		context.random_generator = {procedure = count_draws, data = &draws}
+		err = project.write(path, &c, seen, overwrite = overwrite, wait = SHORT_WAIT)
+	}
+	testing.expect(t, draws == 0, "write has used the random generator of the caller", loc = loc)
+	testing.expectf(t, err.kind == kind, "got %v (%s), want %v", err.kind, error_text(err), kind, loc = loc)
+	testing.expect(t, c.revision == revision && raw_data(seen.manifest) == manifest, "an error has changed something", loc = loc)
+	testing.expect(t, bytes.equal(before, file_bytes(t, path, loc)), "the file has changed", loc = loc)
+	expect_clean(t, path, loc)
+	return err
+}
+
+@(private = "file")
+write_works :: proc(t: ^testing.T, path: string, c: ^project.Contents, seen: ^project.Seen, revision: i64, overwrite := false, loc := #caller_location) {
+	allocator := context.allocator
+	err: project.Error
+	{
+		context.allocator = mem.panic_allocator() // write has to use the one it is given
+		err = project.write(path, c, seen, allocator, overwrite)
+	}
+	testing.expectf(t, err.kind == .None, "%s", error_text(err), loc = loc)
+	testing.expect_value(t, c.revision, revision, loc = loc)
+	got, got_seen, read_err := project.read(path)
+	defer project.contents_destroy(&got)
+	defer project.seen_destroy(&got_seen)
+	testing.expectf(t, read_err.kind == .None, "%s", error_text(read_err), loc = loc)
+	expect_same_contents(t, got, c^, loc)
+	testing.expect(t, bytes.equal(got_seen.manifest, seen.manifest) && bytes.equal(got_seen.decisions, seen.decisions), "write remembers something else", loc = loc)
+	expect_clean(t, path, loc)
+}
+
+@(test)
+project_file_refuses_a_changed_file :: proc(t: ^testing.T) {
+	PATH :: "build/project_changed.holodec"
+	defer os.remove(PATH)
+	delete(small_project(t, PATH))
+	mine, seen, err := project.read(PATH)
+	defer project.contents_destroy(&mine)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	c := mine
+	c.device = "atmega328p"
+
+	MANIFEST :: `{{"holodec_project": 2, "revision": %d, "binary": "binary/fw.hex", "binary_sha256": "%s"}}` // for fmt
+	XYZ_SHA :: "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282"
+	other_decisions := `{"holodec_project": 1, "facts": [], "suppressed": [], "disabled_sources": ["heuristic"]}`
+	Case :: struct {
+		what, manifest, decisions, binary: string,
+		revision: i64,
+	}
+	for k in ([?]Case{
+		{"a newer revision", fmt.tprintf(MANIFEST, 2, ABC_SHA), other_decisions, "abc", 2},
+		{"only other decisions", string(seen.manifest), other_decisions, "abc", 1},
+		{"another binary", fmt.tprintf(MANIFEST, 1, XYZ_SHA), EMPTY_DECISIONS, "xyz", 1},
+		{"a manifest with other spaces", fmt.tprintf(MANIFEST, 1, ABC_SHA), EMPTY_DECISIONS, "abc", 1},
+	}) {
+		make_zip(t, PATH, {{path = "project.json", data = k.manifest}, {path = "decisions.json", data = k.decisions}, {path = "binary/fw.hex", data = k.binary}})
+		e := write_refused(t, PATH, c, &seen, .Changed_On_Disk)
+		testing.expectf(t, e.revision == k.revision && e.seen_revision == 1, "%s: %s", k.what, error_text(e))
+		// Also if the file has what we want by chance: the caller does not know this file.
+		write_refused(t, PATH, mine, &seen, .Changed_On_Disk)
+	}
+	e := project.Error{kind = .Changed_On_Disk, revision = 9, seen_revision = 7}
+	testing.expect_value(t, error_text(e), "changed by another program since it was last read or saved here (revision 9 now, 7 before)")
+
+	// The caller knows of no file. (The one that is gone is in container_write_errors.)
+	none: project.Seen
+	write_refused(t, PATH, c, &none, .Exists)
+}
+
+@(test)
+project_file_reports_a_held_file :: proc(t: ^testing.T) {
+	PATH :: "build/project_held.holodec"
+	defer os.remove(PATH)
+	delete(small_project(t, PATH))
+	c, seen, err := project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	changed := c
+	changed.device = "atmega8"
+
+	holder: zip.Reader
+	testing.expect_value(t, zip.open(&holder, PATH), nil)
+	start := time.tick_now()
+	err = write_refused(t, PATH, changed, &seen, .Locked)
+	testing.expect(t, time.tick_since(start) >= SHORT_WAIT, "write has not waited")
+	testing.expect_value(t, err.cause, archive.Error(archive.General_Error.Busy))
+	testing.expect_value(t, error_text(err), "another program is using the file: Busy")
+	zip.close(&holder)
+	write_works(t, PATH, &changed, &seen, 2)
+
+	// A writer locks readers out as well.
+	writer: zip.Writer
+	testing.expect_value(t, zip.update(&writer, PATH), nil)
+	read_fails(t, PATH, .Locked)
+	zip.close(&writer)
+}
+
+// Another writer that is between closing its files and the rename has only this lock.
+@(test)
+project_file_waits_for_the_lock_of_another_writer :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		PATH :: "build/project_lock.holodec"
+		LOCK :: PATH + project.LOCK_SUFFIX
+		os.remove(PATH)
+		defer os.remove(PATH)
+		hold :: proc(t: ^testing.T, loc := #caller_location) -> win32.HANDLE {
+			h := win32.CreateFileW(LOCK, win32.GENERIC_WRITE, 0, nil, win32.OPEN_ALWAYS, win32.FILE_FLAG_DELETE_ON_CLOSE, nil)
+			testing.expect(t, h != win32.INVALID_HANDLE_VALUE, "cannot take the lock", loc = loc)
+			return h
+		}
+		c := small_contents()
+		seen: project.Seen
+		defer project.seen_destroy(&seen)
+
+		h := hold(t)
+		start := time.tick_now()
+		err := project.write(PATH, &c, &seen, wait = SHORT_WAIT)
+		testing.expectf(t, err.kind == .Locked, "a new file: %s", error_text(err))
+		testing.expect(t, time.tick_since(start) >= SHORT_WAIT, "write has not waited")
+		err = project.write("build/../" + PATH + ".", &c, &seen, wait = 0) // the same file for Windows
+		testing.expectf(t, err.kind == .Locked, "another way to write the path: %s", error_text(err))
+		testing.expect(t, !os.exists(PATH) && !os.exists(PATH + archive.TEMP_SUFFIX), "a file was written without the lock")
+		win32.CloseHandle(h)
+		// One that is left after a power failure is no obstacle.
+		testing.expect_value(t, os.write_entire_file(LOCK, ""), nil)
+		write_works(t, PATH, &c, &seen, 1)
+
+		h = hold(t)
+		before := file_bytes(t, PATH)
+		changed := c
+		changed.device = "atmega8"
+		err = project.write(PATH, &changed, &seen, wait = SHORT_WAIT)
+		testing.expectf(t, err.kind == .Locked, "an old file: %s", error_text(err))
+		testing.expect(t, bytes.equal(before, file_bytes(t, PATH)) && changed.revision == 1, "saved without the lock")
+		testing.expect(t, !os.exists(PATH + archive.TEMP_SUFFIX) && !os.exists(PATH + archive.JOURNAL_SUFFIX), "something is left")
+		read_c, read_seen, read_err := project.read(PATH) // a reader needs no lock of ours
+		testing.expectf(t, read_err.kind == .None, "%s", error_text(read_err))
+		project.contents_destroy(&read_c)
+		project.seen_destroy(&read_seen)
+		win32.CloseHandle(h)
+		write_works(t, PATH, &changed, &seen, 2)
+
+		// A folder of that name gives "access denied", like a folder that may not be written to.
+		testing.expect_value(t, os.make_directory(LOCK), nil)
+		defer os.remove(LOCK)
+		changed.device = "atmega328p"
+		start = time.tick_now()
+		err = project.write(PATH, &changed, &seen, wait = SHORT_WAIT)
+		testing.expect_value(t, error_text(err), "cannot write file: Permission_Denied")
+		testing.expect(t, time.tick_since(start) >= SHORT_WAIT, "write has not waited")
+	}
+}
+
+when ODIN_OS == .Windows {
+	// Looks whether the lock is held whenever it is asked for memory or gets some back. write uses the
+	// caller's allocator only while it has the lock: before the commit, and right after it for the old
+	// `seen`.
+	@(private = "file")
+	Watcher :: struct {
+		backing:       mem.Allocator,
+		lock:          string,
+		path:          string,
+		held, free:    int,
+		before, after: int, // of the rename: with and without a temporary file
+	}
+
+	@(private = "file")
+	watcher_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		w := (^Watcher)(data)
+		SHARE_ALL :: win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE | win32.FILE_SHARE_DELETE
+		buf: [256]u16
+		h := win32.CreateFileW(win32.utf8_to_wstring(buf[:], w.lock), win32.GENERIC_READ, SHARE_ALL, nil, win32.OPEN_EXISTING, 0, nil)
+		if h == win32.INVALID_HANDLE_VALUE && win32.GetLastError() == win32.ERROR_SHARING_VIOLATION do w.held += 1
+		else do w.free += 1
+		if h != win32.INVALID_HANDLE_VALUE do win32.CloseHandle(h)
+		if os.exists(w.path) do w.before += 1
+		else do w.after += 1
+		return w.backing.procedure(w.backing.data, mode, size, alignment, old, old_size, loc)
+	}
+}
+
+// No other writer may come in before the rename is done.
+@(test)
+project_file_holds_the_lock_until_after_the_rename :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		PATH :: "build/project_watch.holodec"
+		os.remove(PATH)
+		defer os.remove(PATH)
+		c := small_contents()
+		seen: project.Seen
+		defer project.seen_destroy(&seen)
+		w := Watcher{backing = context.allocator, lock = PATH + project.LOCK_SUFFIX, path = PATH + archive.TEMP_SUFFIX}
+		for device in ([?]string{"", "atmega8"}) { // a new file, then an old one
+			c.device = device
+			err := project.write(PATH, &c, &seen, mem.Allocator{watcher_proc, &w})
+			testing.expectf(t, err.kind == .None, "%s", error_text(err))
+		}
+		testing.expectf(t, w.free == 0 && w.held > 0, "the lock was free %d times, held %d times", w.free, w.held)
+		testing.expectf(t, w.before > 0 && w.after > 0, "looked %d times before the rename and %d times after, so this tests too little", w.before, w.after)
+	}
+}
+
+when ODIN_OS == .Windows {
+	// Makes a file at `path` that is deleted, but stays there until the handle is closed. Meanwhile
+	// Windows says "access denied" to everybody.
+	@(private = "file")
+	delete_pending :: proc(path: string) -> win32.HANDLE {
+		SHARE_ALL :: win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE | win32.FILE_SHARE_DELETE
+		buf: [256]u16
+		wide := win32.utf8_to_wstring(buf[:], path)
+		h := win32.CreateFileW(wide, win32.GENERIC_READ, SHARE_ALL, nil, win32.OPEN_ALWAYS, win32.FILE_ATTRIBUTE_NORMAL, nil)
+		win32.CloseHandle(win32.CreateFileW(wide, win32.DELETE, SHARE_ALL, nil, win32.OPEN_EXISTING, win32.FILE_FLAG_DELETE_ON_CLOSE, nil))
+		return h
+	}
+
+	// Calls delete_pending when it is first asked for memory: write has looked for a file by then, and
+	// the rename comes next.
+	@(private = "file")
+	Denier :: struct {
+		backing: mem.Allocator,
+		path:    string,
+		handle:  win32.HANDLE,
+	}
+
+	@(private = "file")
+	denier_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		d := (^Denier)(data)
+		if mode != .Free && d.handle == nil do d.handle = delete_pending(d.path)
+		return d.backing.procedure(d.backing.data, mode, size, alignment, old, old_size, loc)
+	}
+}
+
+// On Windows "access denied" is no answer yet.
+@(test)
+project_file_tries_again_when_denied :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		PATH :: "build/project_denied.holodec"
+		os.remove(PATH)
+		defer os.remove(PATH)
+		c := small_contents()
+		none: project.Seen
+
+		// Refused by the rename.
+		denier := Denier{backing = context.allocator, path = PATH}
+		start := time.tick_now()
+		err := project.write(PATH, &c, &none, mem.Allocator{denier_proc, &denier}, wait = SHORT_WAIT)
+		testing.expect(t, denier.handle != nil, "the file was not made, so this tests nothing")
+		testing.expectf(t, err.kind == .Locked, "%s", error_text(err))
+		testing.expect(t, time.tick_since(start) >= SHORT_WAIT, "write has not waited after the rename")
+		win32.CloseHandle(denier.handle)
+		testing.expect(t, !os.exists(PATH), "the file is not gone, so this tests nothing")
+		expect_clean(t, PATH)
+
+		// Refused when it looks at the file that it saves over.
+		delete(small_project(t, PATH))
+		seen: project.Seen
+		c, seen, err = project.read(PATH)
+		defer project.contents_destroy(&c)
+		defer project.seen_destroy(&seen)
+		testing.expectf(t, err.kind == .None, "%s", error_text(err))
+		changed := c
+		changed.device = "atmega8"
+		h := delete_pending(PATH)
+		start = time.tick_now()
+		err = project.write(PATH, &changed, &seen, wait = SHORT_WAIT)
+		testing.expect_value(t, error_text(err), "cannot read file: Permission_Denied")
+		testing.expect(t, time.tick_since(start) >= SHORT_WAIT, "write has not waited for the file")
+		win32.CloseHandle(h)
+		err = project.write(PATH, &changed, &seen, wait = SHORT_WAIT)
+		testing.expectf(t, err.kind == .Changed_On_Disk && err.revision == 0, "%s", error_text(err))
+		expect_clean(t, PATH)
+	}
+}
+
+@(test)
+project_file_unchanged_writes_nothing :: proc(t: ^testing.T) {
+	PATH :: "build/project_unchanged.holodec"
+	defer os.remove(PATH)
+	// Formatted by hand, and with a cache. That is no reason to write either.
+	make_zip(t, PATH, {
+		{path = "project.json", data = GOOD_MANIFEST},
+		{path = "decisions.json", data = EMPTY_DECISIONS},
+		{path = "binary/fw.hex", data = "abc"},
+		{path = "cache/x", data = "x"},
+	})
+	before := file_bytes(t, PATH)
+	c, seen, err := project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	write_works(t, PATH, &c, &seen, 7)
+	testing.expect(t, bytes.equal(before, file_bytes(t, PATH)), "the file has changed")
+	testing.expect_value(t, string(seen.manifest), GOOD_MANIFEST)
+}
+
+@(test)
+project_file_keeps_unknown_members :: proc(t: ^testing.T) {
+	PATH :: "build/project_unknown.holodec"
+	defer os.remove(PATH)
+	long := strings.repeat("a text that can be packed, ", 20, context.temp_allocator)
+	{
+		zw: zip.Writer
+		testing.expect_value(t, zip.create(&zw, PATH, {no_sync = true, comment = "about this project"}), nil)
+		defer zip.close(&zw)
+		add :: proc(t: ^testing.T, zw: ^zip.Writer, path, data: string, comment := "", method := archive.Method.Unknown, loc := #caller_location) {
+			fi := archive.File_Info{path = path, type = .Regular, size = i64(len(data)), comment = comment}
+			testing.expect_value(t, zip.write_entry(zw, fi, as_bytes(data), {method = method}), nil, loc = loc)
+		}
+		add(t, &zw, "notes.txt", "my notes", comment = "a comment")
+		testing.expect_value(t, zip.write_entry(&zw, archive.File_Info{path = "empty", type = .Directory}), nil)
+		add(t, &zw, "project.json", GOOD_MANIFEST)
+		testing.expect_value(t, zip.write_entry(&zw, archive.File_Info{path = "cache", type = .Directory}), nil)
+		add(t, &zw, "cache/a", "a")
+		add(t, &zw, "decisions.json", EMPTY_DECISIONS)
+		add(t, &zw, "binary/fw.hex", "abc")
+		add(t, &zw, "binary/other.txt", "not named in the manifest")
+		add(t, &zw, "binary/new.hex", "in the way of the binary of the second save")
+		add(t, &zw, "packed.txt", long, method = .XZ)
+		add(t, &zw, "cache/b/c", "c")
+		add(t, &zw, "cache/a", "twice")
+		add(t, &zw, "cached", "not in cache/")
+		testing.expect_value(t, zip.commit(&zw), nil)
+	}
+
+	c, seen, err := project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	changed := c
+	changed.decisions = as_bytes(`{"holodec_project": 1, "facts": [], "suppressed": [], "disabled_sources": ["heuristic"]}`)
+	write_works(t, PATH, &changed, &seen, 8)
+	changed.binary_name = "new.hex" // the same bytes, but the old member goes, and the one in the way
+	write_works(t, PATH, &changed, &seen, 9)
+
+	r: zip.Reader
+	testing.expect_value(t, zip.open(&r, PATH), nil)
+	defer zip.close(&r)
+	testing.expect_value(t, zip.info(&r).comment, "about this project")
+	names := make([dynamic]string, context.temp_allocator)
+	it := zip.iterator_create(&r)
+	defer zip.iterator_destroy(&it)
+	for fi in zip.iterate(&it) {
+		append(&names, strings.clone(fi.path, context.temp_allocator))
+		want: string
+		switch fi.path {
+		case "notes.txt":
+			want = "my notes"
+			testing.expect_value(t, fi.comment, "a comment")
+		case "packed.txt":
+			want = long
+			testing.expect_value(t, fi.method, archive.Method.XZ)
+		case "empty":
+			testing.expect_value(t, fi.type, archive.Entry_Type.Directory)
+			continue
+		case "binary/other.txt":
+			want = "not named in the manifest"
+		case "cached":
+			want = "not in cache/"
+		case:
+			continue
+		}
+		sb := strings.builder_make(context.temp_allocator)
+		testing.expect_value(t, zip.extract(&r, fi.handle, strings.to_writer(&sb)), nil)
+		testing.expect_value(t, strings.to_string(sb), want)
+	}
+	slice.sort(names[:])
+	want := []string{"binary/new.hex", "binary/other.txt", "cached", "decisions.json", "empty", "notes.txt", "packed.txt", "project.json"}
+	testing.expectf(t, slice.equal(names[:], want), "members %q", names[:])
+}
+
+@(test)
+project_file_overwrite_raises_the_revision :: proc(t: ^testing.T) {
+	PATH :: "build/project_overwrite.holodec"
+	defer os.remove(PATH)
+	members := [?]Zip_Member{
+		{path = "project.json", data = GOOD_MANIFEST},
+		{path = "decisions.json", data = "theirs"},
+		{path = "binary/fw.hex", data = "abc"},
+	}
+	make_zip(t, PATH, members[:])
+	c := small_contents()
+	seen: project.Seen // knows of no file
+	defer project.seen_destroy(&seen)
+	c.revision = 3
+	write_works(t, PATH, &c, &seen, 8, overwrite = true)
+
+	// The file was put back to an older one. The caller's revision counts.
+	make_zip(t, PATH, members[:])
+	c.revision = 20
+	write_refused(t, PATH, c, &seen, .Changed_On_Disk)
+	write_works(t, PATH, &c, &seen, 21, overwrite = true)
+
+	// It has what we want already: nothing to write, but the caller gets to know the file.
+	project.seen_destroy(&seen)
+	c.revision = 3
+	write_works(t, PATH, &c, &seen, 21, overwrite = true)
+
+	// The file is gone: made again, above the revision that was seen.
+	testing.expect_value(t, os.remove(PATH), nil)
+	gone := project.write(PATH, &c, &seen)
+	testing.expectf(t, gone.kind == .Changed_On_Disk && gone.revision == 0 && gone.seen_revision == 21, "%s", error_text(gone))
+	testing.expect(t, !os.exists(PATH), "made again without overwrite")
+	c.revision = 3
+	write_works(t, PATH, &c, &seen, 22, overwrite = true)
+	gone = project.write("build/no_such_folder/a.holodec", &c, &seen, overwrite = true)
+	testing.expectf(t, gone.kind == .Write_Failed && c.revision == 22, "%s", error_text(gone)) // the folder is gone, too
+
+	c.revision, c.device = project.REVISION_MAX, "atmega8"
+	err := write_refused(t, PATH, c, &seen, .Bad_Value, overwrite = true)
+	testing.expect_value(t, err.field, "revision")
+}
+
+@(test)
+project_file_does_not_write_over_a_damaged_file :: proc(t: ^testing.T) {
+	PATH :: "build/project_damaged.holodec"
+	defer os.remove(PATH)
+	good := small_project(t, PATH)
+	defer delete(good)
+	c, seen, err := project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	changed := c
+	changed.device = "atmega8"
+
+	for overwrite in ([?]bool{false, true}) {
+		for n in ([?]int{0, 4, len(good) / 2, len(good) - 1}) {
+			testing.expect_value(t, os.write_entire_file(PATH, good[:n]), nil)
+			write_refused(t, PATH, changed, &seen, .Not_A_Project, overwrite)
+		}
+		make_zip(t, PATH, {{path = "project.json", data = GOOD_MANIFEST}, {path = "decisions.json", data = EMPTY_DECISIONS}, {path = "binary/fw.hex", data = "abd"}})
+		write_refused(t, PATH, changed, &seen, .Wrong_Hash, overwrite)
+	}
+	err = project.write("build", &changed, &seen, overwrite = true)
+	testing.expectf(t, err.kind == .Is_Folder, "a folder: %s", error_text(err))
+}
+
+// What a killed process leaves: new members behind the old file, and a journal that says so.
+@(test)
+project_file_recovers_after_a_killed_save :: proc(t: ^testing.T) {
+	PATH :: "build/project_killed.holodec"
+	defer os.remove(PATH)
+	good := small_project(t, PATH)
+	defer delete(good)
+	{
+		arena: virtual.Arena
+		defer virtual.arena_destroy(&arena)
+		context.allocator = virtual.arena_allocator(&arena) // the package takes one map from here
+		zw: zip.Writer
+		testing.expect_value(t, zip.update(&zw, PATH), nil)
+		testing.expect_value(t, zip.write_entry(&zw, "cache/x", as_bytes("half")), nil)
+		os.close(zw.disk.target)
+	}
+	testing.expect(t, os.exists(PATH + archive.JOURNAL_SUFFIX), "no journal, so this tests nothing")
+	testing.expect_value(t, os.write_entire_file(PATH + archive.TEMP_SUFFIX, "half"), nil)
+	// A file of the largest size with a new binary behind it. Extending it writes nothing.
+	f, os_err := os.open(PATH, {.Read, .Write})
+	testing.expect_value(t, os_err, nil)
+	testing.expect_value(t, os.truncate(f, project.FILE_MAX + 1), nil)
+	os.close(f)
+
+	c, seen, err := project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	testing.expect_value(t, string(c.binary), "abc")
+	changed := c
+	changed.device = "atmega8"
+	write_works(t, PATH, &changed, &seen, 2) // checks that neither file is left
+}
+
+// A save must not make a file that read refuses.
+@(test)
+project_file_limits_when_saving :: proc(t: ^testing.T) {
+	PATH :: "build/project_limits.holodec"
+	os.remove(PATH)
+	defer os.remove(PATH)
+	members := make([]Zip_Member, project.MEMBERS_MAX, context.temp_allocator)
+	for &m in members do m.path = "notes.txt"
+	members[0] = {path = "project.json", data = GOOD_MANIFEST}
+	members[1] = {path = "decisions.json", data = EMPTY_DECISIONS}
+	members[2] = {path = "binary/fw.hex", data = "abc"}
+	make_zip(t, PATH, members)
+	c, seen, err := project.read(PATH)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	changed := c
+	changed.binary_name, changed.decisions = "new.hex", as_bytes("other")
+	write_works(t, PATH, &changed, &seen, 8)
+	project.contents_destroy(&c)
+	project.seen_destroy(&seen)
+
+	noise: [8000]byte
+	x := u32(1)
+	for &b in noise {
+		x = x * 1664525 + 1013904223
+		b = u8(x >> 24)
+	}
+	members[3] = {path = "cache/x", data = string(noise[:3000])}
+
+	// Just below the limit, with a lot in front of the first member, which the package keeps.
+	{
+		f, os_err := os.create(PATH)
+		testing.expect_value(t, os_err, nil)
+		defer os.close(f)
+		when ODIN_OS == .Windows {
+			// Sparse, as it is on Linux anyway. Else 256 MiB go to the disk, which takes seconds.
+			returned: win32.DWORD
+			FSCTL_SET_SPARSE :: 0x900C4
+			win32.DeviceIoControl(win32.HANDLE(os.fd(f)), FSCTL_SET_SPARSE, nil, 0, nil, 0, &returned, nil)
+		}
+		_, os_err = os.seek(f, project.FILE_MAX - 5000, .Start)
+		testing.expect_value(t, os_err, nil)
+		zw: zip.Writer
+		testing.expect_value(t, zip.create(&zw, os.to_stream(f)), nil)
+		defer zip.close(&zw)
+		for m in members[:4] do testing.expect_value(t, zip.write_entry(&zw, m.path, as_bytes(m.data)), nil)
+		testing.expect_value(t, zip.commit(&zw), nil)
+	}
+	c, seen, err = project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	changed = c
+	// This fits, as cache/x goes. To write 256 MiB takes too long, so let it fail right after the check.
+	changed.binary = noise[:3000]
+	ration := Rationed{context.allocator, 0}
+	err = project.write(PATH, &changed, &seen, mem.Allocator{rationed_proc, &ration}, wait = SHORT_WAIT)
+	testing.expectf(t, err.kind == .Write_Failed && err.cause == archive.Error(mem.Allocator_Error.Out_Of_Memory), "%s", error_text(err))
+	changed.binary = noise[:]
+	err = project.write(PATH, &changed, &seen, wait = SHORT_WAIT)
+	testing.expectf(t, err.kind == .Too_Large && err.member == .None && err.limit == project.FILE_MAX, "%s", error_text(err))
+	project.contents_destroy(&c)
+	project.seen_destroy(&seen)
+	c, seen, err = project.read(PATH)
+	testing.expectf(t, err.kind == .None && string(c.binary) == "abc" && c.revision == 7, "the old project is gone: %s", error_text(err))
+	expect_clean(t, PATH)
+}
+// --- long paths -------------------------------------------------------------------------
+
+// A relative path of a file in `folder` that has `length` characters when it is made absolute. (Or a
+// few more, if the current folder is a very long one.)
+long_path :: proc(folder: string, length: int, ending: string) -> string {
+	cwd, _ := os.get_working_directory(context.temp_allocator)
+	missing := length - len(cwd) - len(folder) - len(ending) - 2 // two separators
+	return fmt.tprintf("%s/%s%s", folder, strings.repeat("n", max(missing, 1), context.temp_allocator), ending)
+}
+
+// Windows has a limit of 260 with the zero at the end, for the file and those that a save puts beside
+// it. The package has none, so a check that does not find the file must not lead to a new one.
+@(test)
+project_file_with_a_long_relative_path :: proc(t: ^testing.T) {
+	FOLDER :: "build/project_long_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	os.remove_all(project.full_path(FOLDER))
+	testing.expect_value(t, os.make_directory(FOLDER), nil)
+	defer os.remove_all(project.full_path(FOLDER))
+	for length in ([?]int{252, 259, 260, 270}) {
+		path := long_path(FOLDER, length, ".holodec")
+		full := project.full_path(path) // for what the test itself does
+		if length == 260 { // a new one
+			c := small_contents()
+			seen: project.Seen
+			defer project.seen_destroy(&seen)
+			err := project.write(path, &c, &seen, wait = SHORT_WAIT)
+			testing.expectf(t, err.kind == .None, "%d: new: %s", length, error_text(err))
+		} else {
+			make_project(t, path, small_contents())
+		}
+		before := file_bytes(t, full)
+
+		c := small_contents()
+		c.device = "atmega8"
+		none: project.Seen
+		defer project.seen_destroy(&none)
+		err := project.write(path, &c, &none, wait = SHORT_WAIT)
+		testing.expectf(t, err.kind == .Exists, "%d: the caller knows of no file: %s", length, error_text(err))
+		testing.expectf(t, bytes.equal(before, file_bytes(t, full)), "%d: the project was replaced", length)
+
+		got, seen, read_err := project.read(path)
+		defer project.contents_destroy(&got)
+		defer project.seen_destroy(&seen)
+		testing.expectf(t, read_err.kind == .None && got.revision == 1, "%d: read: %s", length, error_text(read_err))
+		err = project.write(path, &c, &seen, wait = SHORT_WAIT)
+		testing.expectf(t, err.kind == .None && c.revision == 2, "%d: update: %s", length, error_text(err))
+		expect_clean(t, full)
+	}
+}
+
+// --- several writers --------------------------------------------------------------------
+
+@(private = "file")
+SAVERS :: 4
+@(private = "file")
+SAVES_EACH :: 3 // two that meet, see saver_run, and one that does not
+
+// Each thread has its own. `failure` is what must not happen, .None if all went well.
+@(private = "file")
+Saver :: struct {
+	path:    string,
+	arrived: ^int, // atomic, of all threads together, see saver_meet
+	meets:   int,
+	id:      int,
+	saved:   int,
+	refused: int,
+	failure: project.Error,
+}
+
+// Waits until all threads are here, but not for ever: one of them may have failed.
+@(private = "file")
+saver_meet :: proc(s: ^Saver) {
+	s.meets += 1
+	sync.atomic_add(s.arrived, 1)
+	start := time.tick_now()
+	for sync.atomic_load(s.arrived) < s.meets * SAVERS && time.tick_since(start) < 5 * time.Second {
+		time.sleep(100 * time.Microsecond)
+	}
+}
+
+// Adds its lines to the decisions one by one, and starts over with what the file has then whenever a
+// save is refused. A line that is there already is not added again.
+@(private = "file")
+saver_run :: proc(s: ^Saver) {
+	// The allocators of a test are for its own thread only.
+	context.allocator = runtime.heap_allocator()
+	start := time.tick_now()
+	for s.saved < SAVES_EACH {
+		// A refused save means that another one has worked, so there are not many. How often a read finds
+		// the file locked says nothing.
+		if s.refused > 200 || time.tick_since(start) > 40 * time.Second do return
+		// For the first line and the second, all threads know the same state before any of them writes:
+		// first no file, then one with four lines. Only one of them can be right, every time.
+		together := s.meets == 2 * s.saved && s.saved < 2
+		if together do saver_meet(s)
+		c, seen, err := project.read(s.path)
+		defer project.contents_destroy(&c)
+		defer project.seen_destroy(&seen)
+		if together do saver_meet(s)
+		#partial switch err.kind {
+		case .None:
+		case .Not_Found:
+			c = {binary_name = strings.clone("fw.hex"), binary = slice.clone(as_bytes("abc"))}
+		case .Locked, .Read_Failed: // Read_Failed: on Windows during a rename
+			time.sleep(5 * time.Millisecond)
+			continue
+		case:
+			s.failure = err
+			return
+		}
+		buf: [16]byte
+		line := fmt.bprintf(buf[:], "<%d.%d>", s.id, s.saved)
+		if strings.contains(string(c.decisions), line) {
+			s.saved += 1
+			continue
+		}
+		mine := c
+		mine.decisions = transmute([]byte)strings.concatenate({string(c.decisions), line})
+		defer delete(mine.decisions)
+		err = project.write(s.path, &mine, &seen)
+		#partial switch err.kind {
+		case .None:
+			s.saved += 1
+		case .Changed_On_Disk, .Exists, .Locked:
+			s.refused += 1
+		case:
+			s.failure = err
+			return
+		}
+	}
+}
+
+@(test)
+project_file_concurrent_saves_lose_nothing :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	PATH :: "build/project_concurrent.holodec"
+	os.remove(PATH)
+	defer os.remove(PATH)
+	savers: [SAVERS]Saver
+	arrived: int
+	threads: [SAVERS]^thread.Thread
+	for &s, i in savers {
+		s = {path = PATH, arrived = &arrived, id = i}
+		threads[i] = thread.create_and_start_with_poly_data(&s, saver_run)
+	}
+	for th in threads do thread.join(th)
+	for th in threads do thread.destroy(th)
+
+	c, seen, err := project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+	for s in savers {
+		testing.expectf(t, s.failure.kind == .None, "thread %d: %s", s.id, error_text(s.failure))
+		testing.expectf(t, s.saved == SAVES_EACH, "thread %d has given up after %d saves, %d were refused", s.id, s.saved, s.refused)
+		for k in 0 ..< SAVES_EACH {
+			line := fmt.tprintf("<%d.%d>", s.id, k)
+			testing.expectf(t, strings.count(string(c.decisions), line) == 1, "%s is there %d times", line, strings.count(string(c.decisions), line))
+		}
+	}
+	testing.expect_value(t, c.revision, SAVERS * SAVES_EACH)
+	expect_clean(t, PATH)
 }

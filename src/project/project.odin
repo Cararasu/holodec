@@ -3,14 +3,14 @@
 //	project.json      the manifest: version, revision, binary, device, options (manifest.odin)
 //	decisions.json    facts, suppressions, disabled sources (facts/project.odin)
 //	binary/fw.hex     the binary, byte for byte
-//	cache/...         reserved: data that can be computed again
-//	anything else     not ours, ignored
+//	cache/...         reserved: data that can be computed again; dropped when something has changed
+//	anything else     not ours; ignored, and kept by a save
 //
 // This package knows the container only. The decisions are bytes to it, and device, overrides and
 // options are strings that the caller checks. It imports no other package of holodec.
 //
-// Every proc uses `allocator` for what it returns and an arena of its own for the rest, so nothing
-// is left in the caller's context.temp_allocator.
+// Every proc but full_path uses `allocator` for what it returns and an arena of its own for the rest,
+// so nothing is left in the caller's context.temp_allocator.
 package project
 
 import "base:runtime"
@@ -23,10 +23,15 @@ import "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 MANIFEST_PATH  :: "project.json"
 DECISIONS_PATH :: "decisions.json"
 BINARY_DIR     :: "binary/"
+CACHE_DIR      :: "cache/"
+
+// `path` + LOCK_SUFFIX exists during a save on Windows, see save_lock_windows.odin.
+LOCK_SUFFIX :: "-lock"
 
 // Limits in bytes. Reading checks them before it unpacks or allocates, and writing refuses what
 // reading would refuse.
@@ -39,9 +44,25 @@ DECODER_MAX   :: 64 * mem.Megabyte // working memory for unpacking one member
 // Members of any kind in one project, also those that are not ours: each is looked at several times.
 MEMBERS_MAX :: 4096
 
+// How long write tries again if another program uses the file.
+WAIT_MAX :: 1 * time.Second
+
+// Between two tries. It varies, so that several writers do not meet again and again.
+@(private = "file")
+RETRY_DELAY_MIN :: 5 * time.Millisecond
+@(private = "file")
+RETRY_DELAY_MAX :: 15 * time.Millisecond
+
+// At most what a save puts behind the old file before the commit, with room for the headers.
+@(private = "file")
+APPENDED_MAX :: MANIFEST_MAX + DECISIONS_MAX + BINARY_MAX + 1 * mem.Megabyte
+
 // For every zip.open, create and update of a project.
 @(private)
 ZIP_OPTIONS :: compress.Options{max_memory = DECODER_MAX}
+
+@(private = "file")
+WRITER_OPTIONS :: zip.Writer_Options{deterministic = true, options = ZIP_OPTIONS}
 
 // What a project holds. What read returns is owned by the caller, see contents_destroy; write only
 // reads the strings and slices and keeps none of them.
@@ -83,23 +104,16 @@ seen_destroy :: proc(s: ^Seen, allocator := context.allocator) {
 }
 
 // Reads and checks a project. The file is open, and locked against writers, only during the call. On
-// an error there is nothing to free.
+// an error there is nothing to free. It does not wait for another program: the error is .Locked then.
 read :: proc(path: string, allocator := context.allocator) -> (c: Contents, seen: Seen, err: Error) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
 
-	// Opening reads the directory of the zip, which can be nearly as large as the file. The type is
-	// checked because Linux opens a directory like a file, and waits for the other end of a pipe.
-	info, stat_err := os.stat(path, context.temp_allocator)
-	if stat_err != nil do return {}, {}, open_error(stat_err)
-	if info.type != .Regular {
-		return {}, {}, {kind = .Read_Failed, cause = archive.General_Error.Unsupported_Entry}
-	}
-	if info.size > FILE_MAX do return {}, {}, {kind = .Too_Large, limit = FILE_MAX}
-
+	full := full_path(path)
+	if err = check_file(full); err.kind != .None do return
 	r: zip.Reader
-	if open_err := zip.open(&r, path, ZIP_OPTIONS, context.temp_allocator); open_err != nil {
+	if open_err := zip.open(&r, full, ZIP_OPTIONS, context.temp_allocator); open_err != nil {
 		return {}, {}, open_error(open_err)
 	}
 	defer zip.close(&r)
@@ -120,93 +134,375 @@ read_archive :: proc(r: ^zip.Reader, allocator := context.allocator) -> (c: Cont
 	return c, seen, {}
 }
 
-// Writes a new project with revision 1, and sets c.revision, c.sha256 and `seen` to what the file
-// holds then. The same contents give the same bytes. On an error there is no new project at `path`,
-// and `c` and `seen` are unchanged.
+// Saves `c` to `path` and sets c.revision, c.sha256 and `seen` to what the file holds then. The same
+// contents on top of the same file give the same bytes. On an error the file, `c` and `seen` are
+// unchanged by this call.
 //
-// For now it only creates files: if there is anything at `path`, also a directory or a file that
-// somebody holds, or `seen` says that there was a file, the error is .Exists. If another holodec is
-// creating the same file right now, it is .Write_Failed with the cause Busy.
+// `seen` says what the caller knows of the file:
+//   - no file: a new one with revision 1 is made. If there is anything at `path`: .Exists.
+//   - a file: it must still hold the same manifest and decisions, byte for byte, else the error is
+//     .Changed_On_Disk, also if the file is gone. If it holds the contents of `c` already, nothing is
+//     written. Else the revision goes up by one, cache/ is dropped, and members that are not ours are
+//     kept.
 //
-// The file is written as `path` + archive.TEMP_SUFFIX and renamed. That name is ours: a file that is
-// there is written over.
-write :: proc(path: string, c: ^Contents, seen: ^Seen, allocator := context.allocator) -> (err: Error) {
+// `overwrite` saves whatever `seen` says, with a revision above that of the file, that of `seen` and
+// c.revision. If the file holds the contents of `c` already, it is not written then either, and
+// c.revision becomes its revision, which can be a lower one. A file that is there must still be a
+// project that can be read. One that is gone is made again from `c`, so without what others have put
+// into it.
+//
+// If another program uses the file, write tries again for up to `wait` in all, then the error is
+// .Locked. The time for the tries themselves (15 to 30 ms for a small project) comes on top. On Windows
+// "access denied" can mean the same, so a file or folder that may not be written to also takes `wait`,
+// until its .Write_Failed.
+//
+// These names are ours. They exist during a save, and what is there is written over or removed:
+//   - `path` + archive.TEMP_SUFFIX: the new file, before it is renamed
+//   - `path` + archive.JOURNAL_SUFFIX: how to get back to the old state after a killed save
+//   - `path` + LOCK_SUFFIX: on Windows only, keeps other writers out
+write :: proc(path: string, c: ^Contents, seen: ^Seen, allocator := context.allocator, overwrite := false, wait := WAIT_MAX) -> (err: Error) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
-	// Asked again before the commit. Here it saves the work, and zip.create would report a directory
-	// or a file that somebody holds in other ways.
-	if seen.exists || os.exists(path) do return {kind = .Exists}
+
+	s := Save{path = full_path(path), c = c, seen = seen, allocator = allocator, overwrite = overwrite}
+	defer seen_destroy(&s.written, allocator)
+	// Only here is this check about saving work and a clear error: zip.create would report a directory
+	// or a file that somebody holds in other ways. What counts is the one in save_new.
+	exists := os.exists(s.path)
+	if exists && !seen.exists && !overwrite do return {kind = .Exists}
+	s.replace = exists || seen.exists && !overwrite
 
 	if len(c.decisions) > DECISIONS_MAX do return {kind = .Too_Large, member = .Decisions, limit = DECISIONS_MAX}
 	if len(c.binary) > BINARY_MAX do return {kind = .Too_Large, member = .Binary, limit = BINARY_MAX}
-	m := Manifest{
-		revision    = 1,
-		binary_name = c.binary_name,
-		sha256      = sha256_of(c.binary),
-		device      = c.device,
-		overrides   = c.overrides,
-		options     = c.options,
+	s.sha256 = sha256_of(c.binary)
+	// Refuses bad contents before any file is touched.
+	if _, err = make_manifest(&s, 1); err.kind != .None do return
+
+	start := time.tick_now()
+	locked: Error
+	for {
+		retry: bool
+		if retry, err = try_save(&s); !retry do return err
+		// Once somebody was seen to use the file, a "denied" at the end is about that as well.
+		if err.kind == .Locked do locked = err
+		if !pause(start, wait) do return locked.kind != .None ? locked : err
 	}
-	manifest: []byte
-	if manifest, err = manifest_to_json(&m); err.kind != .None do return
+}
 
-	zw: zip.Writer
-	options := zip.Writer_Options{deterministic = true, options = ZIP_OPTIONS}
-	if zip_err := zip.create(&zw, path, options, context.temp_allocator); zip_err != nil {
-		return {kind = .Write_Failed, cause = zip_err}
+// The path to use for a file instead of `path`, which stays the one to show to the user. On Windows
+// core:os and core:archive do not take the same long paths: a relative one of 260 characters and more
+// (counted from the root) is written by the package, but os.exists and os.stat do not see it. So this
+// makes it absolute, with the prefix that lifts the limit if it is long, and both take that. It also
+// drops dots and spaces at the end, as Windows does. Elsewhere, and on an error, it is `path` itself.
+//
+// The result is `path` or in context.temp_allocator.
+full_path :: proc(path: string) -> string {
+	when ODIN_OS == .Windows {
+		if path == "" do return path // would be the current folder
+		full, err := os.get_absolute_path(path, context.temp_allocator)
+		if err != nil do return path
+		// 248 is the limit of core:os and core:archive. There must be room for our suffixes.
+		LONGEST_SUFFIX :: max(len(archive.TEMP_SUFFIX), len(archive.JOURNAL_SUFFIX), len(LOCK_SUFFIX))
+		if len(full) + LONGEST_SUFFIX < 248 do return full
+		if strings.has_prefix(full, `\\?\`) || strings.has_prefix(full, `\\.\`) do return full
+		if strings.has_prefix(full, `\\`) do return strings.concatenate({`\\?\UNC\`, full[2:]}, context.temp_allocator)
+		return strings.concatenate({`\\?\`, full}, context.temp_allocator)
+	} else {
+		return path
 	}
-	defer zip.close(&zw) // without a commit this removes the temporary file
-
-	if err = write_member(&zw, .Manifest, MANIFEST_PATH, manifest); err.kind != .None do return
-	if err = write_member(&zw, .Decisions, DECISIONS_PATH, c.decisions); err.kind != .None do return
-	binary_path := strings.concatenate({BINARY_DIR, c.binary_name}, context.temp_allocator)
-	if err = write_member(&zw, .Binary, binary_path, c.binary); err.kind != .None do return
-
-	// Before the commit, as nothing may fail after it.
-	written := Seen{exists = true}
-	defer if err.kind != .None do seen_destroy(&written, allocator)
-	alloc_err: runtime.Allocator_Error
-	if written.manifest, alloc_err = slice.clone(manifest, allocator); alloc_err != nil {
-		return {kind = .Write_Failed, cause = alloc_err}
-	}
-	if written.decisions, alloc_err = slice.clone(c.decisions, allocator); alloc_err != nil {
-		return {kind = .Write_Failed, cause = alloc_err}
-	}
-
-	// commit replaces a file without a word. We hold the lock on the temporary file since create, so
-	// until now no other holodec could add one. On Linux the lock lasts until after the rename. On
-	// Windows commit closes the temporary file first, and another writer can still come in between, as
-	// a program that ignores the lock can on both.
-	if os.exists(path) do return {kind = .Exists}
-	if zip_err := commit_and_close(&zw, path); zip_err != nil do return {kind = .Write_Failed, cause = zip_err}
-
-	c.revision, c.sha256 = m.revision, m.sha256
-	seen^ = written
-	return {}
 }
 
 // --- private ----------------------------------------------------------------------------
 
-// Commits `zw`, which writes to `path`, and closes it in any case; closing it again does nothing.
-//
-// On Windows commit has to close the temporary file before it renames it, and then forgets it, so
-// after a refused rename it would stay. Another writer may have started since then: it has its
-// temporary file open without sharing, so removing that fails. Only between its own close and rename
-// can we take it away; then its commit fails with Not_Exist and the old file stays.
+// One call of write.
 @(private = "file")
-commit_and_close :: proc(zw: ^zip.Writer, path: string) -> (err: archive.Error) {
-	err = zip.commit(zw)
-	zip.close(zw)
-	when ODIN_OS == .Windows {
-		if err != nil do os.remove(strings.concatenate({path, archive.TEMP_SUFFIX}, context.temp_allocator))
+Save :: struct {
+	path:      string, // see full_path
+	c:         ^Contents,
+	seen:      ^Seen,
+	allocator: runtime.Allocator, // of seen and written
+	overwrite: bool,
+	replace:   bool,     // there is a file to save over
+	sha256:    [32]byte, // of c.binary
+	written:   Seen,     // what this try writes, or has found to be there already
+	revision:  i64,      // the same
+}
+
+// If `retry` is set, `err` is the one to report when the time is up.
+@(private = "file")
+try_save :: proc(s: ^Save) -> (retry: bool, err: Error) {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+
+	lock, lock_err := save_lock(s.path)
+	if lock_err != nil {
+		if !s.overwrite && s.replace && is_not_exist(lock_err) do return false, changed(s, 0) // the folder is gone
+		return refused(lock_err)
 	}
-	return err
+	defer save_unlock(lock) // the last thing: until then the temporary file is ours
+	if s.replace do return save_over(s)
+	return save_new(s)
+}
+
+// One try to create the file.
+@(private = "file")
+save_new :: proc(s: ^Save) -> (retry: bool, err: Error) {
+	zw: zip.Writer
+	if zip_err := zip.create(&zw, s.path, WRITER_OPTIONS, context.temp_allocator); zip_err != nil do return refused(zip_err)
+	defer zip.close(&zw) // without a commit this removes the temporary file
+
+	revision := i64(1)
+	if s.overwrite do revision = revision_known(s) + 1 // the file may have been there before
+	manifest: []byte
+	if manifest, err = make_manifest(s, revision); err.kind != .None do return
+	if err = write_member(&zw, .Manifest, MANIFEST_PATH, manifest); err.kind != .None do return
+	if err = write_member(&zw, .Decisions, DECISIONS_PATH, s.c.decisions); err.kind != .None do return
+	if err = write_member(&zw, .Binary, binary_path(s.c.binary_name), s.c.binary); err.kind != .None do return
+	if err = remember(s, revision, manifest, s.c.decisions); err.kind != .None do return // nothing may fail after the commit
+
+	// commit replaces a file without a word. We hold a lock since before this look (on Linux the one on
+	// the temporary file), so no other holodec can add one now. A program that ignores the locks can.
+	if os.exists(s.path) {
+		s.replace = s.overwrite
+		return s.overwrite, {kind = .Exists}
+	}
+	return commit_save(s, &zw)
+}
+
+// One try to save over the file that is there. It is locked from before the comparison until after
+// the rename, on Windows by save_lock.
+@(private = "file")
+save_over :: proc(s: ^Save) -> (retry: bool, err: Error) {
+	context.allocator = context.temp_allocator // zip.update does not use the one it is given for all
+
+	if err = check_file(s.path); err.kind != .None {
+		if err.kind == .Not_Found do return gone(s)
+		return can_wait(err.cause), err
+	}
+	zw: zip.Writer
+	if zip_err := zip.update(&zw, s.path, WRITER_OPTIONS, context.temp_allocator); zip_err != nil {
+		err = open_error(zip_err)
+		#partial switch err.kind {
+		case .Not_Found:     return gone(s)
+		case .Not_A_Project: return false, err
+		}
+		return refused(zip_err)
+	}
+	defer zip.close(&zw) // without a commit this puts everything back
+
+	// The only use of `old`, a field without documentation. zip.to_file(&zw) is the documented way.
+	old := &zw.old
+	file: Contents
+	file_seen: Seen
+	if err = read_into(old, &file, &file_seen, context.temp_allocator); err.kind != .None do return
+	if !s.overwrite && !seen_equal(&file_seen, s.seen) do return false, changed(s, file.revision)
+	if holds_ours(s, &file) {
+		if err = remember(s, file.revision, file_seen.manifest, file_seen.decisions); err.kind != .None do return
+		accept(s)
+		return false, {}
+	}
+
+	revision := file.revision + 1
+	if s.overwrite do revision = max(revision, revision_known(s) + 1)
+	manifest: []byte
+	if manifest, err = make_manifest(s, revision); err.kind != .None do return
+	new_decisions := !slice.equal(file.decisions, s.c.decisions)
+	new_binary := file.sha256 != s.sha256 || file.binary_name != s.c.binary_name
+	old_path, new_path := binary_path(file.binary_name), binary_path(s.c.binary_name)
+
+	// The names are free again at once; the members go with the commit.
+	removed: i64
+	it := zip.iterator_create(old)
+	defer zip.iterator_destroy(&it)
+	for fi in zip.iterate(&it) {
+		gone := fi.path == MANIFEST_PATH
+		gone ||= new_decisions && fi.path == DECISIONS_PATH
+		gone ||= new_binary && (fi.path == old_path || fi.path == new_path)
+		gone ||= strings.has_prefix(fi.path, CACHE_DIR) || fi.path == CACHE_DIR[:len(CACHE_DIR) - 1] && fi.type == .Directory
+		if !gone do continue
+		removed += fi.compressed_size
+		// Removes all members with that name, so for the second one there is nothing left.
+		zip_err := zip.remove_entry(&zw, fi.path)
+		if zip_err != nil && zip_err != archive.Error(archive.General_Error.Not_Found) {
+			return false, {kind = .Write_Failed, cause = zip_err}
+		}
+	}
+	if err = write_member(&zw, .Manifest, MANIFEST_PATH, manifest); err.kind != .None do return
+	if new_decisions {
+		if err = write_member(&zw, .Decisions, DECISIONS_PATH, s.c.decisions); err.kind != .None do return
+	}
+	if new_binary {
+		if err = write_member(&zw, .Binary, new_path, s.c.binary); err.kind != .None do return
+	}
+
+	// The new file must be one that read accepts. It has no more members than the old one, as each of
+	// ours takes the place of an old one. The size is known only now that they are packed: until the
+	// commit the new members stand behind the old file. Their headers are not subtracted, so this is a
+	// little too high (about 100 bytes for each member that goes).
+	if zw.offset + i64(len(zw.central)) - removed > FILE_MAX do return false, {kind = .Too_Large, limit = FILE_MAX}
+
+	if err = remember(s, revision, manifest, s.c.decisions); err.kind != .None do return
+	return commit_save(s, &zw)
+}
+
+// `s.written` must be set: nothing of ours may fail after the commit.
+@(private = "file")
+commit_save :: proc(s: ^Save, zw: ^zip.Writer) -> (retry: bool, err: Error) {
+	zip_err := zip.commit(zw)
+	zip.close(zw) // closing it again does nothing
+	if zip_err != nil {
+		// After a refused rename the package leaves its temporary file on Windows.
+		when ODIN_OS == .Windows do os.remove(strings.concatenate({s.path, archive.TEMP_SUFFIX}, context.temp_allocator))
+		retry, err = refused(zip_err)
+		// We had the file open for writing, or there was none: somebody has opened it since.
+		if retry do err.kind = .Locked
+		return
+	}
+	accept(s)
+	return false, {}
+}
+
+// Sleeps a little if there is time left.
+@(private = "file")
+pause :: proc(start: time.Tick, wait: time.Duration) -> bool {
+	left := wait - time.tick_since(start)
+	if left <= 0 do return false
+	// The clock is random enough, and the caller's random generator is not ours to use.
+	delay := RETRY_DELAY_MIN + time.Duration(time.tick_now()._nsec) % (RETRY_DELAY_MAX - RETRY_DELAY_MIN)
+	time.sleep(min(left, delay))
+	return true
+}
+
+// Whether the reason may be gone in a moment. On Windows "denied" can also mean that another program
+// has the file open during our rename, or that a file is just being removed.
+@(private = "file")
+can_wait :: proc(cause: archive.Error) -> bool {
+	if cause == archive.Error(archive.General_Error.Busy) do return true
+	denied: os.Error = .Permission_Denied
+	return ODIN_OS == .Windows && cause == archive.Error(denied)
+}
+
+// What to do about an error of the package when it opens a file for writing or commits, or of
+// save_lock.
+@(private = "file")
+refused :: proc(cause: archive.Error) -> (retry: bool, err: Error) {
+	kind := Error_Kind.Write_Failed
+	if cause == archive.Error(archive.General_Error.Busy) do kind = .Locked
+	return can_wait(cause), {kind = kind, cause = cause}
+}
+
+// The file is not what `seen` says. `revision` is what it has now, 0 if it is gone.
+@(private = "file")
+changed :: proc(s: ^Save, revision: i64) -> Error {
+	return {kind = .Changed_On_Disk, revision = revision, seen_revision = seen_revision(s)}
+}
+
+// There is no file to save over. With `overwrite` the next try makes a new one.
+@(private = "file")
+gone :: proc(s: ^Save) -> (retry: bool, err: Error) {
+	if s.overwrite do s.replace = false
+	return s.overwrite, changed(s, 0)
+}
+
+// 0 if the caller has not seen a file.
+@(private = "file")
+seen_revision :: proc(s: ^Save) -> i64 {
+	seen, _ := parse_manifest(s.seen.manifest)
+	return seen.revision
+}
+
+// The highest revision that the caller knows of.
+@(private = "file")
+revision_known :: proc(s: ^Save) -> i64 {
+	return max(s.c.revision, seen_revision(s))
+}
+
+@(private = "file")
+seen_equal :: proc(a, b: ^Seen) -> bool {
+	return a.exists == b.exists && slice.equal(a.manifest, b.manifest) && slice.equal(a.decisions, b.decisions)
+}
+
+// All but the revision.
+@(private = "file")
+holds_ours :: proc(s: ^Save, file: ^Contents) -> bool {
+	c := s.c
+	return file.binary_name == c.binary_name && file.sha256 == s.sha256 && file.device == c.device &&
+	       slice.equal(file.overrides, c.overrides) && slice.equal(file.options, c.options) &&
+	       slice.equal(file.decisions, c.decisions)
+}
+
+@(private = "file")
+remember :: proc(s: ^Save, revision: i64, manifest, decisions: []byte) -> Error {
+	seen_destroy(&s.written, s.allocator)
+	s.written.exists = true
+	s.revision = revision
+	alloc_err: runtime.Allocator_Error
+	if s.written.manifest, alloc_err = slice.clone(manifest, s.allocator); alloc_err != nil {
+		return {kind = .Write_Failed, cause = alloc_err}
+	}
+	if s.written.decisions, alloc_err = slice.clone(decisions, s.allocator); alloc_err != nil {
+		return {kind = .Write_Failed, cause = alloc_err}
+	}
+	return {}
+}
+
+// Tells the caller what the file holds.
+@(private = "file")
+accept :: proc(s: ^Save) {
+	seen_destroy(s.seen, s.allocator)
+	s.seen^, s.written = s.written, {}
+	s.c.revision, s.c.sha256 = s.revision, s.sha256
+}
+
+// In context.temp_allocator.
+@(private = "file")
+make_manifest :: proc(s: ^Save, revision: i64) -> (data: []byte, err: Error) {
+	m := Manifest{
+		revision    = revision,
+		binary_name = s.c.binary_name,
+		sha256      = s.sha256,
+		device      = s.c.device,
+		overrides   = s.c.overrides,
+		options     = s.c.options,
+	}
+	return manifest_to_json(&m)
+}
+
+// In context.temp_allocator.
+@(private = "file")
+binary_path :: proc(name: string) -> string {
+	return strings.concatenate({BINARY_DIR, name}, context.temp_allocator)
+}
+
+// Before a project is opened. Opening reads the directory of the zip, which can be nearly as large as
+// the file. The type is checked because Linux opens a directory like a file, and waits for the other
+// end of a pipe.
+@(private = "file")
+check_file :: proc(path: string) -> Error {
+	info, stat_err := os.stat(path, context.temp_allocator)
+	if stat_err != nil do return open_error(stat_err)
+	if info.type == .Directory do return {kind = .Is_Folder}
+	if info.type != .Regular do return {kind = .Read_Failed, cause = archive.General_Error.Unsupported_Entry}
+	limit := i64(FILE_MAX)
+	// After a killed save the new members still stand behind the old file.
+	if info.size > limit && os.exists(strings.concatenate({path, archive.JOURNAL_SUFFIX}, context.temp_allocator)) {
+		limit += APPENDED_MAX
+	}
+	if info.size > limit do return {kind = .Too_Large, limit = FILE_MAX}
+	return {}
+}
+
+@(private = "file")
+is_not_exist :: proc(cause: archive.Error) -> bool {
+	return cause == archive.Error(os.Error(os.General_Error.Not_Exist))
 }
 
 @(private = "file")
 open_error :: proc(cause: archive.Error) -> Error {
-	if cause == archive.Error(os.Error(os.General_Error.Not_Exist)) do return {kind = .Not_Found, cause = cause}
+	if is_not_exist(cause) do return {kind = .Not_Found, cause = cause}
+	if cause == archive.Error(archive.General_Error.Busy) do return {kind = .Locked, cause = cause}
 	if _, is_zip := cause.(archive.Zip_Error); is_zip do return {kind = .Not_A_Project, cause = cause}
 	return {kind = .Read_Failed, cause = cause}
 }
@@ -226,8 +522,7 @@ read_into :: proc(r: ^zip.Reader, c: ^Contents, seen: ^Seen, allocator: runtime.
 		return bad_member(.Decisions, alloc_err)
 	}
 
-	path := strings.concatenate({BINARY_DIR, m.binary_name}, context.temp_allocator)
-	if c.binary, err = read_member(r, .Binary, path, BINARY_MAX, allocator); err.kind != .None do return
+	if c.binary, err = read_member(r, .Binary, binary_path(m.binary_name), BINARY_MAX, allocator); err.kind != .None do return
 	c.sha256 = sha256_of(c.binary)
 	if c.sha256 != m.sha256 {
 		return {kind = .Wrong_Hash, member = .Binary}

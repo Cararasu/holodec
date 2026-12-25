@@ -551,7 +551,7 @@ save_err := session.save(s)  // to fw.hex.holodec.json
 
 ## Project container
 
-Package `project` reads and creates the file that will replace `<binary>.holodec.json`: one zip file
+Package `project` reads and saves the file that will replace `<binary>.holodec.json`: one zip file
 with the binary and all decisions. **Nothing uses it yet;** `-save` still writes the JSON file.
 
 | member | content |
@@ -559,8 +559,8 @@ with the binary and all decisions. **Nothing uses it yet;** `-save` still writes
 | `project.json` | the manifest: `holodec_project` (2), `revision`, `binary` (the path below), `binary_sha256`, and if they are not empty `device`, `overrides`, `options` |
 | `decisions.json` | facts, suppressions and disabled sources: the version 1 JSON file as it is (see "Facts") |
 | `binary/<name>` | the binary, byte for byte |
-| `cache/...` | reserved for data that can be computed again |
-| anything else | not ours, ignored |
+| `cache/...` | reserved for data that can be computed again; dropped by every save that changes something |
+| anything else | not ours: ignored, and kept by a save with its comment and packing |
 
 * **Layers.** Decisions are bytes to this package, device, overrides and options are strings. Which
   names are valid is checked above it.
@@ -571,21 +571,44 @@ with the binary and all decisions. **Nothing uses it yet;** `-save` still writes
 * **Limits** (constants in `project.odin`): file 256 MiB, manifest 64 KiB, decisions 16 MiB, binary
   64 MiB, 64 MiB of working memory for the decoder. They are checked before anything is unpacked or
   allocated for it, a member can never give more bytes than its declared size, and `write` refuses
-  what `read` would refuse. At most 4096 members of any kind, checked before any is unpacked.
+  what `read` would refuse, also when members that are not ours make the file too large (it refuses
+  up to a few hundred bytes early). At most 4096 members of any kind, checked before any is unpacked.
 * **The name of the binary** must be a file name that works on Windows and Linux
   (`binary_name_ok`, the same on both); `safe_binary_name` gives `firmware` for any other.
-* `write` only creates files so far, and refuses if there is anything at the path. It looks last just
-  before the rename. A file that appears between the two is lost. On Linux only a program that ignores
-  the lock can create one then; on Windows another holodec can too, as the lock ends just before the
-  rename. The same contents give the same bytes: the times in the zip are fixed.
-* **`<path>-temp` and `<path>-journal` belong to holodec.** They exist during a save and can stay
-  after a killed one. Never put a file of your own there, and keep a `-journal` with its project: it
-  is needed to read the state before the killed save.
+* **Compare, then write, under one lock.** `Seen` is what the caller last read or wrote: the bytes of
+  the manifest and the decisions. `write` locks the file and compares it with that. The revision alone
+  is not enough, as a zip tool or `git checkout` can bring other contents with the same one. If the
+  file differs or is gone, the error is `.Changed_On_Disk`; if the caller knows of no file and there
+  is one, `.Exists`. `overwrite` skips the comparison, but never saves over a file that is damaged. If
+  the file is gone, `overwrite` makes it again, with a revision above the one the caller knows. A file
+  that holds the caller's contents already is not written, so the revision counts changes, not saves.
+  The same contents on top of the same file give the same bytes: the times in the zip are fixed.
+* **Waiting.** While another program uses the file, `write` tries again every 5 to 15 ms for 1 s in all
+  (`wait`), then the error is `.Locked` and nothing was saved. `read` does not wait, `session.open`
+  does. On Windows a file or folder that may not be written to also takes that second until its
+  `.Write_Failed`.
+* **A lock of our own on Windows.** `core:archive` locks the project and its temporary file, but on
+  Windows it has to give up both locks just before the rename. So there `write` also holds
+  `<path>-lock` during each try, until the temporary file is renamed or removed; Windows deletes that
+  file when it is closed, also after a kill. On Linux the locks of the package last until after the
+  rename. The lock goes by the path: `p.holodec`, `.\p.holodec` and `p.holodec.` share it, but a short
+  8.3 name or a link to the file or a folder is not recognised as the same file.
+* **Long paths on Windows.** `core:os` and `core:archive` disagree about relative paths of 260
+  characters and more, so a file could be written that a check did not see. `full_path` makes one path
+  that both take. Use it for every access to a project or a file beside it, and the caller's path for
+  texts.
+* **Links are not followed by a save.** A project that is reached through a symlink becomes a regular
+  file in the place of the link on the first save; the target keeps the old state.
+* **Not covered:** a program that ignores the lock (on Linux all but holodec) and changes or creates
+  the file between the comparison and the rename loses its change.
+* **`<path>-temp`, `<path>-journal` and on Windows `<path>-lock` belong to holodec.** They exist during
+  a save, and the first two can stay after a killed one. Never put a file of your own there, and keep a
+  `-journal` with its project: it is needed to read the state before the killed save.
 * A failed `write` leaves no `<path>-temp`. One thing can stay on Windows: a path like `a:b` names a
   stream of the file `a`, so the refused save leaves an empty `a` if there was none.
 * Ownership: `read` and `write` allocate what they return with the allocator they are given; free it
   with `contents_destroy` and `seen_destroy` and the same allocator. An `Error` owns nothing, and
-  after an error there is nothing to free.
+  after an error there is nothing new to free.
 
 ## How the semantics are checked
 

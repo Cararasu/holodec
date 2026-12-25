@@ -7,9 +7,12 @@ import "core:strings"
 Error_Kind :: enum u8 {
 	None,
 	Not_Found,      // read: no file at the path
-	Read_Failed,    // read: the file cannot be opened or read, or is no regular file; see cause
+	Read_Failed,    // the file cannot be opened or read, or is no regular file; see cause
+	Is_Folder,
 	Write_Failed,   // write; see cause, and member if it was about one
-	Exists,         // write: there is something at the path already, or `seen` says that there was
+	Exists,         // write: there is something at the path, and `seen` says that there was not
+	Changed_On_Disk, // write: the file is not what `seen` says, or is gone; see revision
+	Locked,         // another program is using the file; see cause
 	Not_A_Project,  // no zip file, or a damaged one; see cause
 	Missing_Member, // see member, as for the next three
 	Double_Member,
@@ -46,6 +49,8 @@ Error :: struct {
 	cause:    archive.Error, // of the package or the system, nil if there is none
 	version:  i64,           // Version
 	limit:    i64,           // Too_Large, Too_Many_Members
+	revision:      i64,      // Changed_On_Disk: what the file has now, 0 if it is gone
+	seen_revision: i64,      // Changed_On_Disk: what `seen` has, 0 for no file
 	name_buf: [FIELD_NAME_MAX]u8,
 	name_len: u8,
 }
@@ -68,8 +73,21 @@ write_error :: proc(sb: ^strings.Builder, e: Error) {
 	case .None:           strings.write_string(sb, "no error")
 	case .Not_Found:      strings.write_string(sb, "file not found")
 	case .Read_Failed:    strings.write_string(sb, "cannot read file")
+	case .Is_Folder:      strings.write_string(sb, "is a folder, not a file")
 	case .Write_Failed:   strings.write_string(sb, "cannot write file")
 	case .Exists:         strings.write_string(sb, "file exists already")
+	case .Changed_On_Disk:
+		if e.revision == 0 {
+			strings.write_string(sb, "the file is gone since it was last read or saved here")
+			break
+		}
+		strings.write_string(sb, "changed by another program since it was last read or saved here")
+		if e.seen_revision == 0 {
+			fmt.sbprintf(sb, " (revision %d now)", e.revision)
+		} else {
+			fmt.sbprintf(sb, " (revision %d now, %d before)", e.revision, e.seen_revision)
+		}
+	case .Locked:         strings.write_string(sb, "another program is using the file")
 	case .Not_A_Project:  strings.write_string(sb, "not a holodec project, or damaged")
 	case .Missing_Member: strings.write_string(sb, "missing in the project")
 	case .Double_Member:  strings.write_string(sb, "more than once in the project")
