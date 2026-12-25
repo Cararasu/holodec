@@ -1,6 +1,5 @@
 package export
 
-import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
@@ -16,6 +15,7 @@ import "../facts"
 import "../functions"
 import "../ir"
 import "../loader"
+import "../project"
 import "../session"
 
 // All procs here only read the session. Call session.update first: they show the results as they are,
@@ -200,11 +200,7 @@ state_names := [State]string{
 @(private = "file")
 make_program :: proc(s: ^session.Session) -> (p: Program) {
 	a := s.fe.arch
-	digest: [sha2.DIGEST_SIZE_256]u8
-	ctx: sha2.Context_256
-	sha2.init_256(&ctx)
-	sha2.update(&ctx, s.binary_data)
-	sha2.final(&ctx, digest[:])
+	digest := s.binary_sha256.? or_else project.sha256_of(s.binary_data)
 	p.binary = Binary{name = s.binary_name, format = s.bin.format, sha256 = string(hex.encode(digest[:]))}
 	p.device = make_device(s)
 

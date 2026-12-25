@@ -991,6 +991,7 @@ project_file_waits_for_the_lock_of_another_writer :: proc(t: ^testing.T) {
 		changed.device = "atmega8"
 		err = project.write(PATH, &changed, &seen, wait = SHORT_WAIT)
 		testing.expectf(t, err.kind == .Locked, "an old file: %s", error_text(err))
+		put_layout(t, PATH, "layout", .Locked)
 		testing.expect(t, bytes.equal(before, file_bytes(t, PATH)) && changed.revision == 1, "saved without the lock")
 		testing.expect(t, !os.exists(PATH + archive.TEMP_SUFFIX) && !os.exists(PATH + archive.JOURNAL_SUFFIX), "something is left")
 		read_c, read_seen, read_err := project.read(PATH) // a reader needs no lock of ours
@@ -1349,6 +1350,14 @@ project_file_limits_when_saving :: proc(t: ^testing.T) {
 	project.contents_destroy(&c)
 	project.seen_destroy(&seen)
 
+	// layout.json is one more, if it was not there.
+	make_zip(t, PATH, members)
+	put_layout(t, PATH, "layout", .Too_Many_Members)
+	make_zip(t, PATH, members[:project.MEMBERS_MAX - 1])
+	put_layout(t, PATH, "layout")
+	put_layout(t, PATH, "another")
+	expect_layout(t, PATH, "another")
+
 	noise: [8000]byte
 	x := u32(1)
 	for &b in noise {
@@ -1389,12 +1398,275 @@ project_file_limits_when_saving :: proc(t: ^testing.T) {
 	changed.binary = noise[:]
 	err = project.write(PATH, &changed, &seen, wait = SHORT_WAIT)
 	testing.expectf(t, err.kind == .Too_Large && err.member == .None && err.limit == project.FILE_MAX, "%s", error_text(err))
+	err = put_layout(t, PATH, string(noise[:]), .Too_Large, unchanged = false) // comparing 256 MiB takes long
+	testing.expectf(t, err.member == .None && err.limit == project.FILE_MAX, "%s", error_text(err))
 	project.contents_destroy(&c)
 	project.seen_destroy(&seen)
 	c, seen, err = project.read(PATH)
 	testing.expectf(t, err.kind == .None && string(c.binary) == "abc" && c.revision == 7, "the old project is gone: %s", error_text(err))
 	expect_clean(t, PATH)
 }
+
+// --- layout.json ------------------------------------------------------------------------
+
+// The SHA-256 of "abc".
+@(private = "file")
+abc_sha :: proc() -> [32]byte { return project.sha256_of(as_bytes("abc")) }
+
+// Makes `text` the layout.json of the project, whatever it is now. If that must be refused, nothing may
+// change.
+@(private = "file")
+put_layout :: proc(t: ^testing.T, path, text: string, want := project.Error_Kind.None, unchanged := true, loc := #caller_location) -> project.Error {
+	put :: proc(data: rawptr, old: []byte, found: bool) -> (new: []byte, ok: bool) { return as_bytes((^string)(data)^), true }
+	text := text
+	before: []byte
+	if want != .None && unchanged do before = file_bytes(t, path, loc)
+	err: project.Error
+	{
+		// Neither belongs to it.
+		context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
+		err = project.write_layout(path, abc_sha(), {put, &text}, SHORT_WAIT)
+	}
+	testing.expectf(t, err.kind == want, "got %v (%s), want %v", err.kind, error_text(err), want, loc = loc)
+	if want != .None && unchanged do testing.expect(t, bytes.equal(before, file_bytes(t, path, loc)), "the file has changed", loc = loc)
+	if want != .Locked do expect_clean(t, path, loc)
+	return err
+}
+
+// "": there is none.
+@(private = "file")
+expect_layout :: proc(t: ^testing.T, path, want: string, loc := #caller_location) {
+	l, err := project.read_layout(path)
+	defer delete(l.data)
+	testing.expectf(t, err.kind == .None && l.sha256 == abc_sha(), "%s", error_text(err), loc = loc)
+	testing.expectf(t, l.found == (want != "") && string(l.data) == want, "layout %q, want %q", string(l.data), want, loc = loc)
+}
+
+// Every member with its contents, sorted, without layout.json.
+@(private = "file")
+other_members :: proc(t: ^testing.T, path: string, loc := #caller_location) -> string {
+	context.allocator = context.temp_allocator
+	r: zip.Reader
+	testing.expect_value(t, zip.open(&r, path), nil, loc = loc)
+	defer zip.close(&r)
+	list := make([dynamic]string)
+	it := zip.iterator_create(&r)
+	defer zip.iterator_destroy(&it)
+	for fi in zip.iterate(&it) {
+		if fi.path == project.LAYOUT_PATH do continue
+		sb := strings.builder_make()
+		fmt.sbprintf(&sb, "%s (%v, %s): ", fi.path, fi.type, fi.comment)
+		if fi.type == .Regular do testing.expect_value(t, zip.extract(&r, fi.handle, strings.to_writer(&sb)), nil, loc = loc)
+		append(&list, strings.to_string(sb))
+	}
+	slice.sort(list[:])
+	return fmt.tprintf("%s\n%s", zip.info(&r).comment, strings.join(list[:], "\n"))
+}
+
+@(test)
+project_layout_changes_nothing_else :: proc(t: ^testing.T) {
+	PATH :: "build/project_layout.holodec"
+	defer os.remove(PATH)
+	make_zip(t, PATH, {
+		{path = "notes.txt", data = "my notes"},
+		{path = "project.json", data = GOOD_MANIFEST},
+		{path = "cache", type = .Directory},
+		{path = "cache/x", data = "x"},
+		{path = "decisions.json", data = EMPTY_DECISIONS},
+		{path = "notes.txt", data = "twice"},
+		{path = "binary/fw.hex", data = "abc"},
+	})
+	others := other_members(t, PATH)
+	c, seen, err := project.read(PATH)
+	defer project.contents_destroy(&c)
+	defer project.seen_destroy(&seen)
+	testing.expectf(t, err.kind == .None, "%s", error_text(err))
+
+	expect_layout(t, PATH, "")
+	untouched := file_bytes(t, PATH)
+	put_layout(t, PATH, "") // nothing to remove
+	testing.expect(t, bytes.equal(untouched, file_bytes(t, PATH)), "written without a change")
+	for text in ([?]string{"first", "second, longer", "", "third"}) {
+		put_layout(t, PATH, text)
+		expect_layout(t, PATH, text)
+		testing.expect_value(t, other_members(t, PATH), others)
+		now, seen_err := project.read_seen(PATH)
+		testing.expectf(t, seen_err.kind == .None && project.seen_equal(&now, &seen), "it looks changed: %s", error_text(seen_err))
+		project.seen_destroy(&now)
+	}
+	untouched = file_bytes(t, PATH)
+	put_layout(t, PATH, "third")
+	testing.expect(t, bytes.equal(untouched, file_bytes(t, PATH)), "written without a change")
+
+	// Saves that know nothing of it keep it. The bytes of the binary count, not its name.
+	changed := c
+	changed.device = "atmega8"
+	write_works(t, PATH, &changed, &seen, 8)
+	expect_layout(t, PATH, "third")
+	changed.decisions = as_bytes("other")
+	changed.binary_name = "new.hex"
+	write_works(t, PATH, &changed, &seen, 9)
+	expect_layout(t, PATH, "third")
+	changed.decisions = as_bytes("overwritten")
+	changed.revision = 3
+	write_works(t, PATH, &changed, &seen, 10, overwrite = true)
+	expect_layout(t, PATH, "third")
+	changed.binary = as_bytes("xyz")
+	write_works(t, PATH, &changed, &seen, 11)
+	l, layout_err := project.read_layout(PATH)
+	testing.expectf(t, layout_err.kind == .None && !l.found && l.sha256 == changed.sha256, "the layout of the old binary is still there")
+	delete(l.data)
+}
+
+@(test)
+project_layout_is_refused :: proc(t: ^testing.T) {
+	PATH :: "build/project_layout_refused.holodec"
+	os.remove(PATH)
+	defer os.remove(PATH)
+	MAN :: Zip_Member{path = "project.json", data = GOOD_MANIFEST}
+	DEC :: Zip_Member{path = "decisions.json", data = EMPTY_DECISIONS}
+	BIN :: Zip_Member{path = "binary/fw.hex", data = "abc"}
+
+	// No file: none is made.
+	put := project.Layout_Change{procedure = proc(data: rawptr, old: []byte, found: bool) -> ([]byte, bool) { return as_bytes("x"), true }}
+	for path in ([?]string{PATH, "build/no_such_folder/a.holodec"}) {
+		err := project.write_layout(path, abc_sha(), put, SHORT_WAIT)
+		testing.expectf(t, err.kind == .Changed_On_Disk && err.revision == 0, "%s: %s", path, error_text(err))
+		_, err = project.read_layout(path)
+		testing.expectf(t, err.kind == .Not_Found, "%s: %s", path, error_text(err))
+	}
+	testing.expect(t, !os.exists(PATH), "a file was made")
+	expect_clean(t, PATH)
+
+	// A layout.json that cannot be read. The project can, and a save keeps it as it is.
+	Case :: struct {
+		what:    string,
+		members: []Zip_Member,
+		kind:    project.Error_Kind,
+	}
+	large := strings.repeat("a", project.LAYOUT_MAX + 1, context.temp_allocator)
+	for k in ([?]Case{
+		{"twice", {MAN, DEC, BIN, {path = "layout.json", data = "a"}, {path = "layout.json", data = "b"}}, .Double_Member},
+		{"a folder", {MAN, DEC, BIN, {path = "layout.json", type = .Directory}}, .Bad_Member},
+		{"encrypted", {MAN, DEC, BIN, {path = "layout.json", data = "a", password = "x"}}, .Bad_Member},
+		{"too large", {MAN, DEC, BIN, {path = "layout.json", data = large}}, .Too_Large},
+	}) {
+		make_zip(t, PATH, k.members)
+		_, err := project.read_layout(PATH)
+		testing.expectf(t, err.kind == k.kind && err.member == .Layout, "%s: %s", k.what, error_text(err))
+		testing.expect_value(t, put_layout(t, PATH, "new", k.kind), err)
+
+		c, seen, read_err := project.read(PATH)
+		testing.expectf(t, read_err.kind == .None, "%s: %s", k.what, error_text(read_err))
+		changed := c
+		changed.device = "atmega8"
+		write_works(t, PATH, &changed, &seen, 8)
+		_, again := project.read_layout(PATH)
+		testing.expectf(t, again == err, "%s: a save has changed it: %s", k.what, error_text(again))
+		project.contents_destroy(&c)
+		project.seen_destroy(&seen)
+	}
+
+	make_zip(t, PATH, {MAN, DEC, BIN, {path = "layout.json", data = "old"}})
+	err := put_layout(t, PATH, large, .Too_Large)
+	testing.expect_value(t, error_text(err), "layout.json: too large (more than 1048576 bytes)")
+	put_layout(t, PATH, large[1:]) // exactly at the limit
+	expect_layout(t, PATH, large[1:])
+	put_layout(t, PATH, "old")
+
+	before := file_bytes(t, PATH)
+	stop := project.Layout_Change{procedure = proc(data: rawptr, old: []byte, found: bool) -> ([]byte, bool) {
+		(^bool)(data)^ = found && string(old) == "old"
+		return as_bytes("new"), false
+	}}
+	called: bool
+	stop.data = &called
+	err = project.write_layout(PATH, abc_sha(), stop, SHORT_WAIT)
+	testing.expectf(t, err.kind == .Stopped && called, "%s", error_text(err))
+	err = project.write_layout(PATH, project.sha256_of(as_bytes("xyz")), put, SHORT_WAIT)
+	testing.expectf(t, err.kind == .Other_Binary && err.revision == 7, "%s", error_text(err))
+	testing.expect(t, bytes.equal(before, file_bytes(t, PATH)), "the file has changed")
+	{
+		holder: zip.Reader
+		testing.expect_value(t, zip.open(&holder, PATH), nil)
+		defer zip.close(&holder)
+		put_layout(t, PATH, "new", .Locked)
+	}
+	expect_clean(t, PATH)
+
+	// What is no good project gets no layout either.
+	make_zip(t, PATH, {MAN, BIN})
+	put_layout(t, PATH, "new", .Missing_Member)
+	testing.expect_value(t, os.write_entire_file(PATH, before[:len(before) / 2]), nil)
+	put_layout(t, PATH, "new", .Not_A_Project)
+	testing.expect_value(t, project.write_layout("build", abc_sha(), put, SHORT_WAIT).kind, project.Error_Kind.Is_Folder)
+}
+
+@(test)
+project_layout_without_memory :: proc(t: ^testing.T) {
+	PATH :: "build/project_layout_memory.holodec"
+	defer os.remove(PATH)
+	delete(small_project(t, PATH))
+	put_layout(t, PATH, "layout")
+	r := Rationed{context.allocator, 0}
+	l, err := project.read_layout(PATH, mem.Allocator{rationed_proc, &r})
+	testing.expectf(t, err.kind == .Bad_Member && err.member == .Layout && err.cause == archive.Error(mem.Allocator_Error.Out_Of_Memory), "%s", error_text(err))
+	testing.expect(t, !l.found && l.data == nil, "an error comes with a layout")
+	r.left = 1 // nothing but the layout comes from the caller
+	l, err = project.read_layout(PATH, mem.Allocator{rationed_proc, &r})
+	testing.expectf(t, err.kind == .None && string(l.data) == "layout", "%s", error_text(err))
+	delete(l.data)
+}
+
+// What a process leaves that is killed while it saves a layout: after it has packed the new members, in the
+// middle of the new file, and just before the rename. Each time the old state is there, and both kinds of
+// save work.
+@(test)
+project_layout_recovers_after_a_killed_save :: proc(t: ^testing.T) {
+	PATH :: "build/project_layout_killed.holodec"
+	defer os.remove(PATH)
+	defer os.remove(PATH + archive.TEMP_SUFFIX)
+	delete(small_project(t, PATH))
+	put_layout(t, PATH, "old")
+	old := file_bytes(t, PATH)
+	put_layout(t, PATH, "new")
+	new := file_bytes(t, PATH)
+
+	for temp, i in ([?][]byte{nil, new[:len(new) / 2], new}) {
+		for with_layout in ([?]bool{true, false}) {
+			testing.expect_value(t, os.write_entire_file(PATH, old), nil)
+			if i < 2 {
+				arena: virtual.Arena
+				defer virtual.arena_destroy(&arena)
+				context.allocator = virtual.arena_allocator(&arena) // the package takes one map from here
+				zw: zip.Writer
+				testing.expect_value(t, zip.update(&zw, PATH), nil)
+				for name in ([?]string{project.MANIFEST_PATH, project.LAYOUT_PATH}) {
+					testing.expect_value(t, zip.remove_entry(&zw, name), nil)
+					testing.expect_value(t, zip.write_entry(&zw, name, as_bytes("half")), nil)
+				}
+				os.close(zw.disk.target)
+				testing.expect(t, os.exists(PATH + archive.JOURNAL_SUFFIX), "no journal, so this tests nothing")
+			}
+			if temp != nil do testing.expect_value(t, os.write_entire_file(PATH + archive.TEMP_SUFFIX, temp), nil)
+
+			expect_layout(t, PATH, "old")
+			c, seen, err := project.read(PATH)
+			defer project.contents_destroy(&c)
+			defer project.seen_destroy(&seen)
+			testing.expectf(t, err.kind == .None && c.revision == 1, "%s", error_text(err))
+			if with_layout {
+				put_layout(t, PATH, "newer") // looks whether something is left
+				expect_layout(t, PATH, "newer")
+			}
+			changed := c
+			changed.device = "atmega8"
+			write_works(t, PATH, &changed, &seen, 2)
+			expect_layout(t, PATH, with_layout ? "newer" : "old")
+		}
+	}
+}
+
 // --- long paths -------------------------------------------------------------------------
 
 // A relative path of a file in `folder` that has `length` characters when it is made absolute. (Or a

@@ -19,13 +19,17 @@ Error_Kind :: enum u8 {
 	Binary_Changed, // open: the binary is not the one in the project; import: it is not the session's
 	State,          // the state file cannot be read or written, or is invalid; see container, project.
 	                // Also a saved device, override or option of an unknown name
-	State_Changed,  // save: another program has changed, made or removed the file; nothing was saved
+	State_Changed,  // save: another program has changed, made or removed the file; nothing was saved.
+	                // Positions of blocks: only if the file is gone
 	State_Locked,   // another program is using the file (import: that one); a save has done nothing. See container
 	State_Old,      // save: the state file is an old JSON file, which is never written
 	No_State_File,  // a state file is needed, but no name for one is known
 	Not_Saved,      // open: the state file has nothing of what is to be forgotten
 	Import,         // import: the file cannot be read or is invalid; see container, project
 	Export,         // export: the file exists or cannot be written, see os_err; or see container, project
+	Layout,         // the positions of blocks cannot be read or saved, or the given ones are not valid. See
+	                // container; without an error there the text says whether the given positions, the contents
+	                // of layout.json or a lack of memory are the reason
 	Fact,           // open: a bug in holodec, the store refused an entry of the file; see fact
 }
 
@@ -36,7 +40,7 @@ Error :: struct {
 	text:      string, // one line for the user, without a newline at the end
 	os_err:    os.Error,            // Binary_Unread, Export
 	load:      loader.Load_Error,   // Binary_Invalid
-	container: project.Error,       // State_Changed, _Locked; Binary_Unread: this one or os_err; State, Import, Export: or `project`
+	container: project.Error,       // State_Changed, _Locked, Layout; Binary_Unread: this one or os_err; State, Import, Export: or `project`
 	project:   facts.Project_Error, // State, Import: the decisions, or an old JSON file; Export; has an os_err of its own
 	fact:      facts.Error,         // Fact
 	allocator: mem.Allocator,       // of text: the one given to open

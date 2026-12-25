@@ -130,6 +130,10 @@ Session :: struct {
 	revision:     i64,             // of the project as last read or saved, 0 before there is one
 	seen:         project.Seen,    // the same: what a save compares the file with
 	unchanged:    Unchanged_File,  // for state_changed
+	// Positions of blocks that are in no project yet, as the text of a layout.json; nil if there are none.
+	// See set_function_layout.
+	layout:       []u8,
+	binary_sha256: Maybe([32]u8),  // of binary_data, once it was needed
 	lock_wait:    time.Duration,   // may be changed at any time
 	// In effect: what open was given together with what the project had. save writes these three.
 	device:       string,          // the profile's own name; "" if neither names one, also if an ELF does
@@ -216,6 +220,7 @@ close :: proc(s: ^Session) {
 	delete(s.state_from)
 	delete(s.state_note)
 	project.seen_destroy(&s.seen)
+	delete(s.layout)
 	delete(s.device)
 	delete(s.device_note)
 	free(s)
@@ -328,6 +333,9 @@ update :: proc(s: ^Session) -> functions.Update_Error {
 // state_note then says, or if it was named by state_path the error is .State_Old, see import_file.
 // Every other save clears state_note.
 //
+// Positions of blocks that this session keeps in memory (see set_function_layout) go into the project right
+// after that. If only this fails, the save has still worked: state_note says so, and they stay in memory.
+//
 // It does not look at the results. A program that wants to refuse decisions that leave no entry
 // checks that itself, after update.
 save :: proc(s: ^Session, overwrite := false) -> Error {
@@ -352,6 +360,12 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 	if first && s.state_from != "" { // only an old JSON file is read without being the one to save to
 		s.state_note = fmt.aprintf("wrote %s, so %s is no longer used", s.state_path, s.state_from)
 	}
+	if layout_err := save_layouts(s); layout_err.kind != .None {
+		defer error_destroy(&layout_err)
+		note := s.state_note
+		s.state_note = note == "" ? strings.clone(layout_err.text) : fmt.aprintf("%s; %s", note, layout_err.text)
+		delete(note)
+	}
 	return {}
 }
 
@@ -363,9 +377,10 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 // lock_wait says. Only on Windows, where a file that is just being replaced looks like one that cannot be
 // read, does it look again for up to DENIED_WAIT before it says so.
 //
-// Not noticed: changes to other files in the project, to the file of the binary, and to an old JSON file.
-// Nor another project of the same size with the same time, from a tool that keeps file times (cp -p, or a
-// program that syncs folders), once the file is no longer read each time.
+// Not noticed: changes to other files in the project, the positions of blocks among them, to the file of
+// the binary, and to an old JSON file. Nor another project of the same size with the same time, from a
+// tool that keeps file times (cp -p, or a program that syncs folders), once the file is no longer read
+// each time.
 // Without a state_path, or if that is an old JSON file, the answer is always .Same.
 state_changed :: proc(s: ^Session) -> State_Check {
 	scratch: virtual.Arena

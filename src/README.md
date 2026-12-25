@@ -622,7 +622,8 @@ save_err := session.save(s)  // to fw.hex.holodec
 * `save` writes binary and decisions to the project, whatever the results look like. If somebody else
   has changed the file since this session read or saved it, the error is `.State_Changed` and nothing
   is written; the session can go on, and the next save compares again. `overwrite` saves anyway, also
-  if the file is gone (not offered by the command line, which says to run the command again). While
+  if the file is gone (not offered by the command line, which says to run the command again); the
+  positions of blocks that were in it are lost then. While
   another program uses the file, `open` and `save` wait for up to `lock_wait` (1 s), then the error is
   `.State_Locked`. On Windows a file that may not be read also takes that long to be reported.
 * `state_changed` says whether others have changed the project since this session read or saved it: `Same`,
@@ -634,6 +635,25 @@ save_err := session.save(s)  // to fw.hex.holodec
   changed, without a state file, and for an old JSON file. A new version of the binary's own file
   is not noticed either. On Windows a file that is just being replaced looks like one that cannot be read, so
   `Unreadable` can take 30 to 60 ms there, and so can `Gone`.
+* **Positions of blocks** (`src/session/layout.odin`): where the user has put the blocks of a drawn graph.
+  `function_layout` gives those of one function, `set_function_layout` replaces them (an empty list
+  resets them) and saves them at once. They are no decisions: they change no result, are not in the
+  exports, and `forget` and `import` leave them alone.
+  * Saving them changes neither the revision nor the decisions, so it never makes a save fail, and
+    `state_changed` stays `Same`. The other way round it does not matter that others have saved decisions,
+    only that the project still has the same binary.
+  * Each call replaces the whole entry of its one function in what the file holds at that moment. So nobody
+    loses other functions, and for one function the last one wins, also over blocks that somebody else has
+    moved since the caller read them. Positions of blocks that do not exist any more are given as well, to be
+    ignored when drawing; they are gone from the file once the caller sets that function without them.
+  * `function_layout` reads the file each time, as `state_changed` does not tell when others move blocks. After
+    an error the positions are unknown, not empty: do not save new ones over them.
+  * A damaged, too large or newer `layout.json` is no obstacle for `open` and `save`, which keeps it as it is.
+    `function_layout` says what is wrong (`.Layout`), and `set_function_layout` refuses to write over it.
+  * Without a project no file is made. The positions are in the memory of the session until there is one:
+    `save` writes them right after the decisions (if only that fails, `state_note` says so), and so does the
+    next `set_function_layout` if another program has made the project meanwhile. A program that replaces its
+    session by a new one then calls `save_layouts` on the old one first.
 * The options are the decisions that are neither facts nor about the device: `No_Default_Entry`
   (`-no-default-entry`, saved as `no_default_entry`) and `No_Guesses` (`-no-guess`, `no_guess`). The
   overrides are saved as `pc3`, `rampz`, `eind` and `no_isa_check` (`avr.override_names`).
@@ -790,17 +810,25 @@ Package `session` decides which file that is.
 | `project.json` | the manifest: `holodec_project` (2), `revision`, `binary` (the path below), `binary_sha256`, and if they are not empty `device`, `overrides`, `options` |
 | `decisions.json` | facts, suppressions and disabled sources: the version 1 JSON file as it is (see "Facts") |
 | `binary/<name>` | the binary, byte for byte |
+| `layout.json` | positions of blocks in drawn graphs, see `src/session/layout.odin`; often not there |
 | `cache/...` | reserved for data that can be computed again; dropped by every save that changes something |
 | anything else | not ours: ignored, and kept by a save with its comment and packing |
 
 * **Layers.** Decisions are bytes to this package, device, overrides and options are strings. Which
   names are valid is checked above it, in `src/session/options.odin`.
-* **Strict.** Our three members must be there exactly once, as unencrypted regular files, and the
+* **`layout.json` is apart from the rest.** `write` keeps it as it is, even a damaged one, and drops it only
+  when the bytes of the binary change. `Seen` does not have it. `write_layout` changes it and nothing else,
+  also not the revision or `cache/`: it reads the member, lets a proc of the caller change the bytes, and
+  writes them, all under the lock of a save and with the same commit. The file must have the binary with the
+  given hash (`.Other_Binary`), and one that is gone is not made again. A `layout.json` that cannot be read is
+  an error of `read_layout` and `write_layout` only. (An older holodec keeps it as "anything else", also when
+  it replaces the binary.)
+* **Strict.** The manifest, the decisions and the binary must be there exactly once, as unencrypted regular files, and the
   binary must match its hash. The manifest is plain JSON without unknown or double fields, a number is
   written as an integer that fits, and only `device`, `overrides` and `options` may be missing. The
   version is looked at first, so a newer file reports its version and not its new fields.
 * **Limits** (constants in `project.odin`): file 256 MiB, manifest 64 KiB, decisions 16 MiB, binary
-  64 MiB, 64 MiB of working memory for the decoder. They are checked before anything is unpacked or
+  64 MiB, `layout.json` 1 MiB, 64 MiB of working memory for the decoder. They are checked before anything is unpacked or
   allocated for it, a member can never give more bytes than its declared size, and `write` refuses
   what `read` would refuse, also when members that are not ours make the file too large (it refuses
   up to a few hundred bytes early). At most 4096 members of any kind, checked before any is unpacked.
@@ -815,12 +843,12 @@ Package `session` decides which file that is.
   that holds the caller's contents already is not written, so the revision counts changes, not saves.
   The same contents on top of the same file give the same bytes: the times in the zip are fixed.
   `read_seen` reads only what is compared, and `seen_equal` compares it, for a look without a save.
-* **Waiting.** While another program uses the file, `write` tries again every 5 to 15 ms for 1 s in all
+* **Waiting.** While another program uses the file, `write` and `write_layout` try again every 5 to 15 ms for 1 s in all
   (`wait`), then the error is `.Locked` and nothing was saved. `read` does not wait, `session.open`
   does. On Windows a file or folder that may not be written to also takes that second until its
   `.Write_Failed`.
 * **A lock of our own on Windows.** `core:archive` locks the project and its temporary file, but on
-  Windows it has to give up both locks just before the rename. So there `write` also holds
+  Windows it has to give up both locks just before the rename. So there each of the two also holds
   `<path>-lock` during each try, until the temporary file is renamed or removed; Windows deletes that
   file when it is closed, also after a kill. On Linux the locks of the package last until after the
   rename. The lock goes by the path: `p.holodec`, `.\p.holodec` and `p.holodec.` share it, but a short

@@ -20,6 +20,8 @@ Error_Kind :: enum u8 {
 	Too_Large,      // more than limit bytes; member .None: the whole file
 	Too_Many_Members, // more than limit members of any kind in the zip
 	Wrong_Hash,     // the binary is not the one the manifest names
+	Other_Binary,   // write_layout: the file has another binary than the caller; see revision
+	Stopped,        // write_layout: the caller's own proc did not want to go on
 	// The manifest. The last four name the field.
 	Bad_Json,
 	Version,        // written by another version of holodec; see version
@@ -36,6 +38,7 @@ Member :: enum u8 {
 	Manifest,
 	Decisions,
 	Binary,
+	Layout,
 }
 
 FIELD_NAME_MAX :: 32
@@ -49,7 +52,7 @@ Error :: struct {
 	cause:    archive.Error, // of the package or the system, nil if there is none
 	version:  i64,           // Version
 	limit:    i64,           // Too_Large, Too_Many_Members
-	revision:      i64,      // Changed_On_Disk: what the file has now, 0 if it is gone
+	revision:      i64,      // Changed_On_Disk, Other_Binary: what the file has now, 0 if it is gone
 	seen_revision: i64,      // Changed_On_Disk: what `seen` has, 0 for no file
 	name_buf: [FIELD_NAME_MAX]u8,
 	name_len: u8,
@@ -68,6 +71,7 @@ write_error :: proc(sb: ^strings.Builder, e: Error) {
 	case .Manifest:  strings.write_string(sb, MANIFEST_PATH + ": ")
 	case .Decisions: strings.write_string(sb, DECISIONS_PATH + ": ")
 	case .Binary:    strings.write_string(sb, "binary: ")
+	case .Layout:    strings.write_string(sb, LAYOUT_PATH + ": ")
 	}
 	switch e.kind {
 	case .None:           strings.write_string(sb, "no error")
@@ -95,6 +99,8 @@ write_error :: proc(sb: ^strings.Builder, e: Error) {
 	case .Too_Large:      fmt.sbprintf(sb, "too large (more than %d bytes)", e.limit)
 	case .Too_Many_Members: fmt.sbprintf(sb, "too many files in the project (more than %d)", e.limit)
 	case .Wrong_Hash:     strings.write_string(sb, "does not match the hash in " + MANIFEST_PATH)
+	case .Other_Binary:   strings.write_string(sb, "the file has another binary")
+	case .Stopped:        strings.write_string(sb, "stopped by the caller")
 	case .Bad_Json:       strings.write_string(sb, "not valid JSON")
 	case .Version:        fmt.sbprintf(sb, "unsupported holodec_project version %d (expected %d)", e.version, VERSION)
 	case .Unknown_Field:

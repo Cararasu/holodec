@@ -3,6 +3,7 @@
 //	project.json      the manifest: version, revision, binary, device, options (manifest.odin)
 //	decisions.json    facts, suppressions, disabled sources (facts/project.odin)
 //	binary/fw.hex     the binary, byte for byte
+//	layout.json       where the blocks of a drawn graph were moved to (session/layout.odin); not always there
 //	cache/...         reserved: data that can be computed again; dropped when something has changed
 //	anything else     not ours; ignored, and kept by a save
 //
@@ -27,6 +28,7 @@ import "core:time"
 
 MANIFEST_PATH  :: "project.json"
 DECISIONS_PATH :: "decisions.json"
+LAYOUT_PATH    :: "layout.json"
 BINARY_DIR     :: "binary/"
 CACHE_DIR      :: "cache/"
 
@@ -43,6 +45,7 @@ FILE_MAX      :: 256 * mem.Megabyte
 MANIFEST_MAX  :: 64 * mem.Kilobyte
 DECISIONS_MAX :: 16 * mem.Megabyte
 BINARY_MAX    :: 64 * mem.Megabyte
+LAYOUT_MAX    :: 1 * mem.Megabyte
 DECODER_MAX   :: 64 * mem.Megabyte // working memory for unpacking one member
 
 // Members of any kind in one project, also those that are not ours: each is looked at several times.
@@ -174,7 +177,8 @@ read_archive :: proc(r: ^zip.Reader, allocator := context.allocator) -> (c: Cont
 //   - a file: it must still hold the same manifest and decisions, byte for byte, else the error is
 //     .Changed_On_Disk, also if the file is gone. If it holds the contents of `c` already, nothing is
 //     written. Else the revision goes up by one, cache/ is dropped, and members that are not ours are
-//     kept.
+//     kept. So is layout.json as it is, also a damaged one, but not if the bytes of the binary change:
+//     its addresses were those of the old one.
 //
 // `overwrite` saves whatever `seen` says, with a revision above that of the file, that of `seen` and
 // c.revision. If the file holds the contents of `c` already, it is not written then either, and
@@ -210,15 +214,66 @@ write :: proc(path: string, c: ^Contents, seen: ^Seen, allocator := context.allo
 	// Refuses bad contents before any file is touched.
 	if _, err = make_manifest(&s, 1); err.kind != .None do return
 
-	start := time.tick_now()
-	locked: Error
-	for {
-		retry: bool
-		if retry, err = try_save(&s); !retry do return err
-		// Once somebody was seen to use the file, a "denied" at the end is about that as well.
-		if err.kind == .Locked do locked = err
-		if !pause(start, wait) do return locked.kind != .None ? locked : err
+	return save_until(&s, wait)
+}
+
+// layout.json as it is in the file, and the hash of the binary that it belongs to.
+Layout :: struct {
+	data:   []byte, // owned by the caller of read_layout
+	found:  bool,   // false: there is no such member, which is no error
+	sha256: [32]byte,
+}
+
+// Reads layout.json. An error with .Layout as its member is about nothing else: the project itself is
+// fine. Neither the decisions nor the binary are looked at. Like read, it holds the file only during
+// the call, does not wait, and leaves nothing to free on an error.
+read_layout :: proc(path: string, allocator := context.allocator) -> (l: Layout, err: Error) {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+
+	full := full_path(path)
+	if err = check_file(full); err.kind != .None do return
+	r: zip.Reader
+	if open_err := zip.open(&r, full, ZIP_OPTIONS, context.temp_allocator); open_err != nil {
+		return {}, open_error(open_err)
 	}
+	defer zip.close(&r)
+	m: Manifest
+	if _, m, err = read_manifest(&r, context.temp_allocator); err.kind != .None do return
+	l.sha256 = m.sha256
+	if l.data, l.found, err = read_layout_member(&r, allocator); err.kind != .None do return {}, err
+	return l, {}
+}
+
+// Gets the bytes of layout.json (`found` is false if there is none) and gives those to put in its place;
+// none: the file is to have no such member. `ok` false: give up, the error is .Stopped then.
+//
+// It is called while the file is locked, and once more for each new try. `old` and what it allocates in
+// context.temp_allocator are valid until the end of that try. It must not use the file.
+Layout_Change :: struct {
+	procedure: proc(data: rawptr, old: []byte, found: bool) -> (new: []byte, ok: bool),
+	data:      rawptr,
+}
+
+// Changes layout.json and nothing else: read, change and write under one lock, so that no change of
+// another program is lost. The manifest with its revision, the decisions, the binary, cache/ and the
+// members that are not ours keep their bytes, so a Seen from before is still right. If the bytes are
+// the same as before, nothing is written.
+//
+// The file must be a project with a binary that has this hash (.Other_Binary), whatever else others have
+// changed. A file that is gone is not made again (.Changed_On_Disk). A layout.json that cannot be read
+// is never written over: the error is the one of read_layout. On any error the file is unchanged.
+//
+// `wait`, the locks and the files beside the project are as for write.
+write_layout :: proc(path: string, sha256: [32]byte, change: Layout_Change, wait := WAIT_MAX) -> Error {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+
+	nothing: Seen // for the errors
+	s := Save{path = full_path(path), seen = &nothing, replace = true, sha256 = sha256, change = change}
+	return save_until(&s, wait)
 }
 
 // The path to use for a file instead of `path`, which stays the one to show to the user. On Windows
@@ -276,7 +331,7 @@ is_save_file :: proc(path, project_path: string) -> bool {
 
 // --- private ----------------------------------------------------------------------------
 
-// One call of write.
+// One call of write, or of write_layout: then `change` is set, and c, allocator and written are not used.
 @(private = "file")
 Save :: struct {
 	path:      string, // see full_path
@@ -285,9 +340,24 @@ Save :: struct {
 	allocator: runtime.Allocator, // of seen and written
 	overwrite: bool,
 	replace:   bool,     // there is a file to save over
-	sha256:    [32]byte, // of c.binary
+	sha256:    [32]byte, // of c.binary; for write_layout: that the file must have
 	written:   Seen,     // what this try writes, or has found to be there already
 	revision:  i64,      // the same
+	change:    Layout_Change,
+}
+
+// Tries for up to `wait`.
+@(private = "file")
+save_until :: proc(s: ^Save, wait: time.Duration) -> (err: Error) {
+	start := time.tick_now()
+	locked: Error
+	for {
+		retry: bool
+		if retry, err = try_save(s); !retry do return err
+		// Once somebody was seen to use the file, a "denied" at the end is about that as well.
+		if err.kind == .Locked do locked = err
+		if !pause(start, wait) do return locked.kind != .None ? locked : err
+	}
 }
 
 // If `retry` is set, `err` is the one to report when the time is up.
@@ -303,6 +373,7 @@ try_save :: proc(s: ^Save) -> (retry: bool, err: Error) {
 		return refused(lock_err)
 	}
 	defer save_unlock(lock) // the last thing: until then the temporary file is ours
+	if s.change.procedure != nil do return save_layout(s)
 	if s.replace do return save_over(s)
 	return save_new(s)
 }
@@ -338,19 +409,8 @@ save_new :: proc(s: ^Save) -> (retry: bool, err: Error) {
 save_over :: proc(s: ^Save) -> (retry: bool, err: Error) {
 	context.allocator = context.temp_allocator // zip.update does not use the one it is given for all
 
-	if err = check_file(s.path); err.kind != .None {
-		if err.kind == .Not_Found do return gone(s)
-		return can_wait(err.cause), err
-	}
 	zw: zip.Writer
-	if zip_err := zip.update(&zw, s.path, WRITER_OPTIONS, context.temp_allocator); zip_err != nil {
-		err = open_error(zip_err)
-		#partial switch err.kind {
-		case .Not_Found:     return gone(s)
-		case .Not_A_Project: return false, err
-		}
-		return refused(zip_err)
-	}
+	if retry, err = open_old(s, &zw); err.kind != .None do return
 	defer zip.close(&zw) // without a commit this puts everything back
 
 	// The only use of `old`, a field without documentation. zip.to_file(&zw) is the documented way.
@@ -370,7 +430,8 @@ save_over :: proc(s: ^Save) -> (retry: bool, err: Error) {
 	manifest: []byte
 	if manifest, err = make_manifest(s, revision); err.kind != .None do return
 	new_decisions := !slice.equal(file.decisions, s.c.decisions)
-	new_binary := file.sha256 != s.sha256 || file.binary_name != s.c.binary_name
+	other_bytes := file.sha256 != s.sha256
+	new_binary := other_bytes || file.binary_name != s.c.binary_name
 	old_path, new_path := binary_path(file.binary_name), binary_path(s.c.binary_name)
 
 	// The names are free again at once; the members go with the commit.
@@ -381,14 +442,10 @@ save_over :: proc(s: ^Save) -> (retry: bool, err: Error) {
 		gone := fi.path == MANIFEST_PATH
 		gone ||= new_decisions && fi.path == DECISIONS_PATH
 		gone ||= new_binary && (fi.path == old_path || fi.path == new_path)
+		gone ||= other_bytes && fi.path == LAYOUT_PATH
 		gone ||= strings.has_prefix(fi.path, CACHE_DIR) || fi.path == CACHE_DIR[:len(CACHE_DIR) - 1] && fi.type == .Directory
 		if !gone do continue
-		removed += fi.compressed_size
-		// Removes all members with that name, so for the second one there is nothing left.
-		zip_err := zip.remove_entry(&zw, fi.path)
-		if zip_err != nil && zip_err != archive.Error(archive.General_Error.Not_Found) {
-			return false, {kind = .Write_Failed, cause = zip_err}
-		}
+		if err = remove_member(&zw, fi, &removed); err.kind != .None do return
 	}
 	if err = write_member(&zw, .Manifest, MANIFEST_PATH, manifest); err.kind != .None do return
 	if new_decisions {
@@ -399,30 +456,112 @@ save_over :: proc(s: ^Save) -> (retry: bool, err: Error) {
 	}
 
 	// The new file must be one that read accepts. It has no more members than the old one, as each of
-	// ours takes the place of an old one. The size is known only now that they are packed: until the
-	// commit the new members stand behind the old file. Their headers are not subtracted, so this is a
-	// little too high (about 100 bytes for each member that goes).
-	if zw.offset + i64(len(zw.central)) - removed > FILE_MAX do return false, {kind = .Too_Large, limit = FILE_MAX}
-
+	// ours takes the place of an old one.
+	if err = check_new_size(&zw, removed); err.kind != .None do return
 	if err = remember(s, revision, manifest, s.c.decisions); err.kind != .None do return
 	return commit_save(s, &zw)
+}
+
+// One try to change layout.json. The file is locked as in save_over.
+@(private = "file")
+save_layout :: proc(s: ^Save) -> (retry: bool, err: Error) {
+	context.allocator = context.temp_allocator // as in save_over
+
+	zw: zip.Writer
+	if retry, err = open_old(s, &zw); err.kind != .None do return
+	defer zip.close(&zw) // without a commit this puts everything back
+
+	old := &zw.old
+	seen: Seen
+	m: Manifest
+	if m, err = read_seen_into(old, &seen, context.temp_allocator); err.kind != .None do return
+	if m.sha256 != s.sha256 do return false, {kind = .Other_Binary, revision = m.revision}
+	layout: []byte
+	found: bool
+	if layout, found, err = read_layout_member(old, context.temp_allocator); err.kind != .None do return
+
+	new, ok := s.change.procedure(s.change.data, layout, found)
+	if !ok do return false, {kind = .Stopped, member = .Layout}
+	if len(new) > LAYOUT_MAX do return false, {kind = .Too_Large, member = .Layout, limit = LAYOUT_MAX}
+	if len(new) == 0 && !found || len(new) > 0 && slice.equal(new, layout) do return false, {}
+	if !found && zip.info(old).member_count >= MEMBERS_MAX do return false, {kind = .Too_Many_Members, limit = MEMBERS_MAX}
+
+	// The manifest is put in again with the same bytes. If nothing were removed, the package would leave
+	// the old directory as garbage in the file and append to it in place. This way there is only one kind
+	// of commit, the one of save_over, and check_new_size is right.
+	removed: i64
+	it := zip.iterator_create(old)
+	defer zip.iterator_destroy(&it)
+	for fi in zip.iterate(&it) {
+		if fi.path != MANIFEST_PATH && fi.path != LAYOUT_PATH do continue
+		if err = remove_member(&zw, fi, &removed); err.kind != .None do return
+	}
+	if err = write_member(&zw, .Manifest, MANIFEST_PATH, seen.manifest); err.kind != .None do return
+	if len(new) > 0 {
+		if err = write_member(&zw, .Layout, LAYOUT_PATH, new); err.kind != .None do return
+	}
+	if err = check_new_size(&zw, removed); err.kind != .None do return
+	return commit_file(s.path, &zw)
+}
+
+// Opens the file to save over, and with it locks it. On an error `zw` is closed.
+@(private = "file")
+open_old :: proc(s: ^Save, zw: ^zip.Writer) -> (retry: bool, err: Error) {
+	if err = check_file(s.path); err.kind != .None {
+		if err.kind == .Not_Found do return gone(s)
+		return can_wait(err.cause), err
+	}
+	if zip_err := zip.update(zw, s.path, WRITER_OPTIONS, context.temp_allocator); zip_err != nil {
+		err = open_error(zip_err)
+		#partial switch err.kind {
+		case .Not_Found:     return gone(s)
+		case .Not_A_Project: return false, err
+		}
+		return refused(zip_err)
+	}
+	return false, {}
+}
+
+// The member goes with the commit. `removed` counts the bytes.
+@(private = "file")
+remove_member :: proc(zw: ^zip.Writer, fi: archive.File_Info, removed: ^i64) -> Error {
+	removed^ += fi.compressed_size
+	// Removes all members with that name, so for the second one there is nothing left.
+	zip_err := zip.remove_entry(zw, fi.path)
+	if zip_err != nil && zip_err != archive.Error(archive.General_Error.Not_Found) {
+		return {kind = .Write_Failed, cause = zip_err}
+	}
+	return {}
+}
+
+// Whether read will accept the size of the new file, which is known only when all members are packed:
+// until the commit the new ones stand behind the old file. The headers of removed ones are not
+// subtracted, so this is a little too high (about 100 bytes for each member that goes).
+@(private = "file")
+check_new_size :: proc(zw: ^zip.Writer, removed: i64) -> Error {
+	if zw.offset + i64(len(zw.central)) - removed > FILE_MAX do return {kind = .Too_Large, limit = FILE_MAX}
+	return {}
 }
 
 // `s.written` must be set: nothing of ours may fail after the commit.
 @(private = "file")
 commit_save :: proc(s: ^Save, zw: ^zip.Writer) -> (retry: bool, err: Error) {
+	if retry, err = commit_file(s.path, zw); err.kind == .None do accept(s)
+	return
+}
+
+@(private = "file")
+commit_file :: proc(path: string, zw: ^zip.Writer) -> (retry: bool, err: Error) {
 	zip_err := zip.commit(zw)
 	zip.close(zw) // closing it again does nothing
 	if zip_err != nil {
 		// After a refused rename the package leaves its temporary file on Windows.
-		when ODIN_OS == .Windows do os.remove(strings.concatenate({s.path, archive.TEMP_SUFFIX}, context.temp_allocator))
+		when ODIN_OS == .Windows do os.remove(strings.concatenate({path, archive.TEMP_SUFFIX}, context.temp_allocator))
 		retry, err = refused(zip_err)
 		// We had the file open for writing, or there was none: somebody has opened it since.
 		if retry do err.kind = .Locked
-		return
 	}
-	accept(s)
-	return false, {}
+	return
 }
 
 // Sleeps a little if there is time left.
@@ -587,12 +726,27 @@ read_into :: proc(r: ^zip.Reader, c: ^Contents, seen: ^Seen, allocator: runtime.
 // On an error `seen` is left as far as it got. The strings of `m` are in context.temp_allocator.
 @(private = "file")
 read_seen_into :: proc(r: ^zip.Reader, seen: ^Seen, allocator: runtime.Allocator) -> (m: Manifest, err: Error) {
-	if zip.info(r).member_count > MEMBERS_MAX do return {}, {kind = .Too_Many_Members, limit = MEMBERS_MAX}
+	seen.manifest, m, err = read_manifest(r, allocator)
+	if err.kind != .None do return
 	seen.exists = true
-	if seen.manifest, err = read_member(r, .Manifest, MANIFEST_PATH, MANIFEST_MAX, allocator); err.kind != .None do return
-	if m, err = parse_manifest(seen.manifest); err.kind != .None do return
 	seen.decisions, err = read_member(r, .Decisions, DECISIONS_PATH, DECISIONS_MAX, allocator)
 	return
+}
+
+// On an error `data` may still be there. The strings of `m` are in context.temp_allocator.
+@(private = "file")
+read_manifest :: proc(r: ^zip.Reader, allocator: runtime.Allocator) -> (data: []byte, m: Manifest, err: Error) {
+	if zip.info(r).member_count > MEMBERS_MAX do return nil, {}, {kind = .Too_Many_Members, limit = MEMBERS_MAX}
+	if data, err = read_member(r, .Manifest, MANIFEST_PATH, MANIFEST_MAX, allocator); err.kind != .None do return
+	m, err = parse_manifest(data)
+	return
+}
+
+@(private = "file")
+read_layout_member :: proc(r: ^zip.Reader, allocator: runtime.Allocator) -> (data: []byte, found: bool, err: Error) {
+	data, err = read_member(r, .Layout, LAYOUT_PATH, LAYOUT_MAX, allocator)
+	if err.kind == .Missing_Member do return nil, false, {}
+	return data, err.kind == .None, err
 }
 
 // On an error `c` is left as far as it got.
@@ -652,7 +806,7 @@ write_member :: proc(zw: ^zip.Writer, member: Member, path: string, data: []byte
 	return {}
 }
 
-@(private = "file")
+// As in Contents.sha256.
 sha256_of :: proc(data: []byte) -> (sum: [32]byte) {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
