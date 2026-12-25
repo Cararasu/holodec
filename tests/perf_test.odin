@@ -29,8 +29,8 @@ LIFT_BUDGET_MS :: #config(HOLODEC_LIFT_BUDGET_MS, 0)
 
 // A hang never reaches the time checks and the runner has no default timeout, so the tests
 // here fail after this (the runner kills the thread; in rare cases, such as a kill
-// while a lock is held, it may still not finish). Other tests have no timeout: the CI job
-// timeouts (both jobs) are the real backstop.
+// while a lock is held, it may still not finish). Only two tests elsewhere set one, too:
+// the CI job timeouts (both jobs) are the real backstop.
 @(private = "file")
 HANG_LIMIT :: 60 * time.Second
 
@@ -243,9 +243,10 @@ time_one_change :: proc(t: ^testing.T, x: ^Claim_Prog) {
 @(test)
 media_unit_fw_long_contradiction_time :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, HANG_LIMIT)
-	// A change takes 5 times as long in the default build. The store that only grows is there for
-	// the log alone, so it gets fewer changes then.
-	EDITS :: 300 when LIFT_BUDGET_MS > 0 else 30
+	// A change takes 5 times as long in the default build. So there are only as many then as one
+	// rebuild takes, and fewer for the store that only grows, which is there for the log alone.
+	// session_long_contradiction_stays_small has many rebuilds.
+	EDITS :: 300 when LIFT_BUDGET_MS > 0 else 12
 	EDITS_GROWING :: 300 when LIFT_BUDGET_MS > 0 else 5
 	for grows in ([?]bool{false, true}) {
 		edits := grows ? EDITS_GROWING : EDITS
@@ -253,7 +254,7 @@ media_unit_fw_long_contradiction_time :: proc(t: ^testing.T) {
 		defer session.error_destroy(&open_err)
 		if !testing.expect(t, s != nil, open_err.text) do return
 		defer session.close(s)
-		// The default needs more than 30 changes for a rebuild.
+		// The default needs more than 30 changes for a rebuild, this one 8.
 		s.growth_limit = grows ? max(int) : 1000
 		CALLED :: u64(0x3270) // and it returns
 		says :: proc(t: ^testing.T, s: ^session.Session, key: facts.Key, value: facts.Value) {

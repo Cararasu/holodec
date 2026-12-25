@@ -40,7 +40,9 @@ Oracle_Cpu :: struct {
 }
 
 // One single-step request. The `call` request has its own struct, encoder and
-// decoder below.
+// decoder below. A new field, also in Oracle_Cpu and Oracle_Window, must go into
+// oracle_encode_step, oracle_same_request and the test
+// oracle_same_request_sees_every_field.
 Oracle_Step_Request :: struct {
 	id:        int,
 	using cpu: Oracle_Cpu,
@@ -202,9 +204,16 @@ oracle_write_windows :: proc(b: ^strings.Builder, ws: []Oracle_Window) {
 
 oracle_write_hex :: proc(b: ^strings.Builder, bytes: []u8) {
 	digits := "0123456789abcdef"
-	for x in bytes {
-		strings.write_byte(b, digits[x >> 4])
-		strings.write_byte(b, digits[x & 0xF])
+	// Many at once: the generator tests encode hundreds of thousands of states.
+	buf: [64]u8
+	for rest := bytes; len(rest) > 0; {
+		n := min(len(rest), len(buf) / 2)
+		for x, i in rest[:n] {
+			buf[2 * i] = digits[x >> 4]
+			buf[2 * i + 1] = digits[x & 0xF]
+		}
+		strings.write_bytes(b, buf[:2 * n])
+		rest = rest[n:]
 	}
 }
 

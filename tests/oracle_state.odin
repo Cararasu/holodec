@@ -11,6 +11,7 @@
 // without generating the ones before it, and chunks can be generated in any order.
 package tests
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:log"
@@ -786,6 +787,77 @@ oracle_fnv :: proc(h: u64, s: string) -> u64 {
 	return h
 }
 
+// Whether two requests are certainly the same, which is much faster than comparing their texts.
+@(private="file")
+oracle_same_request :: proc(a, b: ^Oracle_Step_Request) -> bool {
+	same_windows :: proc(a, b: []Oracle_Window) -> bool {
+		if len(a) != len(b) do return false
+		for w, i in a do if w.addr != b[i].addr || !slice.equal(w.bytes, b[i].bytes) do return false
+		return true
+	}
+	return a.id == b.id && a.cpu == b.cpu && same_windows(a.flash, b.flash) && same_windows(a.data, b.data)
+}
+
+// The determinism test would not notice a field that oracle_same_request or the text leaves out.
+@(test)
+oracle_same_request_sees_every_field :: proc(t: ^testing.T) {
+	// A new field needs a case below.
+	#assert(intrinsics.type_struct_field_count(Oracle_Step_Request) == 4)
+	#assert(intrinsics.type_struct_field_count(Oracle_Cpu) == 6)
+	#assert(intrinsics.type_struct_field_count(Oracle_Window) == 2)
+
+	Change :: enum {
+		None, Id, Pc, Regs, Sreg, Sp, Rampz, Eind,
+		Flash_Count, Flash_Addr, Flash_Bytes, Flash_Length,
+		Data_Count, Data_Addr, Data_Bytes, Data_Length,
+	}
+	// Own memory for every request, so that equal slices are not the same slices.
+	make_request :: proc() -> (r: Oracle_Step_Request) {
+		windows :: proc(addr: int) -> []Oracle_Window {
+			ws := make([]Oracle_Window, 2, context.temp_allocator)
+			for &w, i in ws {
+				w = {addr = addr + 16 * i, bytes = make([]u8, 2, context.temp_allocator)}
+				for &x, j in w.bytes do x = u8(addr + 2 * i + j)
+			}
+			return ws
+		}
+		r = {id = 7, cpu = {pc = 0x1000, sreg = 0x83, sp = 0x08F0, rampz = 1, eind = 1}, flash = windows(0x1000), data = windows(0x200)}
+		for &x, i in r.regs do x = u8(i)
+		return
+	}
+
+	a := make_request()
+	sa := strings.builder_make(context.temp_allocator)
+	oracle_encode_step(&sa, a)
+	for change in Change {
+		b := make_request()
+		switch change {
+		case .None:
+		case .Id:           b.id += 1
+		case .Pc:           b.pc += 2
+		case .Regs:         b.regs[31] ~= 1
+		case .Sreg:         b.sreg ~= 1
+		case .Sp:           b.sp += 1
+		case .Rampz:        b.rampz ~= 1
+		case .Eind:         b.eind ~= 1
+		case .Flash_Count:  b.flash = b.flash[:1]
+		case .Flash_Addr:   b.flash[1].addr += 2
+		case .Flash_Bytes:  b.flash[1].bytes[1] ~= 1
+		case .Flash_Length: b.flash[1].bytes = b.flash[1].bytes[:1]
+		case .Data_Count:   b.data = b.data[:1]
+		case .Data_Addr:    b.data[1].addr += 2
+		case .Data_Bytes:   b.data[1].bytes[1] ~= 1
+		case .Data_Length:  b.data[1].bytes = b.data[1].bytes[:1]
+		}
+		sb := strings.builder_make(context.temp_allocator)
+		oracle_encode_step(&sb, b)
+		same := change == .None
+		testing.expectf(t, oracle_same_request(&a, &b) == same, "%v: oracle_same_request should be %v", change, same)
+		testing.expectf(t, oracle_same_request(&b, &a) == same, "%v: oracle_same_request the other way round should be %v", change, same)
+		testing.expectf(t, (strings.to_string(sa) == strings.to_string(sb)) == same, "%v: the same text should be %v", change, same)
+	}
+}
+
 @(test)
 oracle_states_are_deterministic :: proc(t: ^testing.T) {
 	seed := oracle_test_seed(t) or_else 0
@@ -818,15 +890,24 @@ oracle_states_are_deterministic :: proc(t: ^testing.T) {
 			if !testing.expect(t, oracle_gen_next_chunk(&b, cb) && cb.count == ca.count, "chunk counts differ") do break
 			for i in 0 ..< ca.count {
 				strings.builder_reset(&sa)
-				strings.builder_reset(&sb)
 				oracle_encode_step(&sa, ca.reqs[i])
-				oracle_encode_step(&sb, cb.reqs[i])
-				// The text carries everything else; struct == would compare padding.
+				// The text carries everything else. It is made only if the requests seem to differ, as
+				// struct == could compare padding.
+				same_text := oracle_same_request(&ca.reqs[i], &cb.reqs[i])
+				strings.builder_reset(&sb)
+				if !same_text {
+					oracle_encode_step(&sb, cb.reqs[i])
+					same_text = strings.to_string(sa) == strings.to_string(sb)
+				}
 				x, y := &ca.states[i], &cb.states[i]
-				same := strings.to_string(sa) == strings.to_string(sb) && x.w0 == y.w0 && x.w1 == y.w1 && x.next_size == y.next_size && x.class == y.class
+				same := same_text && x.w0 == y.w0 && x.w1 == y.w1 && x.next_size == y.next_size && x.class == y.class
 				if !same {
 					differ += 1
-					if differ <= 5 do testing.expectf(t, false, "%s state %d differs:\n%s\n%s", mcu, x.index, strings.to_string(sa), strings.to_string(sb))
+					if differ <= 5 {
+						testing.expectf(t, false, "%s state %d differs:\n%s\n%s\nw0 %04x w1 %04x next_size %d class %d\nw0 %04x w1 %04x next_size %d class %d", mcu, x.index,
+							strings.to_string(sa), same_text ? "(the same text)" : strings.to_string(sb),
+							x.w0, x.w1, x.next_size, x.class, y.w0, y.w1, y.next_size, y.class)
+					}
 				}
 				hash = oracle_fnv(hash, strings.to_string(sa))
 				for k, j in picks {
