@@ -1,0 +1,189 @@
+// Package web answers the requests of the website, as plain data in and out: no socket, no thread, no
+// printing. A program receives a request, fills a Request, and sends what respond gives:
+//
+//	app := web.App{session = s, state = 1, port = 8017}     // after session.update(s)
+//	answer := web.respond(&app, request, request_allocator)
+//	...                                                     // send status, all headers, body
+//
+// The paths are described in src/README.md, "Website".
+package web
+
+import "core:encoding/json"
+import "core:mem"
+import "core:mem/virtual"
+import "core:os"
+import "core:strings"
+import "../export"
+import "../session"
+
+// What the requests are answered from. respond only reads it. One thread at a time, like the session.
+App :: struct {
+	session:      ^session.Session, // after an update
+	// Goes up when `session` is replaced by another one, so that a page never mixes two of them.
+	state:        int,
+	port:         int,              // the one that is really listened on; the checks compare with it
+	reload_error: string,           // why a changed project could not be loaded, "" if nothing is wrong
+}
+
+// All values as they were sent. Of a header that may be there several times, all of them: the checks
+// refuse more than one.
+Request :: struct {
+	method:      string,
+	target:      string,   // with the query: "/api/function?entry=0x0610"
+	hosts:       []string, // Host
+	origins:     []string, // Origin
+	fetch_sites: []string, // Sec-Fetch-Site
+	body:        []u8,
+}
+
+Header :: struct {
+	name, value: string,
+}
+
+Response :: struct {
+	status:  int,
+	headers: [dynamic; 8]Header, // all but those about the connection and the length
+	body:    []u8,               // for HEAD the one of GET: send only its length
+}
+
+// Never fails: every error is an answer. The body is in `allocator` or a constant, and the headers are
+// constants. Nothing points into the session or the request, so both may be gone when it is sent.
+respond :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> (out: Response) {
+	answer, refused := check(a, r)
+	if !refused do answer = route(a, r, allocator)
+
+	// The only place that makes a Response, so no answer is without these.
+	out.status, out.body = answer.status, answer.body
+	append(&out.headers, ..FIXED_HEADERS[:])
+	append(&out.headers, Header{"Content-Type", answer.content_type})
+	if answer.allow != "" do append(&out.headers, Header{"Allow", answer.allow})
+	return
+}
+
+@(rodata)
+FIXED_HEADERS := [?]Header{
+	// Nothing but our own files, and no script or style inside a page: even if text from a binary got into
+	// the page as markup, it could not run or send anything.
+	{"Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+	{"X-Content-Type-Options", "nosniff"},
+	{"Cross-Origin-Resource-Policy", "same-origin"},
+	{"Referrer-Policy", "no-referrer"},
+	{"Cache-Control", "no-store"}, // firmware does not belong into the cache of a browser
+}
+
+// --- private ----------------------------------------------------------------------------
+
+@(private)
+Answer :: struct {
+	status:       int,
+	content_type: string,
+	body:         []u8,
+	allow:        string, // only with 405
+}
+
+@(private)
+TEXT :: "text/plain; charset=utf-8"
+@(private = "file")
+JSON :: "application/json"
+
+// `text` is a constant.
+@(private)
+text_answer :: proc(status: int, text: string, allow := "") -> Answer {
+	return {status, TEXT, transmute([]u8)text, allow}
+}
+
+// For a request that has passed the checks.
+@(private = "file")
+route :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Answer {
+	path, _, query := strings.partition(r.target, "?")
+	for file in STATIC_FILES {
+		if path != file.path do continue
+		if _, ok := parse_query(query, {}, {}); !ok do return bad_query(a, allocator)
+		return {status = 200, content_type = file.content_type, body = file.body}
+	}
+
+	allowed, needed: bit_set[Param]
+	switch path {
+	case "/api/state", "/api/program", "/api/facts", "/api/export":
+	case "/api/function": allowed, needed = {.Entry, .Ir}, {.Entry}
+	case "/api/listing":  allowed, needed = {.From, .Count, .Ir}, {.From, .Count}
+	case:                 return error_answer(a, 404, "there is nothing at this address", allocator)
+	}
+	q, ok := parse_query(query, allowed, needed)
+	if !ok do return bad_query(a, allocator)
+
+	s := a.session
+	if path == "/api/state" {
+		part := State_Part{binary = s.binary_name, revision = s.revision}
+		if s.state_from != "" do part.project = os.base(s.state_from)
+		if a.reload_error != "" do part.reload_error = a.reload_error
+		return json_answer(200, Part_Answer(State_Part){export.VERSION, a.state, part}, allocator)
+	}
+
+	// Without results there is nothing to export, see package export.
+	if s.analysis.outcome.kind == .Fact do return error_answer(a, 500, "the analysis has failed, there are no results", allocator)
+
+	// The parts hold texts of the session. Only what is written from them leaves this proc. The pages
+	// come from the system, not from `allocator`: no test sees it if they are not freed.
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	scratch := virtual.arena_allocator(&arena)
+	switch path {
+	case "/api/program":
+		return json_answer(200, Part_Answer(export.Program_Part){export.VERSION, a.state, export.program_part(s, scratch)}, allocator)
+	case "/api/function":
+		part, found := export.function_part(s, q.entry, {ir = q.ir}, scratch)
+		if !found do return error_answer(a, 404, "there is no function at this entry", allocator)
+		return json_answer(200, Part_Answer(export.Function_Part){export.VERSION, a.state, part}, allocator)
+	case "/api/listing":
+		part := export.listing_part(s, q.from, q.count, {ir = q.ir}, scratch)
+		return json_answer(200, Part_Answer(export.Listing_Part){export.VERSION, a.state, part}, allocator)
+	case "/api/facts":
+		return json_answer(200, Part_Answer(export.Facts_Part){export.VERSION, a.state, export.facts_part(s, scratch)}, allocator)
+	}
+	return json_answer(200, export.document(s, {}, scratch), allocator) // the same bytes as with -json=
+}
+
+@(private = "file")
+Part_Answer :: struct($Part: typeid) {
+	holodec_export: int, // export.VERSION
+	state:          int, // App.state
+	using _:        Part, // the JSON has its fields beside ours only if it is called _
+}
+
+@(private = "file")
+State_Part :: struct {
+	binary:       string,
+	project:      Maybe(string), // the file the decisions were read from, without its folder; null: none
+	revision:     i64,           // of that project, 0 without one
+	reload_error: Maybe(string),
+}
+
+// With `state`: a function can be gone because the page still shows an older one.
+@(private = "file")
+Error_Part :: struct {
+	error: string,
+}
+
+// `text` is a constant, and says nothing that was in the request.
+@(private = "file")
+error_answer :: proc(a: ^App, status: int, text: string, allocator: mem.Allocator) -> Answer {
+	return json_answer(status, Part_Answer(Error_Part){export.VERSION, a.state, {text}}, allocator)
+}
+
+@(private = "file")
+bad_query :: proc(a: ^App, allocator: mem.Allocator) -> Answer {
+	return error_answer(a, 400, "the part of the address after ? is not valid", allocator)
+}
+
+@(private = "file")
+json_answer :: proc(status: int, value: any, allocator: mem.Allocator) -> Answer {
+	sb: strings.Builder
+	sb.buf.allocator = allocator
+	err: json.Marshal_Error = export.write(&sb, value)
+	if err != nil { // only a lack of memory, see export.to_json
+		strings.builder_destroy(&sb)
+		return text_answer(500, "out of memory\n")
+	}
+	return {status = status, content_type = JSON, body = sb.buf[:]}
+}

@@ -281,7 +281,6 @@ expect_same_parts :: proc(t: ^testing.T, s: ^session.Session, doc: json.Value, o
 }
 
 // A value whose text does not depend on the order in a map.
-@(private = "file")
 canonical :: proc(v: json.Value) -> string {
 	sb := strings.builder_make(context.temp_allocator)
 	err := json.marshal_to_builder(&sb, v, {spec = .JSON, sort_maps_by_key = true})

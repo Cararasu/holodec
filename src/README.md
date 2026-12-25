@@ -19,6 +19,7 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
     session  the library for programs built on holodec: open, change facts,
              update, save
     export   what a session has found as JSON; only reads a session
+    web      the requests and answers of the website, without a server
 L2+          signatures, SSA, AST: not written yet
 ```
 
@@ -707,6 +708,41 @@ without writing; the command line asks it before `-save`, so a refused name save
 save and before `-export`, whose new file would be in the way of a second try. `-json=-` writes the same bytes to stdout
 and leaves out the listing; notes go to stderr. Without entry points (exit code 2) there is no JSON, and
 `.Not_Converged` is only a warning.
+
+## Website
+
+Package `web` answers the requests of the website from a session (`web.App`), in the JSON of the export. It
+knows no sockets: `web.respond` gets a `Request` and gives a `Response`, both plain data, so the tests
+need no server. There is no program that uses it yet.
+
+| path | answer |
+|---|---|
+| `/`, `/app.css`, `/app.js` | the files in `src/web/static`, which are built into the program (`STATIC_FILES`) |
+| `/api/state` | `binary`, `project` (the file the decisions were read from, or null), its `revision`, `reload_error` or null |
+| `/api/program` | `program`, `warnings`, `symbols`, `call_graph`, and `functions` without their blocks |
+| `/api/function?entry=0x0610[&ir=1]` | `function` with its own blocks, and its `instructions` |
+| `/api/listing?from=0x0000&count=200[&ir=1]` | up to `count` (1 to 500) blocks of the listing, their `instructions`, and `next` |
+| `/api/facts` | `facts`, `suppressed`, `disabled_sources` |
+| `/api/export` | the whole document, the same bytes as from `-json=FILE` |
+
+* **Every JSON answer of `respond`** starts with `holodec_export` and, except for `/api/export`, `state`: the number of the
+  session it comes from (`App.state`). A page must not mix answers with different ones.
+* **Checks,** before anything else: the target starts with `/`; exactly one `Host`, which is `127.0.0.1:PORT` or
+  `localhost:PORT` with the port that is really used; no `Origin` or exactly one with such a host; no
+  `Sec-Fetch-Site` or exactly one that is `same-origin` or `none`. Otherwise the answer is 403. They keep out other
+  websites, not other programs on the same computer. A method other than GET and HEAD is a 405.
+* **Queries are strict:** a name that the path does not know or that is there twice, a missing one, and a value in
+  another form than above are a 400. A path or function that does not exist is a 404. After the update error
+  `.Fact` there are no results, and all that needs them is a 500. These errors are JSON with `state` and `error`,
+  the ones of the checks are plain text. None repeats anything from the request.
+* **`respond` adds the fixed headers** (`FIXED_HEADERS`: content security policy, `no-store` and others) to every
+  answer it gives; there is never a CORS header. Whoever sends an answer sends all its headers. For HEAD the body is the
+  one of GET, of which only the length may be sent.
+* **Memory:** the body is in the allocator given to `respond` or a constant. Nothing points into the session or the
+  request.
+* **Text from binaries is hostile.** The server puts it only into JSON. The page may only use `textContent` and
+  `createElement` for it; `web_page_has_nothing_forbidden` searches the files for anything else, for scripts inside
+  the page, and for addresses of other websites.
 
 ## Project container
 
