@@ -211,8 +211,9 @@ top of a newer revision is refused (test).
       disassembly, call graph, facts with their sources. It keeps one session in memory.
 - [ ] It listens on the local machine only and rejects requests that come from other
       websites (check `Host` and `Origin`).
-- [ ] Decide: write a small HTTP server on `core:net` or use a third-party library. Odin has
-      no HTTP server of its own.
+- [ ] Use Odin's own `core:http/server`. It listens on 127.0.0.1 by default, but does not check
+      `Host` and `Origin`: that is ours. Handlers run on several threads unless `thread_count`
+      is 1, and a session is for one thread at a time.
 
 **Exit (2.4):** the website shows the same functions and blocks as the CLI for a corpus
 binary (both compared with the JSON export in a test); a request with a foreign `Origin` is
