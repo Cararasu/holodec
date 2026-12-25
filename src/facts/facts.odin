@@ -598,19 +598,17 @@ write_subject :: proc(sb: ^strings.Builder, s: Subject, a: ^arch.Architecture = 
 		if a != nil && int(l.reg) < len(a.registers) do fmt.sbprintf(sb, " %s", a.registers[l.reg].name)
 		else do fmt.sbprintf(sb, " reg %d", l.reg)
 	case .Memory:
-		fmt.sbprintf(sb, " [space %d 0x%04x, %d bytes]", l.space, l.addr, l.size)
+		if a != nil && int(l.space) < len(a.spaces) do fmt.sbprintf(sb, " [%s", a.spaces[l.space].name)
+		else do fmt.sbprintf(sb, " [space %d", l.space)
+		fmt.sbprintf(sb, " 0x%04x, %d bytes]", l.addr, l.size)
 	}
 }
 
 write_value :: proc(sb: ^strings.Builder, v: Value) {
 	switch x in v {
 	case Entry_Info:
-		if !x.is_entry {
-			strings.write_string(sb, "not an entry")
-			break
-		}
-		strings.write_string(sb, "entry")
-		if x.name != "" do fmt.sbprintf(sb, " %s", x.name)
+		strings.write_string(sb, x.is_entry ? "entry" : "not an entry")
+		if x.name != "" do fmt.sbprintf(sb, x.is_entry ? " %s" : ", name %s", x.name)
 		if x.size != 0 do fmt.sbprintf(sb, " (%d bytes)", x.size)
 	case No_Return_Info:
 		strings.write_string(sb, x.no_return ? "does not return" : "returns")

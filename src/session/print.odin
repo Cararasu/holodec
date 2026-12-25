@@ -37,7 +37,9 @@ write_listing :: proc(sb: ^strings.Builder, s: ^Session, show_ir := false) {
 		fmt.sbprintfln(sb, "; could not lift 0x%04x: %s", addr, blocks.instr(&s.code, s.code.by_addr[addr]).text)
 	}
 	if s.state_from != "" {
-		fmt.sbprintf(sb, "; project: %s (%d user fact%s", s.state_from, s.state_facts, s.state_facts == 1 ? "" : "s")
+		fmt.sbprintf(sb, "; project: %s (", s.state_from)
+		if s.imported do strings.write_string(sb, "facts replaced by an import")
+		else do fmt.sbprintf(sb, "%d user fact%s", s.state_facts, s.state_facts == 1 ? "" : "s")
 		for row, o in option_names {
 			if o in s.state_options do fmt.sbprintf(sb, ", %s", row.text)
 		}

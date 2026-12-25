@@ -51,15 +51,13 @@ import "core:unicode/utf8"
 import "../arch"
 
 PROJECT_VERSION :: 1
-PROJECT_SUFFIX :: ".holodec.json"
 // The note of a loaded user fact whose file entry has none; never written back.
 PROJECT_NOTE :: "project file"
 
 Project_Error_Kind :: enum u8 {
 	None,
-	Not_Found,        // project_load: no file at the path, i.e. "no project yet"
-	Read_Failed,      // see Project_Error.os_err
-	Write_Failed,     // see Project_Error.os_err
+	Not_Found,        // this and the next: for package session, which reads the files; see os_err
+	Read_Failed,
 	Encode_Failed,    // the JSON writer failed, or a name or note is not valid UTF-8
 	Not_Json,         // not valid JSON (also: a malformed number or string escape, nesting
 	                  // deeper than PROJECT_DEPTH_MAX), or text after the document
@@ -103,7 +101,7 @@ Project_Error :: struct {
 	index:    int, // entry index within the section; 0 for Document
 	field:    string,
 	fact:     Error,    // for Bad_Fact
-	os_err:   os.Error, // for Not_Found, Read_Failed, Write_Failed
+	os_err:   os.Error, // for Not_Found, Read_Failed
 	name_buf: [PROJECT_NAME_MAX]u8,
 	name_len: u8,
 }
@@ -143,11 +141,6 @@ Project_File :: struct {
 	facts:            []File_Fact `json:"facts"`,
 	suppressed:       []File_Fact `json:"suppressed"`,
 	disabled_sources: []string    `json:"disabled_sources"`,
-}
-
-// `<binary path>.holodec.json`, owned by the caller.
-project_path :: proc(binary_path: string, allocator := context.allocator) -> string {
-	return strings.concatenate({binary_path, PROJECT_SUFFIX}, allocator)
 }
 
 // The user facts (including disabled ones), suppressions and disabled sources of `fs` as a
@@ -312,40 +305,6 @@ project_from_json :: proc(fs: ^Store, data: []byte, a: ^arch.Architecture) -> Pr
 	return {}
 }
 
-// Reads and applies a project file. A missing file gives .Not_Found, which callers treat as
-// "no project yet"; nothing changes in `fs` then either.
-project_load :: proc(fs: ^Store, path: string, a: ^arch.Architecture) -> Project_Error {
-	data, rerr := os.read_entire_file(path, context.allocator)
-	defer delete(data) // a read that fails halfway (a directory) returns memory, too
-	if rerr != nil {
-		kind := Project_Error_Kind.Read_Failed
-		if rerr == os.General_Error.Not_Exist do kind = .Not_Found
-		return {kind = kind, os_err = rerr}
-	}
-	return project_from_json(fs, data, a)
-}
-
-// Writes the project file for `fs`, replacing any file at `path`. The data goes to
-// `path + ".tmp"` first and is then renamed over `path` (rename replaces an existing file on
-// Windows and POSIX), so a failed write leaves the old file intact instead of a truncated one
-// that every later run would refuse to load.
-project_save :: proc(fs: ^Store, path: string, a: ^arch.Architecture) -> Project_Error {
-	data, err := project_to_json(fs, a)
-	if err.kind != .None do return err
-	defer delete(data)
-	tmp := strings.concatenate({path, ".tmp"})
-	defer delete(tmp)
-	if werr := os.write_entire_file(tmp, data); werr != nil {
-		os.remove(tmp)
-		return {kind = .Write_Failed, os_err = werr}
-	}
-	if rerr := os.rename(tmp, path); rerr != nil {
-		os.remove(tmp)
-		return {kind = .Write_Failed, os_err = rerr}
-	}
-	return {}
-}
-
 // One line for the user, e.g. "facts[2]: unknown register (field reg)".
 write_project_error :: proc(sb: ^strings.Builder, e: Project_Error) {
 	switch e.section {
@@ -362,7 +321,6 @@ write_project_error :: proc(sb: ^strings.Builder, e: Project_Error) {
 	case .None:             label = "no error"
 	case .Not_Found:        label = "file not found"
 	case .Read_Failed:      label = "cannot read file"
-	case .Write_Failed:     label = "cannot write file"
 	case .Encode_Failed:    label = "cannot encode JSON"
 	case .Not_Json:         label = "not valid JSON"
 	case .Duplicate_Field:  label = "field given twice"
@@ -920,8 +878,7 @@ value_from_file :: proc(ff: ^File_Fact, present: Fields, kind: Kind, value: ^Val
 
 // "0x" followed by hex digits, or decimal digits; at most 64 bits. Stricter than
 // strconv.parse_u64_maybe_prefixed, which wraps on overflow and accepts '_'. Also used for
-// command-line addresses (cli.odin), so both accept the same syntax.
-@(private)
+// command-line addresses (cli.odin, and -forget= in package session), so all accept the same syntax.
 parse_number :: proc(s: string) -> (v: u64, ok: bool) {
 	digits := s
 	base: u64 = 10

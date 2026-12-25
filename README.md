@@ -59,6 +59,50 @@ are addresses, so another build of the binary is refused; `-replace-binary` uses
 `-save` puts it in the place of the old one. The older `<file>.holodec.json` is still read. The first
 `-save` makes a project from it and leaves it as it is.
 
+### Looking at saved decisions and undoing them
+
+```
+build/holodec.exe -decisions fw.hex.holodec      # one line each, with the flag that removes it
+build/holodec.exe fw.hex -forget=0x106 -save     # removes all facts on that address
+build/holodec.exe fw.hex -forget=all -save
+build/holodec.exe fw.hex -export=fw.json         # facts, suppressions and disabled sources as JSON
+build/holodec.exe fw.hex -import=fw.json -save   # replaces the ones in the project
+```
+
+`-export` does not write over a file, nor to a name that would be read as the project or that a save
+uses. The JSON has neither the firmware nor the device in it.
+
+### Projects in git
+
+Git cannot compare zip files, but it can compare what `-decisions` prints. In `.gitattributes`:
+
+```
+*.holodec diff=holodec
+```
+
+and once in every clone, with `holodec` in the `PATH` (or its full path):
+
+```
+git config diff.holodec.textconv "holodec -decisions"
+```
+
+Then `git diff`, `git log -p` and `git show` list the changed decisions. (A change of the binary alone shows
+no lines. If one of the projects is damaged or was made by a newer holodec, `git diff` stops there with
+"unable to read files to diff"; `git diff --no-textconv` then names the changed files.)
+
+If two branches have changed a project, export the three versions, merge the text and import it (in Git
+Bash on Windows, as `>` in Windows PowerShell damages a binary file):
+
+```
+git show :1:fw.hex.holodec > base.holodec        # :2: is ours, :3: is theirs
+holodec base.holodec -export=base.json           # the same for ours and theirs
+git merge-file ours.json base.json theirs.json
+holodec fw.hex.holodec -import=ours.json -save   # fw.hex.holodec is still our version
+git add fw.hex.holodec
+```
+
+Device and options are not in the JSON: compare the output of `-decisions` for these.
+
 ## License
 
 See [LICENSE](LICENSE).

@@ -1,6 +1,5 @@
 package tests
 
-import "core:os"
 import "core:strings"
 import "core:testing"
 import "../src/arch"
@@ -357,7 +356,7 @@ project_doc_with_notes :: proc() -> string {
 
 // The reader refuses invalid UTF-8, so the writer must not produce it.
 @(test)
-project_save_refuses_invalid_utf8 :: proc(t: ^testing.T) {
+project_to_json_refuses_invalid_utf8 :: proc(t: ^testing.T) {
 	Case :: struct {
 		name, note, field: string,
 	}
@@ -389,34 +388,16 @@ project_suppression_survives_reload :: proc(t: ^testing.T) {
 	testing.expect_value(t, facts.disable(&fs, h), facts.Error.None)
 	facts.set_source_enabled(&fs, .Calling_Convention, false)
 
-	// Through a file, to cover project_save and project_load.
-	path := "build/project_suppression_survives_reload.holodec.json"
-	testing.expect_value(t, facts.project_save(&fs, path, avr.architecture()).kind, facts.Project_Error_Kind.None)
-	defer os.remove(path)
-
-	back: facts.Store
-	facts.store_init(&back)
+	data, err := facts.project_to_json(&fs, avr.architecture())
+	defer delete(data)
+	testing.expect_value(t, err.kind, facts.Project_Error_Kind.None)
+	back := reload(t, data)
 	defer facts.store_destroy(&back)
-	testing.expect_value(t, facts.project_load(&back, path, avr.architecture()).kind, facts.Project_Error_Kind.None)
 	h2, _ := facts.add(&back, k, facts.Entry_Info{is_entry = true}, .Heuristic, "vector slot 2")
 	f, _ := facts.get(&back, h2)
 	testing.expect_value(t, f.state, facts.Fact_State.Disabled)
 	testing.expect_value(t, facts.winner(&back, k), facts.Fact_Id(0))
 	testing.expect(t, !facts.source_enabled(&back, .Calling_Convention))
-}
-
-@(test)
-project_load_missing_file_is_not_found :: proc(t: ^testing.T) {
-	fs: facts.Store
-	facts.store_init(&fs)
-	defer facts.store_destroy(&fs)
-	err := facts.project_load(&fs, "build/no_such_dir/no_such_file.holodec.json", avr.architecture())
-	testing.expect_value(t, err.kind, facts.Project_Error_Kind.Not_Found)
-	testing.expect_value(t, fs.generation, u64(0))
-
-	p := facts.project_path("workingdir/fibrec.hex")
-	defer delete(p)
-	testing.expect_value(t, p, "workingdir/fibrec.hex.holodec.json")
 }
 
 @(test)
@@ -450,40 +431,4 @@ project_error_names_unknown_field :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.to_string(sb), messages[i])
 	}
 	testing.expect_value(t, len(fs.facts), 0)
-}
-
-@(test)
-project_save_replaces_existing_file :: proc(t: ^testing.T) {
-	path := "build/project_save_replaces_existing_file.holodec.json"
-	tmp := "build/project_save_replaces_existing_file.holodec.json.tmp"
-	testing.expect_value(t, os.write_entire_file(path, "old contents, not a project"), nil)
-	defer os.remove(path)
-
-	fs: facts.Store
-	facts.store_init(&fs)
-	defer facts.store_destroy(&fs)
-	user_ok(t, &fs, .Function_Entry, facts.code(0x28), facts.Entry_Info{is_entry = true})
-	want, werr := facts.project_to_json(&fs, avr.architecture())
-	testing.expect_value(t, werr.kind, facts.Project_Error_Kind.None)
-	defer delete(want)
-
-	testing.expect_value(t, facts.project_save(&fs, path, avr.architecture()).kind, facts.Project_Error_Kind.None)
-	got, rerr := os.read_entire_file(path, context.allocator)
-	testing.expect_value(t, rerr, nil)
-	testing.expect_value(t, string(got), string(want))
-	delete(got)
-	testing.expect(t, !os.exists(tmp), "the temporary file is left behind")
-
-	// A failed write (here: the temporary name is a non-empty directory) keeps the old file.
-	testing.expect_value(t, os.make_directory(tmp), nil)
-	blocker := "build/project_save_replaces_existing_file.holodec.json.tmp/keep"
-	testing.expect_value(t, os.write_entire_file(blocker, "x"), nil)
-	defer os.remove(tmp)
-	defer os.remove(blocker)
-	user_ok(t, &fs, .No_Return, facts.function(0x106), facts.No_Return_Info{no_return = true})
-	testing.expect_value(t, facts.project_save(&fs, path, avr.architecture()).kind, facts.Project_Error_Kind.Write_Failed)
-	got, rerr = os.read_entire_file(path, context.allocator)
-	testing.expect_value(t, rerr, nil)
-	testing.expect_value(t, string(got), string(want))
-	delete(got)
 }

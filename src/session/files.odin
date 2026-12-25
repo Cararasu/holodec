@@ -1,6 +1,7 @@
 package session
 
 import "core:fmt"
+import "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -9,7 +10,7 @@ import "../avr"
 import "../facts"
 import "../project"
 
-// Which files open reads, and what each of them is.
+// Which files open and import_file read, and what each of them is.
 
 @(private = "file")
 File_Kind :: enum u8 {
@@ -48,7 +49,7 @@ take :: proc(from: ^$T) -> T {
 
 // Finds and reads the project and the binary, compares them, and puts the decisions into the still
 // empty fact store. Sets all binary_ and state_ fields of `s`, revision and seen, and adds the saved
-// device, overrides and options to the given ones.
+// device, overrides and options to the given ones. All without what is to be forgotten.
 @(private)
 load_files :: proc(s: ^Session, o: Open_Options) -> Error {
 	binary, state: File
@@ -82,8 +83,7 @@ load_files :: proc(s: ^Session, o: Open_Options) -> Error {
 		if o.state_path != "" {
 			s.state_path = strings.clone(o.state_path)
 		} else if !has_bytes {
-			// The only place that knows the default name.
-			s.state_path = strings.concatenate({o.binary_path, PROJECT_SUFFIX})
+			s.state_path = strings.clone(default_project(o.binary_path))
 		}
 		if s.state_path != "" {
 			state = read_file(s.state_path, s.lock_wait)
@@ -105,9 +105,11 @@ load_files :: proc(s: ^Session, o: Open_Options) -> Error {
 		if state.kind == .Old_Json do return no_binary_in_old_file_error(path)
 	}
 
+	forget_all := is_forgotten(o.forget, {kind = .All})
+	unreadable := false // the decisions, which does not matter if all are forgotten
 	switch state.kind {
 	case .None:
-		if o.state_must_exist {
+		if o.state_must_exist || len(o.forget) > 0 {
 			if s.state_path == "" do return no_state_file_error()
 			return state_error(s.state_path, {kind = .Not_Found, os_err = state.os_err})
 		}
@@ -120,14 +122,16 @@ load_files :: proc(s: ^Session, o: Open_Options) -> Error {
 		if state.err.kind != .None do return container_error(s.state_from, state.err)
 		s.state_is_old = s.state_path == s.state_from
 		if err := facts.project_from_json(&s.fs, state.data, avr.architecture()); err.kind != .None {
-			return state_error(s.state_from, err)
+			if !forget_all do return state_error(s.state_from, err)
+			unreadable = true
 		}
 	case .Project:
 		if state.err.kind != .None do return container_error(s.state_from, state.err)
 		c := &state.contents
-		if err := add_saved_options(s, c); err.kind != .None do return err
+		if err := add_saved_options(s, c, o.forget); err.kind != .None do return err
 		if err := facts.project_from_json(&s.fs, c.decisions, avr.architecture()); err.kind != .None {
-			return state_error(s.state_from, err, project.DECISIONS_PATH)
+			if !forget_all do return state_error(s.state_from, err, project.DECISIONS_PATH)
+			unreadable = true
 		}
 		if s.state_path != s.state_from { // a project at the name of the old JSON file
 			delete(s.state_path)
@@ -136,6 +140,7 @@ load_files :: proc(s: ^Session, o: Open_Options) -> Error {
 		s.seen = take(&state.seen)
 		s.revision = c.revision
 	}
+	if err := forget_saved(s, o.forget, &state.contents, unreadable); err.kind != .None do return err
 	s.state_facts = len(facts.user_facts(&s.fs, context.temp_allocator))
 	if state.kind == .Project && strings.has_suffix(s.state_path, PROJECT_SUFFIX) {
 		old_path := strings.concatenate({s.state_path, OLD_SUFFIX}, context.temp_allocator)
@@ -197,18 +202,56 @@ quoted :: proc(path: string) -> string {
 	return strings.contains(path, " ") ? fmt.tprintf(`"%s"`, path) : path
 }
 
-// Says how to go on with the decisions: load_files takes them from P.holodec.json if there is no
-// P.holodec.
+// Says how to go on with the decisions in it. A file that has the name of a project is in the way of
+// the one to be made, so it must be renamed first.
 @(private)
 old_state_error :: proc(s: ^Session) -> Error {
-	name := strings.trim_suffix(s.state_path, OLD_SUFFIX)
-	way_out: string
-	if name != s.state_path && strings.has_suffix(name, PROJECT_SUFFIX) && !os.exists(project.full_path(name)) {
-		way_out = fmt.tprintf("name %s as the project file instead, then saving makes it with these decisions", name)
-	} else {
-		way_out = "copy it to NEW.holodec.json (any NEW without a file NEW.holodec beside it) and name NEW.holodec as the project file, then saving makes it with these decisions"
+	TEXT :: "%s: an old project file (JSON) is only read, never changed; to save its decisions in a project, "
+	path := s.state_path
+	stem_len := len(path) - len(PROJECT_SUFFIX)
+	has_suffix := stem_len >= 0 && strings.equal_fold(path[stem_len:], PROJECT_SUFFIX)
+	if has_suffix || s.binary_path != "" && project.same_path(path, default_project(s.binary_path)) {
+		renamed := strings.concatenate({has_suffix ? path[:stem_len] : path, OLD_SUFFIX}, context.temp_allocator)
+		return make_error(.State_Old, TEXT + "rename it, e.g. to %s, and add -import=%s", path, renamed, quoted(renamed))
 	}
-	return make_error(.State_Old, "%s: an old project file (JSON) is only read, never changed; %s", s.state_path, way_out)
+	return make_error(.State_Old, TEXT + "use -import=%s instead of -project; it replaces the decisions in the project, if there is one already", path, quoted(path))
+}
+
+// The project of a binary, if no other is named. In context.temp_allocator.
+@(private)
+default_project :: proc(binary_path: string) -> string {
+	return strings.concatenate({binary_path, PROJECT_SUFFIX}, context.temp_allocator)
+}
+
+// Replaces the decisions by those in a file, see import_decisions. The file is one that
+// export_decisions made, an old project file, or a project, of which only the decisions are used. A
+// project knows its binary, so one with another binary is refused with .Binary_Changed.
+import_file :: proc(s: ^Session, path: string) -> Error {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context = enter(s.allocator, &scratch)
+
+	f := read_file(path, s.lock_wait)
+	defer file_destroy(&f)
+	if f.err.kind != .None {
+		err := container_error(path, f.err)
+		if err.kind == .State do err.kind = .Import
+		return err
+	}
+	switch f.kind {
+	case .None:
+		return state_error(path, {kind = .Not_Found, os_err = f.os_err}, kind = .Import)
+	case .Unread:
+		return state_error(path, {kind = .Read_Failed, os_err = f.os_err}, kind = .Import)
+	case .Old_Json, .Other: // for .Other this says what is wrong with it
+		return replace_decisions(s, f.data, path)
+	case .Project:
+		if !slice.equal(f.contents.binary, s.binary_data) {
+			return make_error(.Binary_Changed, "%s is a project for another binary, so its addresses may be wrong here: to use its decisions anyway, -export them from it and import that file", path)
+		}
+		return replace_decisions(s, f.contents.decisions, path, project.DECISIONS_PATH)
+	}
+	return {}
 }
 
 // Reads the file and finds out what it is. While another program is using it, tries again for up to

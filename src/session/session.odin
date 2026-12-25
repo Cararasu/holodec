@@ -75,6 +75,12 @@ Open_Options :: struct {
 	device:           string,
 	overrides:        avr.Overrides, // added to the saved ones, unless a device is given
 	options:          Options,       // added to the saved ones
+	// Saved decisions to leave out, before anything else is added or chosen: so a device given here is
+	// not lost with a forgotten one. If one of them is not saved, or there is no state file, open fails.
+	// The next save takes them out of the file. What is forgotten need not be valid: .Device also helps
+	// if this version does not know the saved device or an override, .All also with unknown options and
+	// invalid decisions.
+	forget:           []Forget,
 	// How long open and save wait for a program that uses the file; nil: project.WAIT_MAX.
 	lock_wait:        Maybe(time.Duration),
 }
@@ -85,13 +91,14 @@ Open_Options :: struct {
 // options are fixed until close. Never copy a Session: it holds pointers into itself.
 //
 // Pointers and slices into it, and ids from it, are valid until:
-// - analysis, code: the next update;
-// - fs: the next update or change of a fact. Facts are named by key and source here because a
+// - analysis, code: the next update or import;
+// - fs: the next update, import or change of a fact. Facts are named by key and source here because a
 //   Fact_Id lasts no longer either: update may move the decisions to a new store, where the same
 //   id is another fact;
 // - the rest: close.
 //
-// After a change and before the next update, analysis still has the results from before.
+// After a change and before the next update, analysis still has the results from before; after an
+// import it is empty.
 Session :: struct {
 	bin:          loader.Binary,
 	cfg:          avr.Config,      // fe points at cfg and at bin.memory, code points at fe
@@ -106,7 +113,8 @@ Session :: struct {
 	binary_data:  []u8,            // the binary, byte for byte
 	state_path:   string,          // the file save writes, "" if there is none
 	state_from:   string,          // the file open has read, "" if there was none
-	state_facts:  int,             // how many user facts it had
+	state_facts:  int,             // how many user facts open has taken from it
+	imported:     bool,            // an import has replaced them since
 	state_note:   string,          // what the user should know about these files, "" if nothing; see save
 	state_is_old: bool,            // state_path is an old JSON file, so save refuses
 	revision:     i64,             // of the project as last read or saved, 0 before there is one
@@ -282,8 +290,8 @@ update :: proc(s: ^Session) -> functions.Update_Error {
 // next save compares again.
 //
 // An old JSON file is never written: it stays beside the project that the first save makes, which
-// state_note then says, or if it was named by state_path the error is .State_Old. Every other save
-// clears state_note.
+// state_note then says, or if it was named by state_path the error is .State_Old, see import_file.
+// Every other save clears state_note.
 //
 // It does not look at the results. A program that wants to refuse decisions that leave no entry
 // checks that itself, after update.
@@ -306,7 +314,7 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 	delete(s.state_note)
 	s.state_note = ""
 	if first && s.state_from != "" { // only an old JSON file is read without being the one to save to
-		s.state_note = fmt.aprintf("wrote %s with the decisions of %s, which is no longer used", s.state_path, s.state_from)
+		s.state_note = fmt.aprintf("wrote %s, so %s is no longer used", s.state_path, s.state_from)
 	}
 	return {}
 }
@@ -316,7 +324,7 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 // The context for the body of a public proc: what is kept goes to the session's allocator, and
 // scratch to an arena the proc frees at its end. The packages below leave scratch in
 // context.temp_allocator, which nobody may ever free in a program that runs for long.
-@(private = "file")
+@(private)
 enter :: proc(allocator: mem.Allocator, scratch: ^virtual.Arena) -> runtime.Context {
 	c := context
 	c.allocator = allocator

@@ -17,12 +17,13 @@ Options :: bit_set[Option; u8]
 Option_Name :: struct {
 	name: string, // in project files, so it must stay as it is
 	text: string, // in the listing
+	word: string, // the flag without its "-", also behind -forget=
 }
 
 @(rodata)
 option_names := [Option]Option_Name{
-	.No_Default_Entry = {"no_default_entry", "no default entry"},
-	.No_Guesses       = {"no_guess",         "no guesses"},
+	.No_Default_Entry = {"no_default_entry", "no default entry", "no-default-entry"},
+	.No_Guesses       = {"no_guess",         "no guesses",       "no-guess"},
 }
 
 // The option that a project file calls `name`.
@@ -35,30 +36,34 @@ option_from_name :: proc(name: string) -> (option: Option, ok: bool) {
 
 // Adds what the project says to what open was given, which is in `s` already. A given device replaces
 // the saved one and the saved overrides, which correct that one profile. These are not even checked
-// then, so giving a device also helps if this version does not know a name among them.
+// then, so giving a device also helps if this version does not know a name among them. The same goes for
+// what is in `forget`.
 @(private)
-add_saved_options :: proc(s: ^Session, c: ^project.Contents) -> Error {
+add_saved_options :: proc(s: ^Session, c: ^project.Contents, forget: []Forget) -> Error {
 	for name in c.options {
 		option, known := option_from_name(name)
 		if !known {
+			if is_forgotten(forget, {kind = .All}) do continue
 			sb := strings.builder_make(context.temp_allocator)
 			strings.write_string(&sb, "options: ")
 			for row, o in option_names {
 				if o != min(Option) do strings.write_string(&sb, ", ")
 				strings.write_string(&sb, row.name)
 			}
-			return unknown_name_error(s.state_from, "options", "option", name, strings.to_string(sb))
+			return unknown_name_error(s.state_from, "options", "option", name, strings.to_string(sb),
+				"only -forget=all removes it, with everything else that is saved")
 		}
-		s.state_options += {option}
+		if !is_forgotten(forget, {kind = .Option, option = option}) do s.state_options += {option}
 	}
 	s.options += s.state_options
-	if s.device != "" do return {}
+	if s.device != "" || is_forgotten(forget, {kind = .Device}) do return {}
 
+	WAY_OUT :: "-forget=device removes the saved device and overrides"
 	if c.device != "" {
 		if _, known := avr.find_profile(c.device); !known {
 			sb := strings.builder_make(context.temp_allocator)
 			avr.write_known_profiles(&sb)
-			return unknown_name_error(s.state_from, "device", "device", c.device, strings.to_string(sb))
+			return unknown_name_error(s.state_from, "device", "device", c.device, strings.to_string(sb), WAY_OUT)
 		}
 		delete(s.device)
 		s.device = strings.clone(c.device)
@@ -73,7 +78,7 @@ add_saved_options :: proc(s: ^Session, c: ^project.Contents) -> Error {
 				if i > 0 do strings.write_string(&sb, ", ")
 				strings.write_string(&sb, row.name)
 			}
-			return unknown_name_error(s.state_from, "overrides", "override", name, strings.to_string(sb))
+			return unknown_name_error(s.state_from, "overrides", "override", name, strings.to_string(sb), WAY_OUT)
 		}
 		s.state_overrides = avr.overrides_union(s.state_overrides, o)
 	}
@@ -98,10 +103,10 @@ put_options :: proc(s: ^Session, c: ^project.Contents) {
 }
 
 // A name in the manifest that this version does not know. Ignoring it would change the results.
-// `known` starts with what it lists.
+// `known` starts with what it lists, `way_out` says how to open the project all the same.
 @(private = "file")
-unknown_name_error :: proc(path, field, what, name, known: string) -> Error {
-	err := make_error(.State, "%s: %s: unknown %s %q; known %s", path, project.MANIFEST_PATH, what, name, known)
+unknown_name_error :: proc(path, field, what, name, known, way_out: string) -> Error {
+	err := make_error(.State, "%s: %s: unknown %s %q; known %s; %s", path, project.MANIFEST_PATH, what, name, known, way_out)
 	err.container = {kind = .Bad_Value, member = .Manifest, field = field}
 	return err
 }

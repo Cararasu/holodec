@@ -16,13 +16,16 @@ Error_Kind :: enum u8 {
 	Binary_Unread,  // open: see os_err, or container if it is too large (also as bytes) or a folder
 	Binary_Invalid, // open: see load
 	Device,         // open: the given device is unknown, or the core of the binary is not supported
-	Binary_Changed, // open: the binary is not the one in the project
+	Binary_Changed, // open: the binary is not the one in the project; import: it is not the session's
 	State,          // the state file cannot be read or written, or is invalid; see container, project.
 	                // Also a saved device, override or option of an unknown name
 	State_Changed,  // save: another program has changed, made or removed the file; nothing was saved
-	State_Locked,   // another program is using the file; a save has done nothing. See container
+	State_Locked,   // another program is using the file (import: that one); a save has done nothing. See container
 	State_Old,      // save: the state file is an old JSON file, which is never written
 	No_State_File,  // a state file is needed, but no name for one is known
+	Not_Saved,      // open: the state file has nothing of what is to be forgotten
+	Import,         // import: the file cannot be read or is invalid; see container, project
+	Export,         // export: the file exists or cannot be written, see os_err; or see project
 	Fact,           // open: a bug in holodec, the store refused an entry of the file; see fact
 }
 
@@ -31,10 +34,10 @@ Error_Kind :: enum u8 {
 Error :: struct {
 	kind:      Error_Kind,
 	text:      string, // one line for the user, without a newline at the end
-	os_err:    os.Error,            // Binary_Unread
+	os_err:    os.Error,            // Binary_Unread, Export
 	load:      loader.Load_Error,   // Binary_Invalid
-	container: project.Error,       // State_Changed, _Locked; State: this one or `project`
-	project:   facts.Project_Error, // State: the decisions, or an old JSON file; has an os_err of its own
+	container: project.Error,       // State_Changed, _Locked; Binary_Unread: this one or os_err; State, Import: or `project`
+	project:   facts.Project_Error, // State, Import: the decisions, or an old JSON file; Export; has an os_err of its own
 	fact:      facts.Error,         // Fact
 	allocator: mem.Allocator,       // of text: the one given to open
 }
@@ -77,11 +80,11 @@ load_error :: proc(name: string, load_err: loader.Load_Error, bin: ^loader.Binar
 
 // `member` is DECISIONS_PATH for the decisions in a project, "" for a file that holds nothing else.
 @(private)
-state_error :: proc(path: string, project_err: facts.Project_Error, member := "") -> Error {
+state_error :: proc(path: string, project_err: facts.Project_Error, member := "", kind := Error_Kind.State) -> Error {
 	sb := strings.builder_make(context.temp_allocator)
 	if member != "" do fmt.sbprintf(&sb, "%s: ", member)
 	facts.write_project_error(&sb, project_err)
-	err := make_error(.State, "%s: %s", path, strings.to_string(sb))
+	err := make_error(kind, "%s: %s", path, strings.to_string(sb))
 	err.project = project_err
 	return err
 }

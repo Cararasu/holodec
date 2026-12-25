@@ -64,6 +64,30 @@ jobs:
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.hex -save -project=build/smoke.holodec > build/smoke_changed.txt 2> build/smoke_error.txt || status=$?
           test "$status" = 1 && grep -q "is not the binary in build/smoke.holodec" build/smoke_error.txt
           cmp build/smoke.holodec build/smoke_before.holodec
+          # Of two input files none may be ignored.
+          status=0
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.hex build/smoke.holodec > build/smoke_changed.txt 2> build/smoke_error.txt || status=$?
+          test "$status" = 2 && grep -q "two input files, build/smoke.hex and build/smoke.holodec" build/smoke_error.txt
+          # The saved decisions, each with the flag that removes it.
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -decisions build/smoke.holodec > build/smoke_decisions.txt
+          test "$(tr -d '\r' < build/smoke_decisions.txt)" = "Function_Entry 0x0004: not an entry (command line)  -forget=0x0004"
+          rm -f build/smoke_export.json
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -export=build/smoke_export.json > build/smoke_alone.txt
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -forget=0x0004 -save > build/smoke_forgot.txt
+          test -z "$(./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -decisions build/smoke.holodec)"
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -import=build/smoke_export.json -save > build/smoke_forgot.txt
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -decisions build/smoke.holodec | diff build/smoke_decisions.txt -
+          # If the export is refused, nothing is saved, and if the save is refused, nothing is exported.
+          cp build/smoke.holodec build/smoke_before.holodec
+          status=0
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -forget=0x0004 -save -export=build/smoke_export.json > build/smoke_forgot.txt 2> build/smoke_error.txt || status=$?
+          test "$status" = 1 && grep -q "file exists already" build/smoke_error.txt
+          cmp build/smoke.holodec build/smoke_before.holodec
+          rm -f build/smoke_export2.json
+          status=0
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -project=build/smoke_export.json -save -export=build/smoke_export2.json > build/smoke_forgot.txt 2> build/smoke_error.txt || status=$?
+          test "$status" = 1 && grep -q "is only read, never changed" build/smoke_error.txt
+          test ! -e build/smoke_export2.json
           # -no-guess hides the one entry that is guessed from a tail call.
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/media_unit_fw.hex > build/guess.txt
           grep -q "from a tail call" build/guess.txt

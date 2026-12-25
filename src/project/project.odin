@@ -33,6 +33,10 @@ CACHE_DIR      :: "cache/"
 // `path` + LOCK_SUFFIX exists during a save on Windows, see save_lock_windows.odin.
 LOCK_SUFFIX :: "-lock"
 
+// What stands behind the path of a project in the names of the files that a save uses, see write.
+@(private = "file", rodata)
+save_suffixes := [?]string{archive.TEMP_SUFFIX, archive.JOURNAL_SUFFIX, LOCK_SUFFIX}
+
 // Limits in bytes. Reading checks them before it unpacks or allocates, and writing refuses what
 // reading would refuse.
 FILE_MAX      :: 256 * mem.Megabyte
@@ -211,6 +215,36 @@ full_path :: proc(path: string) -> string {
 	} else {
 		return path
 	}
+}
+
+// Whether two paths, however they are written, name the same file. It need not exist. Links and short 8.3
+// names are not followed on Windows, elsewhere only those in the folder are.
+same_path :: proc(a, b: string) -> bool {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+	when ODIN_OS == .Windows {
+		return strings.equal_fold(strings.trim_prefix(full_path(a), `\\?\`), strings.trim_prefix(full_path(b), `\\?\`))
+	} else {
+		if a == b do return true
+		if os.base(a) != os.base(b) do return false
+		folder_a, err_a := os.get_absolute_path(os.dir(a), context.temp_allocator) // "" is the current folder
+		folder_b, err_b := os.get_absolute_path(os.dir(b), context.temp_allocator)
+		return err_a == nil && err_b == nil && folder_a == folder_b
+	}
+}
+
+// Whether `path` names a file that saving the project at `project_path` replaces or removes. The name
+// of the lock counts everywhere, so that it does not depend on the system which names are free.
+is_save_file :: proc(path, project_path: string) -> bool {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+	full := full_path(project_path) // first, as in write: this drops a dot at the end
+	for suffix in save_suffixes {
+		if same_path(path, strings.concatenate({full, suffix}, context.temp_allocator)) do return true
+	}
+	return false
 }
 
 // --- private ----------------------------------------------------------------------------

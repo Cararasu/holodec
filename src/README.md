@@ -85,17 +85,20 @@ prints the options (see below).
 `holodec.exe` with no arguments prints the options: `-ir`, `-functions`, `-device=NAME`, `-no-isa-check`,
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-returns=ADDR`, `-no-heuristic`,
-`-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`, `-replace-binary`. User facts are read
+`-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`, `-replace-binary`, and for saved decisions
+`-decisions`, `-forget=WHAT`, `-import=FILE` and `-export=FILE`. User facts are read
 from the project `<file>.holodec` if it exists and written there (or to `-project=FILE`) only with
 `-save`, together with the device, its overrides, `-no-default-entry` and `-no-guess`. The input can
 be a project itself, see "Session library".
 `-device` takes a device (`atmega328p`) or a generic core (`avr5`), case-insensitive; an unknown
 name exits 2 and lists the known ones.
 The inputs are checked in the order project file, input file, device, and only the first error is
-printed. The exit code is 2 for a bad option, no input file given, two projects (one as the input and
-one with `-project`), `-replace-binary` without a binary, an unknown device, an ELF for a
+printed. The exit code is 2 for a bad option, no input file given, two input files, `-project=`, `-import=`
+or `-export=` given twice, two projects (one as the input and
+one with `-project`), `-replace-binary` without a binary, an unknown name in `-forget=`, another option
+beside `-decisions`, an unknown `-device`, an ELF for a
 core that is not supported (avrtiny, where no other argument helps) and no entry points, and 1 for
-any other error.
+any other error, also for an unknown device in a project.
 `-pc3`, `-rampz` and `-eind` override the chosen profile. When a device is known, the second
 output line says which one: `; device atmega328p (avr5, from -device)`, plus any overrides. Instead
 of `-device` it can say `ELF` or `project file`. Overrides from another place than the device are
@@ -291,13 +294,14 @@ read as hex or decimal as on the command line, so other JSON tools cannot round 
 is sorted by key: saving twice gives the same bytes. Loading is strict: an unknown name or
 field, a missing field, a duplicate key, an integer out of range or a bad escape is an
 error, naming the entry where there is one, and the store stays unchanged,
-because a silent default would quietly change the analysis. holodec no longer writes such a file by
-itself, so `project_save` has no caller but the tests.
+because a silent default would quietly change the analysis. Package `session` reads and writes the files.
 
 **Command line.** `session.open` fills the store with the project file, then the entry seeds
 (`session.add_seeds`; `-no-default-entry` leaves out `.Default_Entry`); `src/main.odin` then
-applies the command-line flags. So saved suppressions apply to the recomputed facts, and flags
-replace saved user facts on the same key. Then `session.update` adds the facts of the analysis.
+imports and applies the command-line flags. So saved suppressions apply to the recomputed facts, and
+flags replace saved user facts on the same key. The order is always `-forget`, `-import`, the fact flags,
+`session.update`, which adds the facts of the analysis, `-save`, `-export`, wherever the flags stand on the
+command line.
 `-save` writes only after that has found at least one entry, so a run that exits with "no entry
 points" changes no file. Facts of the analysis are never saved.
 `-entry=ADDR`, `-noentry=ADDR` (removes a seed; a called address still becomes a function),
@@ -313,12 +317,10 @@ tail calls. It is no source but an option of the session
 `-facts` prints every key with its winner and the other facts, except those that an analysis
 added and took back itself (`facts.is_discarded`);
 `-project=FILE` names the project file (it must exist unless `-save` is given with a binary); `-save`
-writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
-is worse than retyping a flag. A saved disabled source (`-no-heuristic`, `-no-proven`) is undone only
-by editing `decisions.json` in the project or deleting the project, and so is a saved fact; the
-opposite flag (`-entry` for `-noentry`, `-returns` for `-noreturn`) can only replace it. The device,
-the overrides and the options are in `project.json`; `-device` replaces the saved device and
-overrides, anything else about them is undone there.
+writes it. Without `-save` nothing is written but the file of `-export`: writing next to someone's binary
+by surprise is worse than retyping a flag. `-forget=WHAT` undoes any saved decision, and `-decisions`
+lists them with the `-forget` flag for each, see "Session library"; the opposite flag (`-entry` for
+`-noentry`, `-returns` for `-noreturn`) only replaces a fact.
 
 ## Functions
 
@@ -549,7 +551,8 @@ save_err := session.save(s)  // to fw.hex.holodec
 * **Old JSON files are only read.** If the project P is missing and there is an old `P.json`, its
   decisions are used, and the first save writes P. While both exist only P counts. `state_note` says
   both, for the user. All this only if P ends in `.holodec`: `fw.json` may have nothing to do with
-  `fw`. Saving to an old file that was named by `state_path` is the error `.State_Old`.
+  `fw`. Saving to an old file that was named by `state_path` is the error `.State_Old`; import it instead,
+  after renaming it if it has the name of a project.
 * **Device, overrides and options** (`src/session/options.odin`) of the project are used together with
   what `open` is given. A given device replaces the saved one and the saved overrides, as these correct
   that one profile. Given overrides without a device are added to the saved ones, and given options
@@ -558,6 +561,39 @@ save_err := session.save(s)  // to fw.hex.holodec
   listing. The core of an ELF is a result and is not saved. A saved name that this version does not know
   is a `.State` error that names the file, except for a device or override that a given device replaces.
   `.Device` is only about a given device, or an ELF for avrtiny.
+* **Looking at decisions and forgetting them** (`src/session/decisions.odin`). `write_decisions`
+  (`-decisions`) lists what is in effect, one line per decision, which right after an `open` with nothing
+  but files is what is saved. The text has no paths, revisions or times, and backslashes, control and
+  bidi characters in names and notes are escaped, so git can compare it (see the main `README.md`). Every
+  line ends with the flag that removes it. `Open_Options.forget` (`-forget=`) leaves out saved decisions
+  before the device is chosen and the entries are added, so the order is fixed and the next save drops them:
+
+  | `-forget=` | what goes |
+  |---|---|
+  | an address | user facts and suppressions on it, as code, function or call site, whatever their kind |
+  | `global` | user facts and suppressions without an address |
+  | `device` | the device and all overrides; there is no way to forget one override alone |
+  | `no-default-entry`, `no-guess` | the option |
+  | `no-heuristic`, `no-proven`, `no-calling-convention`, `no-binary-metadata`, `no-user` | the disabled source |
+  | `all` | everything |
+
+  Something that is not saved is the error `.Not_Saved`, also if it is given on the command line, and then
+  nothing opens. What is forgotten is not checked: `device` mends a project with an unknown device or
+  override, `all` also one with unknown options or invalid `decisions.json`. In an open session
+  `forget_address` does the same for an address; the other changes have procs of their own.
+* **Export and import.** `decisions_to_json` and `export_decisions` (`-export=`) give the facts,
+  suppressions and disabled sources in effect, byte for byte the `decisions.json` that `save` would write.
+  An existing file is an error, never replaced, and a failed export leaves no file. A name that a later run
+  would take for the project is also an error: `state_path`, `<binary>.holodec`, or one of these with
+  `.json` behind it. So is a name that a save uses (`-temp`, `-journal` or `-lock` behind the project's),
+  as the next save would remove the file, and on Windows a stream (`a:b`), as that makes an empty `a`.
+  `check_export` finds such errors before a save that comes with an export.
+  `import_decisions` and `import_file` (`-import=`) replace all of them by those of a document, an old
+  project file, or a project with the same binary (another one is `.Binary_Changed`; JSON does not say
+  what it was made for). More than 16 MiB of JSON are refused. Device, overrides and options stay. Everything is checked first; then the decisions go into a new fact store with
+  the seeds, as in a long session (below), so the results are empty until `update`. Only `save` writes them to
+  the project. The command line checks the export before the save and exports last, so not at all if there
+  are no entry points or the save fails.
 * Facts are changed with `set_fact`, `remove_fact`, `set_fact_enabled`, `set_source_enabled` and
   `apply_flag` (a parsed command-line flag). They name a fact by key and source: ids last only
   until the next change or update. The packages below may read a session, never change it.
@@ -640,8 +676,8 @@ Package `session` decides which file that is.
   8.3 name or a link to the file or a folder is not recognised as the same file.
 * **Long paths on Windows.** `core:os` and `core:archive` disagree about relative paths of 260
   characters and more, so a file could be written that a check did not see. `full_path` makes one path
-  that both take. Use it for every access to a project or a file beside it, and the caller's path for
-  texts.
+  that both take, `same_path` compares two. Use it for every access to a project or a file beside it,
+  and the caller's path for texts.
 * **Links are not followed by a save.** A project that is reached through a symlink becomes a regular
   file in the place of the link on the first save; the target keeps the old state.
 * **Not covered:** a program that ignores the lock (on Linux all but holodec) and changes or creates

@@ -907,7 +907,9 @@ session_single_update_never_rebuilds :: proc(t: ^testing.T) {
 @(test)
 session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 	bin_path, state := "build/session_temp.hex", "build/session_temp.hex.holodec"
-	os.remove(state)
+	exported := "build/session_temp.json"
+	remove_files(state, exported)
+	defer os.remove(exported)
 	testing.expect_value(t, os.write_entire_file(bin_path, INETSEC), nil)
 	defer os.remove(bin_path)
 	defer os.remove(state)
@@ -949,6 +951,25 @@ session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 			grown := len(s.fs.facts)
 			check(&failed, session.update(s).kind == .None && len(s.fs.facts) < grown)
 			check(&failed, session.save(s).kind == .None)
+			check(&failed, session.export_decisions(s, exported).kind == .None)
+			check(&failed, session.import_file(s, exported).kind == .None)
+			check(&failed, session.import_file(s, state).kind == .None)
+			check(&failed, session.update(s).kind == .None)
+			check(&failed, os.remove(exported) == nil)
+			json, json_err := session.decisions_to_json(s, allocator)
+			check(&failed, json_err.kind == .None && session.import_decisions(s, json).kind == .None)
+			bad := session.import_decisions(s, json[1:])
+			check(&failed, bad.kind == .Import)
+			session.error_destroy(&bad)
+			delete(json, allocator)
+			sb := strings.builder_make(allocator)
+			session.write_decisions(&sb, s)
+			check(&failed, strings.builder_len(sb) > 0)
+			strings.builder_destroy(&sb)
+			check(&failed, session.forget_address(s, 0x58))
+			session.close(s)
+			s, err = session.open({binary_path = state, forget = {{addr = 0x58}}}, allocator)
+			check(&failed, s != nil && err.kind == .None)
 			session.close(s)
 		}
 		{
@@ -964,6 +985,7 @@ session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 			{binary_path = bin_path, state_path = bin_path},
 			{binary_path = FIBREC_ELF_PATH, state_path = state}, // another binary
 			{binary_path = state, state_path = state},
+			{binary_path = state, forget = {{kind = .Device}}},
 		}) {
 			s, err := session.open(o, allocator)
 			check(&failed, s == nil && err.kind != .None)
@@ -1199,7 +1221,7 @@ session_reads_an_old_project_and_saves_a_new_one :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.state_note, "")
 		evidence = facts_text(s)
 		no_error(t, session.save(s))
-		testing.expect_value(t, s.state_note, "wrote " + NEW + " with the decisions of " + OLD + ", which is no longer used")
+		testing.expect_value(t, s.state_note, "wrote " + NEW + ", so " + OLD + " is no longer used")
 		testing.expect_value(t, s.state_from, OLD)
 		no_error(t, session.save(s))
 		testing.expect_value(t, s.state_note, "") // it is news only once
@@ -1239,7 +1261,7 @@ session_named_project_takes_over_the_old_one :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.state_facts, 7)
 		testing.expect_value(t, s.state_note, "") // it is in use
 		no_error(t, session.save(s))
-		testing.expect_value(t, s.state_note, "wrote " + NEW + " with the decisions of " + OLD + ", which is no longer used")
+		testing.expect_value(t, s.state_note, "wrote " + NEW + ", so " + OLD + " is no longer used")
 	}
 	testing.expect_value(t, file_text(t, OLD), OLD_DOCUMENT)
 	{
@@ -1290,12 +1312,6 @@ session_long_relative_paths :: proc(t: ^testing.T) {
 		old := fmt.tprintf("%s.json", new)
 		testing.expect_value(t, os.write_entire_file(project.full_path(bin), FIBREC_ELF), nil)
 		testing.expect_value(t, os.write_entire_file(project.full_path(old), OLD_DOCUMENT), nil)
-		if length == 253 {
-			s := open_ok(t, {binary_path = bin, state_path = old})
-			if s == nil do return
-			defer session.close(s)
-			expect_error(t, session.save(s), .State_Old, fmt.tprintf("%s: an old project file (JSON) is only read, never changed; name %s as the project file instead, then saving makes it with these decisions", old, new))
-		}
 		// Each run adds a fact to those of the run before, like the command line with -save.
 		for addr, run in ([?]u64{0x20, 0x24}) {
 			s := open_ok(t, {binary_path = bin})
@@ -1309,18 +1325,16 @@ session_long_relative_paths :: proc(t: ^testing.T) {
 			no_error(t, session.save(s))
 			testing.expect_value(t, s.revision, i64(run + 1))
 		}
-		if length == 253 { // that name is taken now
-			s := open_ok(t, {binary_path = bin, state_path = old})
-			if s == nil do return
-			defer session.close(s)
-			err := session.save(s)
-			defer session.error_destroy(&err)
-			testing.expectf(t, strings.contains(err.text, "copy it to NEW.holodec.json"), "%s", err.text)
-		}
 		s := open_ok(t, {binary_path = new}) // as a project
 		if s == nil do return
 		defer session.close(s)
 		testing.expect_value(t, s.state_facts, 9)
+		exported := fmt.tprintf("%s.export", bin)
+		no_error(t, session.export_decisions(s, exported))
+		no_error(t, session.import_file(s, exported))
+		err := session.export_decisions(s, exported)
+		testing.expect_value(t, err.kind, session.Error_Kind.Export)
+		session.error_destroy(&err)
 	}
 }
 
@@ -1355,28 +1369,23 @@ session_never_writes_over_an_old_project :: proc(t: ^testing.T) {
 	defer remove_files(OLD, OTHER, NAME)
 	testing.expect_value(t, os.write_entire_file(OLD, OLD_DOCUMENT), nil)
 	testing.expect_value(t, os.write_entire_file(OTHER, OLD_DOCUMENT), nil)
-	TEXT :: ": an old project file (JSON) is only read, never changed; "
-	COPY :: "copy it to NEW.holodec.json (any NEW without a file NEW.holodec beside it) and name NEW.holodec as the project file, then saving makes it with these decisions"
+	TEXT :: ": an old project file (JSON) is only read, never changed; to save its decisions in a project, use -import="
+	INSTEAD :: " instead of -project; it replaces the decisions in the project, if there is one already"
 	{
 		s := open_ok(t, {binary = FIBREC_ELF, state_path = OLD})
 		if s == nil do return
 		defer session.close(s)
 		for overwrite in ([?]bool{false, true}) {
-			expect_error(t, session.save(s, overwrite), .State_Old, OLD + TEXT +
-				"name " + NAME + " as the project file instead, then saving makes it with these decisions")
+			expect_error(t, session.save(s, overwrite), .State_Old, OLD + TEXT + OLD + INSTEAD)
 		}
-		// That name is taken.
-		testing.expect_value(t, os.write_entire_file(NAME, "mine"), nil)
-		expect_error(t, session.save(s), .State_Old, OLD + TEXT + COPY)
-		testing.expect_value(t, os.remove(NAME), nil)
 
 		other := open_ok(t, {binary = FIBREC_ELF, state_path = OTHER})
 		if other == nil do return
 		defer session.close(other)
-		expect_error(t, session.save(other), .State_Old, OTHER + TEXT + COPY)
+		expect_error(t, session.save(other), .State_Old, OTHER + TEXT + OTHER + INSTEAD)
 	}
 	testing.expect_value(t, file_text(t, OLD), OLD_DOCUMENT)
-	// The text is right.
+	// Naming the project takes them over, too. For -import see session_import_reads_an_old_project_file.
 	s := open_ok(t, {binary = FIBREC_ELF, state_path = NAME})
 	if s == nil do return
 	defer session.close(s)
@@ -1513,7 +1522,6 @@ session_waits_for_a_held_project :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.revision, 2)
 }
 
-// What a file is, its first bytes say.
 // A file of `size` bytes that starts with `start`, the rest are zeros. They are not written.
 @(private = "file")
 make_large_file :: proc(t: ^testing.T, path, start: string, size: i64, loc := #caller_location) {
@@ -1556,6 +1564,7 @@ session_refuses_files_too_large_for_a_project :: proc(t: ^testing.T) {
 	}
 }
 
+// What a file is, its first bytes say.
 @(test)
 session_error_texts_for_projects :: proc(t: ^testing.T) {
 	A :: "build/session_texts.elf" // a project, whatever it is called
@@ -1745,12 +1754,14 @@ session_options_survive_reopening :: proc(t: ^testing.T) {
 session_unknown_saved_names_are_state_errors :: proc(t: ^testing.T) {
 	PROJECT :: "build/session_unknown_names.holodec"
 	defer os.remove(PROJECT)
+	WAY_OUT :: "; -forget=device removes the saved device and overrides"
 	cases := [?]struct { c: project.Contents, field, text: string }{
 		{project_with("nope", {}, {}), "device", `unknown device "nope"; known devices: atmega8, atmega16, atmega328p, atmega32u4, atmega128, ` +
 			`atmega2560, attiny85; generic cores: avr1, avr2, avr25, avr3, avr31, avr35, avr4, avr5, avr51, avr6, xmega2, xmega3, xmega4, ` +
-			`xmega5, xmega6, xmega7`},
-		{project_with("atmega8", {"pc3", "PC3"}, {}), "overrides", `unknown override "PC3"; known overrides: pc3, rampz, eind, no_isa_check`},
-		{project_with("", {}, {"no_guess", "-no-guess"}), "options", `unknown option "-no-guess"; known options: no_default_entry, no_guess`},
+			`xmega5, xmega6, xmega7` + WAY_OUT},
+		{project_with("atmega8", {"pc3", "PC3"}, {}), "overrides", `unknown override "PC3"; known overrides: pc3, rampz, eind, no_isa_check` + WAY_OUT},
+		{project_with("", {}, {"no_guess", "-no-guess"}), "options", `unknown option "-no-guess"; known options: no_default_entry, no_guess; ` +
+			"only -forget=all removes it, with everything else that is saved"},
 	}
 	for c in cases {
 		make_project(t, PROJECT, c.c)
@@ -1806,7 +1817,7 @@ option_names_are_complete :: proc(t: ^testing.T) {
 	want := [session.Option]string{.No_Default_Entry = "no_default_entry", .No_Guesses = "no_guess"}
 	for name, option in want {
 		testing.expect_value(t, session.option_names[option].name, name) // it is in saved files
-		testing.expect(t, session.option_names[option].text != "", "no text for the listing")
+		testing.expect(t, session.option_names[option].text != "" && session.option_names[option].word != "", "no text or flag")
 		found, ok := session.option_from_name(name)
 		testing.expect(t, ok && found == option, "not found by its name")
 	}
@@ -1814,6 +1825,651 @@ option_names_are_complete :: proc(t: ^testing.T) {
 		_, ok := session.option_from_name(name)
 		testing.expectf(t, !ok, "%q is accepted", name)
 	}
+}
+
+// --- listing, forgetting, exporting and importing decisions ---------------------------------
+
+@(private = "file")
+decisions_text :: proc(s: ^session.Session) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	session.write_decisions(&sb, s)
+	return strings.to_string(sb)
+}
+
+@(private = "file")
+decisions_json :: proc(t: ^testing.T, s: ^session.Session, loc := #caller_location) -> string {
+	data, err := session.decisions_to_json(s, context.temp_allocator)
+	no_error(t, err, loc)
+	return string(data)
+}
+
+@(private = "file")
+fact_flag :: proc(t: ^testing.T, s: ^session.Session, arg: string, loc := #caller_location) {
+	flag, err := facts.fact_from_flag(arg)
+	testing.expect_value(t, err, facts.Cli_Error.None, loc = loc)
+	testing.expect_value(t, session.apply_flag(s, flag), facts.Error.None, loc = loc)
+}
+
+// Every kind of fact and subject, a disabled fact, suppressions of every subject and all sources. Two
+// facts and a suppression are on 0x100, as code, function and call site.
+@(private = "file")
+ALL_DECISIONS :: `{
+	"holodec_project": 1,
+	"facts": [
+		{"kind": "Function_Entry", "subject": "code", "addr": "0x0028", "entry": true, "name": "fib", "size": "0x20"},
+		{"kind": "Function_Entry", "subject": "code", "addr": "0x0100", "entry": false, "note": "line 1\nline 2"},
+		{"kind": "No_Return", "subject": "function", "addr": "0x0106", "no_return": true, "disabled": true},
+		{"kind": "Jump_Targets", "subject": "code", "addr": "0x0200", "targets": ["0x0210"], "complete": false},
+		{"kind": "Call_Target", "subject": "call_site", "addr": "0x0204", "targets": ["0x0028"], "complete": true},
+		{"kind": "Location_Value", "subject": "global", "reg": "r1", "value": "0x0", "note": "avr-gcc ABI"},
+		{"kind": "Location_Value", "subject": "code", "addr": "0x0040", "space": "dmem", "loc_addr": "0x0060", "loc_size": 2, "value": "0x1234"},
+		{"kind": "Stack_Delta", "subject": "call_site", "addr": "0x0100", "delta": 0}
+	],
+	"suppressed": [
+		{"kind": "Location_Value", "subject": "global", "reg": "r2", "source": "Calling_Convention"},
+		{"kind": "Function_Entry", "subject": "code", "addr": "0x0068", "source": "Binary_Metadata"},
+		{"kind": "Function_Entry", "subject": "code", "addr": "0x0068", "source": "Heuristic"},
+		{"kind": "No_Return", "subject": "function", "addr": "0x0100", "source": "Proven"},
+		{"kind": "Call_Target", "subject": "call_site", "addr": "0x0300", "source": "Heuristic"}
+	],
+	"disabled_sources": ["Heuristic", "Calling_Convention", "Binary_Metadata", "Proven", "User"]
+}
+`
+
+@(private = "file")
+all_decisions_project :: proc() -> project.Contents {
+	@(static, rodata) overrides := [?]string{"pc3", "no_isa_check"}
+	@(static, rodata) options := [?]string{"no_default_entry", "no_guess"}
+	c := project_with("atmega2560", overrides[:], options[:])
+	c.decisions = transmute([]u8)string(ALL_DECISIONS)
+	return c
+}
+
+// The exact text, and every flag in it removes its line, and only the lines that end with it.
+@(test)
+session_decisions_text :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_decisions.holodec"
+	OTHER :: "build/a1b2_session_decisions"
+	defer remove_files(PROJECT, OTHER)
+	TEXT :: `device atmega2560  -forget=device
+override -pc3  -forget=device
+override -no-isa-check  -forget=device
+no default entry  -forget=no-default-entry
+no guesses  -forget=no-guess
+Location_Value global r1: value 0x0 (avr-gcc ABI)  -forget=global
+Function_Entry 0x0028: entry fib (32 bytes)  -forget=0x0028
+Location_Value 0x0040 [dmem 0x0060, 2 bytes]: value 0x1234  -forget=0x0040
+Function_Entry 0x0100: not an entry (line 1\x0aline 2)  -forget=0x0100
+Jump_Targets 0x0200: targets 0x0210 (maybe more)  -forget=0x0200
+No_Return function 0x0106: disabled: does not return  -forget=0x0106
+Stack_Delta call 0x0100: stack delta 0  -forget=0x0100
+Call_Target call 0x0204: targets 0x0028 (complete)  -forget=0x0204
+suppressed: Location_Value global r2 from Calling_Convention  -forget=global
+suppressed: Function_Entry 0x0068 from Heuristic  -forget=0x0068
+suppressed: Function_Entry 0x0068 from Binary_Metadata  -forget=0x0068
+suppressed: No_Return function 0x0100 from Proven  -forget=0x0100
+suppressed: Call_Target call 0x0300 from Heuristic  -forget=0x0300
+disabled source: Heuristic  -forget=no-heuristic
+disabled source: Calling_Convention  -forget=no-calling-convention
+disabled source: Binary_Metadata  -forget=no-binary-metadata
+disabled source: Proven  -forget=no-proven
+disabled source: User  -forget=no-user
+`
+	want, _ := strings.replace_all(TEXT, "\r", "", context.temp_allocator)
+	// The same under any file name: git makes one up.
+	for path in ([?]string{PROJECT, OTHER}) {
+		make_project(t, path, all_decisions_project())
+		s := open_ok(t, {binary_path = path})
+		if s == nil do return
+		defer session.close(s)
+		expect_same_text(t, decisions_text(s), want, "decisions")
+	}
+	lines := strings.split_lines(strings.trim_suffix(want, "\n"), context.temp_allocator)
+	for line in lines {
+		at := strings.last_index(line, "  -forget=")
+		flag := line[at:]
+		what, ok := session.forget_from_word(flag[len("  -forget="):])
+		testing.expectf(t, ok, "not a flag: %s", line)
+		s := open_ok(t, {binary_path = PROJECT, forget = {what}})
+		if s == nil do return
+		defer session.close(s)
+		left := strings.builder_make(context.temp_allocator)
+		for other in lines do if !strings.has_suffix(other, flag) do fmt.sbprintln(&left, other)
+		expect_same_text(t, decisions_text(s), strings.to_string(left), line)
+	}
+
+	// Entries of the file, guesses and claims are no decisions.
+	s := open_ok(t, {binary = INETSEC})
+	if s == nil do return
+	defer session.close(s)
+	update_ok(t, s)
+	testing.expect_value(t, decisions_text(s), "")
+}
+
+@(test)
+session_forget_words :: proc(t: ^testing.T) {
+	words := [?]struct { word: string, f: session.Forget }{
+		{"0x0100", {kind = .Address, addr = 0x100}},
+		{"0x12345", {kind = .Address, addr = 0x12345}},
+		{"global", {kind = .Global}},
+		{"device", {kind = .Device}},
+		{"no-default-entry", {kind = .Option, option = .No_Default_Entry}},
+		{"no-guess", {kind = .Option, option = .No_Guesses}},
+		{"no-heuristic", {kind = .Source, source = .Heuristic}},
+		{"no-calling-convention", {kind = .Source, source = .Calling_Convention}},
+		{"no-binary-metadata", {kind = .Source, source = .Binary_Metadata}},
+		{"no-proven", {kind = .Source, source = .Proven}},
+		{"no-user", {kind = .Source, source = .User}},
+		{"all", {kind = .All}},
+	}
+	known := strings.builder_make(context.temp_allocator)
+	session.write_forget_words(&known)
+	for w in words {
+		f, ok := session.forget_from_word(w.word)
+		testing.expectf(t, ok && f == w.f, "%s gives %v", w.word, f)
+		sb := strings.builder_make(context.temp_allocator)
+		session.write_forget(&sb, f)
+		testing.expect_value(t, strings.to_string(sb), w.word)
+		if f.kind != .Address do testing.expectf(t, strings.contains(strings.to_string(known), w.word), "%s is not listed", w.word)
+	}
+	f, ok := session.forget_from_word("256")
+	testing.expect(t, ok && f == session.Forget{kind = .Address, addr = 256}, "decimal addresses")
+	for bad in ([?]string{"", "0x", "pc3", "Device", "no_guess", "-no-guess", "options", "0x100 "}) {
+		_, ok = session.forget_from_word(bad)
+		testing.expectf(t, !ok, "%q is accepted", bad)
+	}
+}
+
+// What is not saved cannot be forgotten, one save makes it last, and `all` leaves nothing.
+@(test)
+session_forget_each_kind :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_forget.holodec"
+	defer remove_files(PROJECT)
+	make_project(t, PROJECT, fibrec_project())
+	for word in ([?]string{
+		"0x0028", "global", "device", "no-default-entry", "no-guess", "no-heuristic", "no-calling-convention",
+		"no-binary-metadata", "no-proven", "no-user", "all",
+	}) {
+		f, _ := session.forget_from_word(word)
+		// It is about what is saved, so the same thing given on the command line does not count.
+		open_fails(t, {binary_path = PROJECT, forget = {f}, device = "avr5", overrides = {pc3 = true}, options = {.No_Guesses, .No_Default_Entry}},
+			.Not_Saved, fmt.tprintf("%s: nothing is saved that -forget=%s would remove", PROJECT, word))
+	}
+	{
+		// What is given counts all the same.
+		make_project(t, PROJECT, all_decisions_project())
+		s := open_ok(t, {binary_path = PROJECT, forget = {{kind = .Option, option = .No_Guesses}}, options = {.No_Guesses}})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.options, session.Options{.No_Default_Entry, .No_Guesses})
+		testing.expect_value(t, s.state_options, session.Options{.No_Default_Entry})
+	}
+	all := []session.Forget{{kind = .All}}
+	open_fails(t, {binary = FIBREC_ELF, forget = all}, .No_State_File, "no state file: its name is not given")
+	open_fails(t, {binary = FIBREC_ELF, state_path = "build/session_no_such.holodec", forget = all}, .State,
+		"build/session_no_such.holodec: file not found: Not_Exist")
+
+	make_project(t, PROJECT, all_decisions_project())
+	{
+		// Twice the same is fine. One of several that is not saved refuses all.
+		s := open_ok(t, {binary_path = PROJECT, forget = {{addr = 0x28}, {addr = 0x28}, {kind = .Option, option = .No_Guesses}, {kind = .Source, source = .User}}})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.state_facts, 7)
+		testing.expect_value(t, s.options, session.Options{.No_Default_Entry})
+		testing.expect_value(t, s.state_options, session.Options{.No_Default_Entry})
+		open_fails(t, {binary_path = PROJECT, forget = {{addr = 0x28}, {addr = 0x2a}}}, .Not_Saved,
+			PROJECT + ": nothing is saved that -forget=0x002a would remove")
+	}
+	{
+		s := open_ok(t, {binary_path = PROJECT, forget = all})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, decisions_text(s), "")
+		testing.expect_value(t, s.state_facts, 0)
+		expect_saved(t, PROJECT, "atmega2560", {"pc3", "no_isa_check"}, {"no_default_entry", "no_guess"}) // not yet
+		// As if there had never been any.
+		plain := open_ok(t, {binary = INETSEC})
+		if plain == nil do return
+		defer session.close(plain)
+		update_ok(t, s)
+		update_ok(t, plain)
+		expect_same_text(t, results_text(s), results_text(plain), "results")
+		no_error(t, session.save(s))
+	}
+	expect_saved(t, PROJECT, "", {}, {})
+	s := open_ok(t, {binary_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, decisions_json(t, s), NO_DECISIONS)
+	open_fails(t, {binary_path = PROJECT, forget = all}, .Not_Saved, PROJECT + ": nothing is saved that -forget=all would remove")
+}
+
+@(test)
+session_forget_device_before_a_new_one :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_forget_device.holodec"
+	defer remove_files(PROJECT)
+	forget := []session.Forget{{kind = .Device}}
+	cases := [?]struct { device: string, overrides: []string, o: session.Open_Options, want: string }{
+		{"atmega2560", {"pc3"}, {}, "unknown"},
+		{"atmega2560", {}, {device = "atmega328p"}, "atmega328p"},
+		{"atmega2560", {"pc3"}, {overrides = {eind = true}}, "unknown"},
+		{"", {"pc3"}, {}, "unknown"}, // the only way to drop an override
+	}
+	for c in cases {
+		make_project(t, PROJECT, project_with(c.device, c.overrides, {"no_guess"}))
+		o := c.o
+		o.binary_path, o.forget = PROJECT, forget
+		s := open_ok(t, o)
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.cfg.profile.name, c.want)
+		testing.expect_value(t, s.overrides, c.o.overrides)
+		testing.expect(t, !s.state_device && s.state_overrides == avr.Overrides{}, "still from the project")
+		testing.expect_value(t, s.options, session.Options{.No_Guesses})
+	}
+}
+
+// A project that does not open can be mended by forgetting what is wrong with it, not anything else.
+@(test)
+session_forget_repairs_a_project :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_forget_repairs.holodec"
+	OLD :: PROJECT + ".json"
+	defer remove_files(PROJECT, OLD)
+	device, all := session.Forget{kind = .Device}, session.Forget{kind = .All}
+	bad_facts := project_with("", {}, {}) // nothing else to forget
+	bad_facts.decisions = transmute([]u8)string(`{"holodec_project": 1, "facts": [{"kind": "Nope"}]}`)
+	cases := [?]struct { c: project.Contents, by_device: bool }{
+		{project_with("nope", {}, {}), true},
+		{project_with("avr5", {"nope"}, {}), true},
+		{project_with("avr5", {}, {"nope"}), false},
+		{bad_facts, false},
+	}
+	for c in cases {
+		make_project(t, PROJECT, c.c)
+		for forget in ([?]session.Forget{device, all}) {
+			s, err := session.open({binary_path = PROJECT, forget = {forget}})
+			defer session.close(s)
+			defer session.error_destroy(&err)
+			testing.expect_value(t, err.kind, forget == all || c.by_device ? session.Error_Kind.None : .State)
+			if s != nil do testing.expect_value(t, decisions_text(s), "")
+		}
+	}
+
+	// An old JSON file, too. It stays, and the project has none of it.
+	remove_files(PROJECT)
+	testing.expect_value(t, os.write_entire_file(OLD, bad_facts.decisions), nil)
+	open_fails(t, {binary = FIBREC_ELF, state_path = PROJECT, forget = {device}}, .State, OLD + ": facts[0]: unknown fact kind (field kind)")
+	s := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT, forget = {all}})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, decisions_text(s), "")
+	no_error(t, session.save(s))
+	testing.expect_value(t, file_text(t, OLD), string(bad_facts.decisions))
+	expect_saved(t, PROJECT, "", {}, {})
+}
+
+// In an open session, as a server does it.
+@(test)
+session_forget_address :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_forget_address.holodec"
+	defer remove_files(PROJECT)
+	make_project(t, PROJECT, all_decisions_project())
+	s := open_ok(t, {binary_path = PROJECT})
+	want := open_ok(t, {binary_path = PROJECT, forget = {{addr = 0x100}}})
+	defer session.close(s)
+	defer session.close(want)
+	if s == nil || want == nil do return
+	testing.expect(t, session.forget_address(s, 0x100), "nothing found")
+	testing.expect(t, !session.forget_address(s, 0x100), "still something there")
+	testing.expect_value(t, decisions_json(t, s), decisions_json(t, want))
+}
+
+// -export writes what save would, and importing that gives the same again.
+@(test)
+session_export_import_round_trip :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_export.holodec"
+	EXPORT :: "build/session_export.json"
+	remove_files(PROJECT, EXPORT)
+	defer remove_files(PROJECT, EXPORT)
+	s := open_ok(t, {binary = INETSEC, state_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	no_error(t, session.import_decisions(s, transmute([]u8)string(ALL_DECISIONS)))
+	fact_flag(t, s, "-noreturn=0x54") // not saved yet, but in effect
+	no_error(t, session.export_decisions(s, EXPORT))
+	no_error(t, session.save(s))
+	c, seen, err := project.read(PROJECT, context.temp_allocator)
+	defer project.seen_destroy(&seen, context.temp_allocator)
+	testing.expect_value(t, err.kind, project.Error_Kind.None)
+	testing.expect(t, strings.contains(string(c.decisions), "0x0054"), "the new fact is missing")
+	testing.expect_value(t, file_text(t, EXPORT), string(c.decisions))
+
+	other := open_ok(t, {binary = FIBREC_ELF}) // JSON does not say for which binary it is
+	if other == nil do return
+	defer session.close(other)
+	no_error(t, session.import_file(other, EXPORT))
+	testing.expect_value(t, decisions_json(t, other), string(c.decisions))
+
+	// Nothing is replaced, and a failed export leaves nothing.
+	err_exists := session.export_decisions(other, PROJECT)
+	expect_error(t, err_exists, .Export, PROJECT + ": file exists already and is not replaced; remove it or give another name")
+	expect_saved(t, PROJECT, "", {}, {})
+	expect_error(t, session.export_decisions(other, "build/session_no_such_dir/a.json"), .Export, "cannot write build/session_no_such_dir/a.json: Not_Exist")
+	testing.expect_value(t, session.set_fact(other, entry_key(0x20), ENTRY, "\xff"), facts.Error.None)
+	remove_files(EXPORT)
+	expect_error(t, session.export_decisions(other, EXPORT), .Export, EXPORT + ": facts[1]: cannot encode JSON (field note)")
+	testing.expect(t, !os.exists(EXPORT), "a failed export left a file")
+}
+
+// The file is closed: on Windows package project does not open a file that is open for writing.
+@(test)
+session_export_closes_the_file :: proc(t: ^testing.T) {
+	EXPORT :: "build/session_export_closed.json"
+	remove_files(EXPORT)
+	defer remove_files(EXPORT)
+	s := open_ok(t, {binary = FIBREC_ELF})
+	if s == nil do return
+	defer session.close(s)
+	no_error(t, session.export_decisions(s, EXPORT))
+	_, _, err := project.read(EXPORT)
+	testing.expect_value(t, err.kind, project.Error_Kind.Not_A_Project)
+	// The name is free again as soon as it is removed.
+	testing.expect_value(t, os.remove(EXPORT), nil)
+	no_error(t, session.export_decisions(s, EXPORT))
+}
+
+// Asked before a save, which must not happen if the export is refused then.
+@(test)
+session_check_export :: proc(t: ^testing.T) {
+	BIN :: "build/session_check_export.hex"
+	PROJECT :: BIN + ".holodec"
+	OTHER :: "build/session_check_export_other.holodec"
+	PLAIN :: "build/session_check_export.project"
+	FREE :: "build/session_check_export.json"
+	remove_files(PROJECT, PROJECT + ".json", OTHER, OTHER + ".json", PLAIN, FREE)
+	defer remove_files(BIN, PROJECT, PROJECT + ".json", OTHER, OTHER + ".json", PLAIN, FREE)
+	testing.expect_value(t, os.write_entire_file(BIN, INETSEC), nil)
+	TAKEN :: "%s: a later run would use a file of this name as the project; give another name"
+	EXISTS :: "%s: file exists already and is not replaced; remove it or give another name"
+	SAVING :: "%s: saving the project uses and removes a file of this name; give another name"
+
+	refused :: proc(t: ^testing.T, s: ^session.Session, path, text: string, loc := #caller_location) {
+		want := fmt.tprintf(text, path)
+		expect_error(t, session.check_export(s, path), .Export, want, loc)
+		expect_error(t, session.export_decisions(s, path), .Export, want, loc)
+	}
+	for state in ([?]string{"", PROJECT, OTHER, PLAIN}) {
+		s := open_ok(t, {binary_path = BIN, state_path = state})
+		if s == nil do return
+		defer session.close(s)
+		for saved in ([?]bool{false, true}) {
+			if saved do no_error(t, session.save(s)) // still the same text, not to remove it
+			for path in ([?]string{PROJECT, PROJECT + ".json", "./build/../" + PROJECT, "build//session_check_export.hex.holodec.json"}) {
+				refused(t, s, path, TAKEN)
+			}
+			if state != "" do refused(t, s, state, TAKEN)
+			if state == OTHER do refused(t, s, OTHER + ".json", TAKEN)
+			for suffix in ([?]string{"-temp", "-journal", "-lock"}) {
+				refused(t, s, fmt.tprintf("%s%s", PROJECT, suffix), SAVING)
+				refused(t, s, fmt.tprintf("./build/../%s%s", PROJECT, suffix), SAVING)
+				if state != "" do refused(t, s, fmt.tprintf("%s%s", state, suffix), SAVING)
+			}
+			when ODIN_OS == .Windows {
+				refused(t, s, `BUILD\Session_Check_Export.HEX.holodec.JSON`, TAKEN)
+				refused(t, s, `BUILD\Session_Check_Export.HEX.holodec-TEMP`, SAVING)
+			}
+		}
+		refused(t, s, BIN, EXISTS)
+		refused(t, s, "build", EXISTS)
+		refused(t, s, "build/session_no_such_dir/a.json", "cannot write %s: Not_Exist")
+		// Only the check: it leaves nothing. Names that are only similar are fine.
+		for path in ([?]string{FREE, OTHER + ".json2", PLAIN + ".json"}) do no_error(t, session.check_export(s, path))
+		if state != OTHER do no_error(t, session.check_export(s, OTHER + ".json"))
+		testing.expect(t, !os.exists(FREE), "the check made the file")
+		when ODIN_OS == .Windows {
+			// A stream of a file that is not there would make that file.
+			STREAM :: "%s: a file name cannot have a colon in it; give another name"
+			remove_files(PROJECT)
+			full, _ := os.get_absolute_path(PROJECT, context.temp_allocator)
+			for path in ([?]string{PROJECT + ":x", PROJECT + "::$DATA", FREE + ":x", "build::$INDEX_ALLOCATION/session_check_export.json",
+				fmt.tprintf("%s:x", full), fmt.tprintf(`\\?\%s:x`, full), fmt.tprintf("//./%s:x", full)}) {
+				refused(t, s, path, STREAM)
+			}
+			testing.expect(t, !os.exists(PROJECT) && !os.exists(FREE), "a refused export left a file")
+			// The colon of a drive is fine, however the path is written.
+			free, _ := os.get_absolute_path(FREE, context.temp_allocator)
+			for path in ([?]string{free, fmt.tprintf(`\\?\%s`, free), fmt.tprintf(`\\.\%s`, free), fmt.tprintf("//?/%s", free),
+				fmt.tprintf("%s%s", free[:2], FREE)}) { // the last: C:build/..., from the current folder of the drive
+				no_error(t, session.export_decisions(s, path))
+				testing.expectf(t, os.exists(FREE), "%s was not written", path)
+				remove_files(FREE)
+			}
+		}
+		no_error(t, session.export_decisions(s, FREE))
+		refused(t, s, FREE, EXISTS)
+		remove_files(FREE, PROJECT, OTHER, PLAIN)
+	}
+
+	// The project alone.
+	make_project(t, PROJECT, fibrec_project())
+	s := open_ok(t, {binary_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	refused(t, s, PROJECT, TAKEN)
+	refused(t, s, PROJECT + ".json", TAKEN)
+	no_error(t, session.check_export(s, FREE))
+
+	when ODIN_OS == .Windows { // a save to "p.holodec." uses p.holodec-temp
+		dotted := open_ok(t, {binary_path = BIN, state_path = OTHER + "."})
+		if dotted == nil do return
+		defer session.close(dotted)
+		refused(t, dotted, OTHER + "-temp", SAVING)
+	}
+}
+
+// Old decisions at the name of the project: they must be moved out of the way first, and then the
+// advice works.
+@(test)
+session_old_file_at_the_name_of_the_project :: proc(t: ^testing.T) {
+	BIN :: "build/session_in_the_way.hex"
+	PROJECT :: BIN + ".holodec"
+	RENAMED :: BIN + ".json"
+	OTHER :: "build/session_in_the way2.holodec"
+	UPPER :: "build/session_in_the_way3.HOLODEC"
+	remove_files(RENAMED, OTHER, UPPER)
+	defer remove_files(BIN, PROJECT, RENAMED, OTHER, UPPER)
+	testing.expect_value(t, os.write_entire_file(BIN, FIBREC_ELF), nil)
+	testing.expect_value(t, os.write_entire_file(PROJECT, OLD_DOCUMENT), nil)
+	testing.expect_value(t, os.write_entire_file(OTHER, OLD_DOCUMENT), nil)
+	testing.expect_value(t, os.write_entire_file(UPPER, OLD_DOCUMENT), nil)
+	TEXT :: ": an old project file (JSON) is only read, never changed; to save its decisions in a project, rename it, e.g. to "
+	{
+		s := open_ok(t, {binary_path = BIN})
+		other := open_ok(t, {binary_path = BIN, state_path = OTHER})
+		defer session.close(s)
+		defer session.close(other)
+		if s == nil || other == nil do return
+		expect_error(t, session.save(s), .State_Old, PROJECT + TEXT + RENAMED + ", and add -import=" + RENAMED)
+		expect_error(t, session.save(other), .State_Old, OTHER + TEXT +
+			`build/session_in_the way2.json, and add -import="build/session_in_the way2.json"`)
+	}
+	{
+		s := open_ok(t, {binary_path = BIN, state_path = UPPER})
+		if s == nil do return
+		defer session.close(s)
+		expect_error(t, session.save(s), .State_Old, UPPER + TEXT + "build/session_in_the_way3.json, and add -import=build/session_in_the_way3.json")
+	}
+	when ODIN_OS == .Windows { // the same file as PROJECT, but without the suffix
+		DOT :: PROJECT + "."
+		dotted := open_ok(t, {binary_path = BIN, state_path = DOT})
+		if dotted == nil do return
+		defer session.close(dotted)
+		expect_error(t, session.save(dotted), .State_Old, DOT + TEXT + DOT + ".json, and add -import=" + DOT + ".json")
+	}
+	testing.expect_value(t, os.rename(PROJECT, RENAMED), nil)
+	s := open_ok(t, {binary_path = BIN})
+	if s == nil do return
+	defer session.close(s)
+	no_error(t, session.import_file(s, RENAMED))
+	no_error(t, session.save(s))
+	testing.expect_value(t, s.state_path, PROJECT)
+	testing.expect_value(t, len(facts.user_facts(&s.fs, context.temp_allocator)), 7)
+}
+
+// A line is always one line that shows what is in it, and the names and notes in it cannot pass for
+// anything else.
+@(test)
+session_decisions_text_escapes :: proc(t: ^testing.T) {
+	s := open_ok(t, {binary = FIBREC_ELF})
+	if s == nil do return
+	defer session.close(s)
+	cases := [?]struct { note, want: string }{
+		{"a\nb\tc\x00\x1f\x7f~", `a\x0ab\x09c\x00\x1f\x7f~`},
+		{`a\x0ab \`, `a\\x0ab \\`}, // not a line end
+		{"\u0080\u009f\u00a0\u00e4\u20ac", "\\u0080\\u009f\u00a0\u00e4\u20ac"},
+		{"\u061c\u200e\u200f\u2028\u202e\u2066\u2069", `\u061c\u200e\u200f\u2028\u202e\u2066\u2069`},
+		{"\u200d\u2027\u202f\u2065\u206a\ufffd", "\u200d\u2027\u202f\u2065\u206a\ufffd"},
+		{"\xff\xc3", `\xff\xc3`},
+	}
+	for c in cases {
+		testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY, c.note), facts.Error.None)
+		testing.expect_value(t, decisions_text(s), fmt.tprintf("Function_Entry 0x0020: entry (%s)  -forget=0x0020\n", c.want))
+	}
+	denied := facts.Entry_Info{is_entry = false, name = "old\n", size = 4}
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), denied), facts.Error.None)
+	testing.expect_value(t, decisions_text(s), "Function_Entry 0x0020: not an entry, name old\\x0a (4 bytes)  -forget=0x0020\n")
+}
+
+// The session is then the same as one opened with the imported decisions, whatever it had before, and
+// the store they came from is gone.
+@(test)
+session_import_replaces_and_keeps_the_device :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_import.holodec"
+	SOURCE :: "build/session_import_source.holodec"
+	defer remove_files(PROJECT, SOURCE)
+	NEW :: `{"holodec_project": 1, "facts": [
+		{"kind": "Function_Entry", "subject": "code", "addr": "0x0754", "entry": true, "name": "stop", "note": "by hand"},
+		{"kind": "Jump_Targets", "subject": "code", "addr": "0x0200", "targets": ["0x0210", "0x0220"], "complete": true}
+	], "suppressed": [{"kind": "No_Return", "subject": "function", "addr": "0x0754", "source": "Proven"}]}`
+	c := all_decisions_project()
+	make_project(t, PROJECT, c)
+	c.decisions = transmute([]u8)string(NEW)
+	make_project(t, SOURCE, c)
+	want := open_ok(t, {binary_path = SOURCE})
+	if want == nil do return
+	defer session.close(want)
+	fact_flag(t, want, "-noentry=0x58")
+	update_ok(t, want)
+
+	from_file :: proc(s: ^session.Session) -> session.Error { return session.import_file(s, SOURCE) }
+	from_data :: proc(s: ^session.Session) -> session.Error { return session.import_decisions(s, transmute([]u8)string(NEW)) }
+	for load, i in ([?]proc(s: ^session.Session) -> session.Error{from_file, from_data}) {
+		s := open_ok(t, {binary_path = PROJECT})
+		if s == nil do return
+		defer session.close(s)
+		if i == 1 do update_ok(t, s) // also with results that are there
+		no_error(t, load(s))
+		testing.expect_value(t, len(s.analysis.fns.list), 0) // as after open
+		testing.expect_value(t, s.fresh_facts, nil) // counted anew, see update
+		fact_flag(t, s, "-noentry=0x58")
+		update_ok(t, s)
+		testing.expect_value(t, s.fresh_facts, len(s.fs.facts))
+		listing := strings.builder_make(context.temp_allocator)
+		session.write_listing(&listing, s)
+		testing.expect(t, strings.contains(strings.to_string(listing), "\n; project: " + PROJECT + " (facts replaced by an import, no default entry, no guesses)\n"), "wrong project line")
+		expect_same_text(t, decisions_text(s), decisions_text(want), "decisions") // with device and options
+		expect_same_text(t, results_text(s), results_text(want), "results")
+		expect_same_text(t, facts_text(s), facts_text(want), "facts")
+		testing.expect(t, s.analysis.no_guesses, "an option is lost")
+		if i == 1 do continue
+		expect_saved(t, PROJECT, "atmega2560", {"pc3", "no_isa_check"}, {"no_default_entry", "no_guess"})
+		no_error(t, session.save(s))
+		again := open_ok(t, {binary_path = PROJECT})
+		if again == nil do return
+		defer session.close(again)
+		expect_same_text(t, decisions_text(again), decisions_text(want), "saved decisions")
+	}
+}
+
+@(test)
+session_import_of_a_bad_file_changes_nothing :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_bad_import.holodec"
+	FILE :: "build/session_bad_import.json"
+	OTHER :: "build/session_bad_import2.holodec"
+	defer remove_files(PROJECT, FILE, OTHER)
+	c := all_decisions_project()
+	make_project(t, PROJECT, c)
+	s := open_ok(t, {binary_path = PROJECT, options = {}})
+	if s == nil do return
+	defer session.close(s)
+	session.set_source_enabled(s, .User, true)
+	session.set_source_enabled(s, .Binary_Metadata, true)
+	update_ok(t, s)
+	before, results, n := decisions_json(t, s), results_text(s), len(s.fs.facts)
+
+	cases := [?]struct { data, text: string }{
+		{"", "not valid JSON"},
+		{"hello", "not valid JSON"},
+		{"[1]", "not a holodec project (expected a JSON object)"},
+		{`{"holodec_project": 2}`, "unsupported holodec_project version (expected 1) (field holodec_project)"},
+		// The first entry is fine, and must not be used either.
+		{`{"holodec_project": 1, "facts": [{"kind": "Function_Entry", "subject": "code", "addr": "0x20", "entry": true}, {"kind": "Nope"}]}`,
+			"facts[1]: unknown fact kind (field kind)"},
+		{`{"holodec_project": 1, "facts": [{"kind": "Function_Entry", "subject": "code", "addr": "0x20", "entry": true}], "disabled_sources": ["X"]}`,
+			"disabled_sources[0]: unknown source"},
+	}
+	for bad in cases {
+		testing.expect_value(t, os.write_entire_file(FILE, bad.data), nil)
+		expect_error(t, session.import_file(s, FILE), .Import, fmt.tprintf("%s: %s", FILE, bad.text))
+		expect_error(t, session.import_decisions(s, transmute([]u8)bad.data), .Import, fmt.tprintf("the decisions: %s", bad.text))
+	}
+	make_large_file(t, FILE, "{", project.DECISIONS_MAX + 1)
+	expect_error(t, session.import_file(s, FILE), .Import, FILE + ": too large (more than 16777216 bytes)")
+	make_large_file(t, FILE, "[", project.DECISIONS_MAX + 1) // read like a binary, but still no JSON to parse
+	expect_error(t, session.import_file(s, FILE), .Import, FILE + ": too large (more than 16777216 bytes)")
+	large := make([]u8, project.DECISIONS_MAX + 1)
+	defer delete(large)
+	expect_error(t, session.import_decisions(s, large), .Import, "the decisions: too large (more than 16777216 bytes)")
+	expect_error(t, session.import_decisions(s, large[1:]), .Import, "the decisions: not valid JSON")
+	expect_error(t, session.import_file(s, "build"), .Import, "build: is a folder, not a file")
+	expect_error(t, session.import_file(s, "build/session_no_such.json"), .Import, "build/session_no_such.json: file not found: Not_Exist")
+	testing.expect_value(t, os.write_entire_file(FILE, "PK\x03\x04 and no more"), nil)
+	expect_error(t, session.import_file(s, FILE), .Import, FILE + ": not a holodec project, or damaged: End_Not_Found")
+	c.decisions = transmute([]u8)cases[4].data
+	make_project(t, OTHER, c)
+	expect_error(t, session.import_file(s, OTHER), .Import, OTHER + ": decisions.json: facts[1]: unknown fact kind (field kind)")
+	make_project(t, OTHER, fibrec_project())
+	expect_error(t, session.import_file(s, OTHER), .Binary_Changed, OTHER +
+		" is a project for another binary, so its addresses may be wrong here: to use its decisions anyway, -export them from it and import that file")
+
+	testing.expect_value(t, decisions_json(t, s), before)
+	testing.expect_value(t, len(s.fs.facts), n)
+	expect_same_text(t, results_text(s), results, "results") // still there, without an update
+}
+
+// What the text of .State_Old says works.
+@(test)
+session_import_reads_an_old_project_file :: proc(t: ^testing.T) {
+	OLD :: "build/session_import_old.json"
+	NEW :: "build/session_import_old.holodec"
+	remove_files(NEW)
+	defer remove_files(OLD, NEW)
+	testing.expect_value(t, os.write_entire_file(OLD, OLD_DOCUMENT), nil)
+	old := open_ok(t, {binary = FIBREC_ELF, state_path = OLD})
+	s := open_ok(t, {binary = FIBREC_ELF, state_path = NEW})
+	defer session.close(old)
+	defer session.close(s)
+	if old == nil || s == nil do return
+	no_error(t, session.import_file(s, OLD))
+	testing.expect_value(t, decisions_json(t, s), decisions_json(t, old))
+	no_error(t, session.save(s))
+	testing.expect_value(t, s.state_note, "")
+	testing.expect_value(t, file_text(t, OLD), OLD_DOCUMENT)
+	c, seen, err := project.read(NEW, context.temp_allocator)
+	defer project.seen_destroy(&seen, context.temp_allocator)
+	testing.expect_value(t, err.kind, project.Error_Kind.None)
+	testing.expect_value(t, string(c.decisions), decisions_json(t, old))
 }
 
 // Prints, ends the process or gives up: what only the CLI may do. Works on tokens, so comments and
