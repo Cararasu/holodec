@@ -14,6 +14,8 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
     functions  functions composed from blocks and facts: own CFG, calls,
              tail calls, shared code, call graph, proven no-return functions,
              entries guessed from tail calls
+    project  the project file: one zip with the binary, the decisions and a
+             manifest; imports no other package of holodec, not used yet
     session  the library for programs built on holodec: open, change facts,
              update, save
 L2+          signatures, SSA, AST: not written yet
@@ -546,6 +548,44 @@ save_err := session.save(s)  // to fw.hex.holodec.json
   how long pointers into it are valid. No proc leaves scratch in the caller's
   `context.temp_allocator`.
 * One thread at a time per session; the caller locks. Several sessions are independent.
+
+## Project container
+
+Package `project` reads and creates the file that will replace `<binary>.holodec.json`: one zip file
+with the binary and all decisions. **Nothing uses it yet;** `-save` still writes the JSON file.
+
+| member | content |
+|---|---|
+| `project.json` | the manifest: `holodec_project` (2), `revision`, `binary` (the path below), `binary_sha256`, and if they are not empty `device`, `overrides`, `options` |
+| `decisions.json` | facts, suppressions and disabled sources: the version 1 JSON file as it is (see "Facts") |
+| `binary/<name>` | the binary, byte for byte |
+| `cache/...` | reserved for data that can be computed again |
+| anything else | not ours, ignored |
+
+* **Layers.** Decisions are bytes to this package, device, overrides and options are strings. Which
+  names are valid is checked above it.
+* **Strict.** Our three members must be there exactly once, as unencrypted regular files, and the
+  binary must match its hash. The manifest is plain JSON without unknown or double fields, a number is
+  written as an integer that fits, and only `device`, `overrides` and `options` may be missing. The
+  version is looked at first, so a newer file reports its version and not its new fields.
+* **Limits** (constants in `project.odin`): file 256 MiB, manifest 64 KiB, decisions 16 MiB, binary
+  64 MiB, 64 MiB of working memory for the decoder. They are checked before anything is unpacked or
+  allocated for it, a member can never give more bytes than its declared size, and `write` refuses
+  what `read` would refuse. At most 4096 members of any kind, checked before any is unpacked.
+* **The name of the binary** must be a file name that works on Windows and Linux
+  (`binary_name_ok`, the same on both); `safe_binary_name` gives `firmware` for any other.
+* `write` only creates files so far, and refuses if there is anything at the path. It looks last just
+  before the rename. A file that appears between the two is lost. On Linux only a program that ignores
+  the lock can create one then; on Windows another holodec can too, as the lock ends just before the
+  rename. The same contents give the same bytes: the times in the zip are fixed.
+* **`<path>-temp` and `<path>-journal` belong to holodec.** They exist during a save and can stay
+  after a killed one. Never put a file of your own there, and keep a `-journal` with its project: it
+  is needed to read the state before the killed save.
+* A failed `write` leaves no `<path>-temp`. One thing can stay on Windows: a path like `a:b` names a
+  stream of the file `a`, so the refused save leaves an empty `a` if there was none.
+* Ownership: `read` and `write` allocate what they return with the allocator they are given; free it
+  with `contents_destroy` and `seen_destroy` and the same allocator. An `Error` owns nothing, and
+  after an error there is nothing to free.
 
 ## How the semantics are checked
 

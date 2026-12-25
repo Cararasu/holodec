@@ -1,0 +1,92 @@
+package project
+
+import "core:archive"
+import "core:fmt"
+import "core:strings"
+
+Error_Kind :: enum u8 {
+	None,
+	Not_Found,      // read: no file at the path
+	Read_Failed,    // read: the file cannot be opened or read, or is no regular file; see cause
+	Write_Failed,   // write; see cause, and member if it was about one
+	Exists,         // write: there is something at the path already, or `seen` says that there was
+	Not_A_Project,  // no zip file, or a damaged one; see cause
+	Missing_Member, // see member, as for the next three
+	Double_Member,
+	Bad_Member,     // it cannot be unpacked, or is encrypted or no regular file; see cause
+	Too_Large,      // more than limit bytes; member .None: the whole file
+	Too_Many_Members, // more than limit members of any kind in the zip
+	Wrong_Hash,     // the binary is not the one the manifest names
+	// The manifest. The last four name the field.
+	Bad_Json,
+	Version,        // written by another version of holodec; see version
+	Unknown_Field,  // see error_field_name
+	Double_Field,   // the JSON package does not say which
+	Missing_Field,
+	Wrong_Type,     // field "": the document is no object
+	Bad_Value,      // also write: a string is not valid UTF-8, or the name of the binary is not allowed
+}
+
+// The parts of a project that are ours.
+Member :: enum u8 {
+	None,
+	Manifest,
+	Decisions,
+	Binary,
+}
+
+FIELD_NAME_MAX :: 32
+
+// A plain value that owns no memory and points only to static strings. The zero Error means
+// success.
+Error :: struct {
+	kind:     Error_Kind,
+	member:   Member,
+	field:    string,        // a field of the manifest, "" if none or unknown
+	cause:    archive.Error, // of the package or the system, nil if there is none
+	version:  i64,           // Version
+	limit:    i64,           // Too_Large, Too_Many_Members
+	name_buf: [FIELD_NAME_MAX]u8,
+	name_len: u8,
+}
+
+// For Unknown_Field: the name as written, cut to at most FIELD_NAME_MAX bytes at a rune boundary.
+// Points into `e`.
+error_field_name :: proc(e: ^Error) -> string {
+	return string(e.name_buf[:e.name_len])
+}
+
+// One line for the user, without the path and without a newline.
+write_error :: proc(sb: ^strings.Builder, e: Error) {
+	switch e.member {
+	case .None:
+	case .Manifest:  strings.write_string(sb, MANIFEST_PATH + ": ")
+	case .Decisions: strings.write_string(sb, DECISIONS_PATH + ": ")
+	case .Binary:    strings.write_string(sb, "binary: ")
+	}
+	switch e.kind {
+	case .None:           strings.write_string(sb, "no error")
+	case .Not_Found:      strings.write_string(sb, "file not found")
+	case .Read_Failed:    strings.write_string(sb, "cannot read file")
+	case .Write_Failed:   strings.write_string(sb, "cannot write file")
+	case .Exists:         strings.write_string(sb, "file exists already")
+	case .Not_A_Project:  strings.write_string(sb, "not a holodec project, or damaged")
+	case .Missing_Member: strings.write_string(sb, "missing in the project")
+	case .Double_Member:  strings.write_string(sb, "more than once in the project")
+	case .Bad_Member:     strings.write_string(sb, "cannot be unpacked")
+	case .Too_Large:      fmt.sbprintf(sb, "too large (more than %d bytes)", e.limit)
+	case .Too_Many_Members: fmt.sbprintf(sb, "too many files in the project (more than %d)", e.limit)
+	case .Wrong_Hash:     strings.write_string(sb, "does not match the hash in " + MANIFEST_PATH)
+	case .Bad_Json:       strings.write_string(sb, "not valid JSON")
+	case .Version:        fmt.sbprintf(sb, "unsupported holodec_project version %d (expected %d)", e.version, VERSION)
+	case .Unknown_Field:
+		e := e
+		fmt.sbprintf(sb, "unknown field %q", error_field_name(&e))
+	case .Double_Field:   strings.write_string(sb, "field given twice")
+	case .Missing_Field:  strings.write_string(sb, "missing field")
+	case .Wrong_Type:     strings.write_string(sb, e.field == "" ? "not a JSON object" : "wrong JSON type")
+	case .Bad_Value:      strings.write_string(sb, "bad value")
+	}
+	if e.field != "" do fmt.sbprintf(sb, " (field %s)", e.field)
+	if e.cause != nil do fmt.sbprintf(sb, ": %v", e.cause)
+}
