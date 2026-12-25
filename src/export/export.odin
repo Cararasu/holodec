@@ -337,6 +337,7 @@ make_function :: proc(s: ^session.Session, fn: int, start: blocks.Function_Start
 		returns      = f.returns,
 		unknown_exit = f.unknown_exit,
 		scc          = int(s.analysis.graph.scc_of[fn]),
+		block_count  = len(f.blocks),
 	}
 	if name, named := s.names[f.entry]; named do out.name = name
 

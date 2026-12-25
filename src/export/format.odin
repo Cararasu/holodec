@@ -162,6 +162,7 @@ Function :: struct {
 	calls:        []Call,
 	callers:      []Caller,
 	scc:          int, // index in call_graph.sccs
+	block_count:  int, // how many own blocks it has, also where `blocks` is left out
 	// The function's own blocks, not those of the listing. Left out where nobody asked for them; a
 	// function whose entry could not be lifted has an empty list.
 	blocks:       Maybe([]Block) `json:"blocks,omitempty"`,

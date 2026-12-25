@@ -698,7 +698,7 @@ write_err := export.write(&sb, part)                      // a part, or a struct
 * **Two sets of blocks.** `functions[].blocks` are the function's own blocks, the ones `-functions` counts.
   `listing.blocks` are those of the discovery, which the listing prints: they are also split where other
   functions jump in, and name all functions they belong to. `vfprintf` in `fibrec.elf` has 2 own blocks
-  and 3 in the listing.
+  and 3 in the listing. `block_count` is the number of own blocks and always there, also where `blocks` is left out.
 * **Instructions are there once,** by address, as code can be shared. A block has its start and the number of
   its instructions; each one starts where the one before it ends. They are taken from the blocks and never from
   `blocks.Store.instrs`, which also has what an earlier state of the facts reached.

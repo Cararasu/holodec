@@ -270,7 +270,10 @@ web_paths :: proc(t: ^testing.T) {
 	program := get(t, &a, "/api/program")
 	short := json_field(program, "functions")
 	testing.expect_value(t, len(json_list(short)), 12)
-	for f in json_list(short) do testing.expect(t, json_text(f, "entry") != "" && json_field(f, "blocks") == nil)
+	for f in json_list(short) {
+		testing.expect(t, json_text(f, "entry") != "" && json_field(f, "blocks") == nil)
+		if json_text(f, "name") == "vfprintf" do testing.expect_value(t, json_count(f, "block_count"), 2) // 3 in the listing
+	}
 	object, _ := program.(json.Object)
 	delete_key(&object, "functions") // compared by web_shows_what_the_cli_shows
 	same(t, object, doc, "program", "warnings", "call_graph", "symbols")

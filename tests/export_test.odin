@@ -127,7 +127,7 @@ SMALL_DOCUMENT :: `{"holodec_export":1,
 		"reasons":[{"kind":"Fact","source":"Binary_Metadata","note":"symbol"}],
 		"guessed":false,"ranges":[["0x0100","0x0104"]],"returns":false,"no_return":null,"unknown_exit":false,
 		"calls":[{"site":"0x0100","target":"0x0106","tail":false},{"site":"0x0102","target":"0x0106","tail":true}],
-		"callers":[],"scc":1,
+		"callers":[],"scc":1,"block_count":2,
 		"blocks":[
 			{"start":"0x0100","end":"0x0102","instructions":1,
 				"edges":[{"kind":"Call_Return","target":"0x0102","tail_call":false}],
@@ -139,7 +139,7 @@ SMALL_DOCUMENT :: `{"holodec_export":1,
 	{"entry":"0x0104","name":"broken",
 		"reasons":[{"kind":"Fact","source":"Binary_Metadata","note":"symbol"}],
 		"guessed":false,"ranges":[],"returns":false,"no_return":null,"unknown_exit":true,
-		"calls":[],"callers":[],"scc":2,"blocks":[]},
+		"calls":[],"callers":[],"scc":2,"block_count":0,"blocks":[]},
 	{"entry":"0x0106","name":"helper",
 		"reasons":[
 			{"kind":"Fact","source":"Binary_Metadata","note":"symbol"},
@@ -150,7 +150,7 @@ SMALL_DOCUMENT :: `{"holodec_export":1,
 		"no_return":{"value":false,"source":"User","note":"seen"},"unknown_exit":false,
 		"calls":[],
 		"callers":[{"site":"0x0100","function":"0x0100","tail":false},{"site":"0x0102","function":"0x0100","tail":true}],
-		"scc":0,
+		"scc":0,"block_count":2,
 		"blocks":[
 			{"start":"0x0106","end":"0x0108","instructions":1,
 				"edges":[{"kind":"Branch","target":"0x0106","tail_call":false},{"kind":"Not_Taken","target":"0x0108","tail_call":false}],
@@ -365,6 +365,7 @@ export_shows_what_the_cli_shows :: proc(t: ^testing.T) {
 		expect_same_shown(t, own, cli_function_lines(strings.to_string(lines)), fmt.tprintf("%s: functions", c.name))
 		n := 0
 		for f in own do n += f.blocks
+		for f in json_list(all) do testing.expect_value(t, json_count(f, "block_count"), len(json_list(json_field(f, "blocks"))))
 		testing.expect_value(t, n, c.own)
 
 		counts := json_field(json_field(doc, "program"), "counts")
