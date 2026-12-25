@@ -4,20 +4,17 @@
 //	place.js    the address and links
 //	data.js     what the server has said
 //	code.js     blocks and instructions
+//	drawing.js  a function as a graph, with graph.js for where things go
+//	moves.js    positions of blocks that the user has moved
 //	details.js  the right side
 
 import {byId, el, plural, show} from "./dom.js";
 import {functionHash, hashOf, link, listingHash, moveTo, parsePlace, place, short} from "./place.js";
 import {ask, byAddress, data, load, part, runOf} from "./data.js";
 import {drawFunction, drawListing} from "./code.js";
+import {drawGraph, followMoves, getView, inSight, isGraph, nextOf, reveal, setView, showGraph, whenDropped} from "./drawing.js";
+import {connect, forgetOthers, lostMoves, savesOf, take, unsavedBeside} from "./moves.js";
 import {drawFunctionDetails, drawProgramDetails, drawSelected} from "./details.js";
-
-// The views of a function: each makes the content of #code from it and its own blocks, whose `run` are their
-// instructions. Rows from instructionRow can be selected in all of them. One that is missing here is drawn
-// as "listing"; its button in index.html is switched off.
-const views = {
-	listing: drawFunction,
-};
 
 const PAGE = 100; // blocks of the listing on one page
 
@@ -43,6 +40,7 @@ async function draw(stay = false) {
 		let content;
 		try {
 			content = await plan.fetch();
+			await whenDropped(); // what is being moved has to stay there
 		} catch (e) {
 			if (turn !== turns) return;
 			// Often because the project has just changed or the server is gone: poll finds out, and tries again.
@@ -56,7 +54,7 @@ async function draw(stay = false) {
 		const aside = byId("about").parentElement;
 		const open = stay ? [...foldedLists()].filter(([, list]) => list.open).map(([name]) => name) : [];
 		const asideTop = stay ? aside.scrollTop : 0;
-		const top = stay ? topRow() : null;
+		const top = stay ? rowToKeep() : null;
 		moveTo(next);
 		drawn = {of: d, key: plan.key};
 		plan.show(content);
@@ -65,11 +63,12 @@ async function draw(stay = false) {
 		selected = null;
 		markPlace(stay);
 		select(plan.at);
-		if (top && rowOf.has(top.addr)) code.scrollTop += rows[rowOf.get(top.addr)].getBoundingClientRect().top - top.y;
-		else if (!stay) {
+		if (top && rowOf.has(top.addr)) {
+			const {x, y} = rows[rowOf.get(top.addr)].getBoundingClientRect();
+			code.scrollBy(x - top.x, y - top.y);
+		} else if (!stay) {
 			code.scrollTop = 0;
-			byId("about").parentElement.scrollTop = 0;
-			scrollToPlace();
+			scrollToPlace(true);
 		}
 		const lists = foldedLists();
 		for (const name of open) {
@@ -135,18 +134,22 @@ function planFunction(next) {
 			},
 		};
 	}
-	const view = next.graph && views.graph ? "graph" : "listing";
+	const view = next.graph ? "graph" : "listing";
+	const since = savesOf(f.entry);
 	return {
 		key: `${view} ${f.entry} ${next.ir}`,
-		at: next.i,
-		fetch: () => part(`/api/function?entry=${f.entry}${next.ir ? "&ir=1" : ""}`),
+		at: next.i ?? (next.graph ? f.entry : null),
+		fetch: () => part(`/api/function?entry=${f.entry}${next.ir ? "&ir=1" : ""}`, next.graph),
 		show(answer) {
 			const instructions = byAddress(answer.instructions);
 			const blocks = answer.function.blocks.map(block => ({...block, run: runOf(block, instructions)}));
 			const ranges = f.ranges.map(([start, end]) => `${short(start)}-${short(end)}`);
 			const some = ranges.length > 4 ? [...ranges.slice(0, 3), `${ranges.length - 3} more ranges`] : ranges;
 			showTitle(f.label, [...some, ...f.recursive ? ["recursive"] : [], ...f.no_return?.value ? ["does not return"] : []].join(", "), view);
-			code.replaceChildren(...views[view](f, blocks));
+			if (next.graph && blocks.length > 0) {
+				code.replaceChildren(...drawGraph(f, blocks, take(f.entry, answer, since)));
+				showGraph();
+			} else code.replaceChildren(...drawFunction(f, blocks));
 			byId("about").replaceChildren(...drawFunctionDetails(f, blocks));
 		},
 	};
@@ -186,6 +189,7 @@ function showTitle(title, summary, view = null, pages = []) {
 	byId("summary").textContent = summary;
 	byId("pages").replaceChildren(el("div", "pages", pages));
 	byId("views").hidden = view === null;
+	byId("graph-bar").hidden = view !== "graph";
 	for (const name of ["listing", "graph"]) byId(`view-${name}`).setAttribute("aria-pressed", name === view);
 	byId("ir").setAttribute("aria-pressed", place.ir);
 	document.title = `${show(title).slice(0, 80)} - ${show(state.binary).slice(0, 80)} - holodec`;
@@ -207,15 +211,16 @@ function select(addr) {
 		row.querySelector("button").tabIndex = 0;
 	}
 	const instr = row && data.blockOf.get(row.dataset.addr).run.find(i => i.addr === row.dataset.addr);
-	byId("selected").replaceChildren(...drawSelected(instr));
+	byId("selected").replaceChildren(...drawSelected(instr), ...row && isGraph() ? [nextOf(row)] : []);
 }
 
-// By hand: the address follows, but going back does not go through every instruction.
-function choose(row) {
+// By hand: the address follows, but going back does not go through every instruction. `focus` is for the row if not given.
+function choose(row, focus = null) {
 	select(row.dataset.addr);
 	moveTo(place.f ? {...place, i: row.dataset.addr} : {...place, l: row.dataset.addr});
-	focusRow();
-	row.scrollIntoView({block: "nearest"});
+	if (focus) focus.focus({preventScroll: true});
+	else focusRow();
+	row.scrollIntoView({block: "nearest", inline: "nearest"});
 	saveSoon();
 }
 
@@ -228,33 +233,41 @@ function focusRow() {
 // instruction.
 function focusKeeper(stay) {
 	const old = document.activeElement;
+	const grip = stay && old.closest(".grip")?.textContent;
 	const box = ["pages", "code", "selected", "about"].map(byId).find(part => part.contains(old));
 	if (!box) return () => {};
 	const again = old.closest(".pages") ? byId("pages") : stay && box !== code ? box : null;
 	return () => {
-		const same = again && [...again.querySelectorAll("a, summary")].find(a => a.textContent === old.textContent);
+		const same = grip ? [...code.querySelectorAll(".grip")].find(b => b.textContent === grip)
+			: again && [...again.querySelectorAll("a, summary")].find(a => a.textContent === old.textContent);
 		if (same) same.focus({preventScroll: true});
 		else focusRow();
 	};
 }
 
 // Going back or reloading comes to where the page was, a link to the instruction it names.
-function scrollToPlace() {
+function scrollToPlace(anew = false) {
 	const top = history.state?.top;
-	if (top !== undefined) code.scrollTop = top;
+	if (history.state?.view && isGraph()) setView(history.state.view);
+	else if (top !== undefined) code.scrollTop = top;
 	else if (selected) {
-		const row = selected.getBoundingClientRect();
-		const box = code.getBoundingClientRect();
+		if (isGraph()) return reveal(selected, anew);
 		if (selected === rows[0]) code.scrollTop = 0;
-		else if (row.top < Math.max(box.top, 0) || row.bottom > Math.min(box.bottom, innerHeight)) selected.scrollIntoView({block: "center"});
+		if (selected === rows[0] && !location.hash) return; // nobody has asked for it, so the page stays at its top
+		const {top, bottom} = selected.getBoundingClientRect();
+		const box = inSight(code);
+		if (top < box.top || bottom > box.bottom) selected.scrollIntoView({block: "center"});
 	}
 }
 
-function topRow() {
-	const edge = code.getBoundingClientRect().top;
-	for (const row of rows) {
-		const box = row.getBoundingClientRect();
-		if (box.bottom > edge) return {addr: row.dataset.addr, y: box.top};
+// The row that stays where it is when the contents change: the selected one if it is in sight, or else the first one that
+// is, or that would be if the window was higher.
+function rowToKeep() {
+	for (const {top, bottom, left, right} of [inSight(code), code.getBoundingClientRect()]) {
+		for (const row of selected ? [selected, ...rows] : rows) {
+			const box = row.getBoundingClientRect();
+			if (box.bottom > top && box.top < bottom && box.right > left && box.left < right) return {addr: row.dataset.addr, x: box.x, y: box.y};
+		}
 	}
 	return null;
 }
@@ -270,7 +283,7 @@ function save() {
 	clearTimeout(saving);
 	saving = 0;
 	if (location.hash !== drawn.hash) return; // already on the way to somewhere else
-	history.replaceState({top: code.scrollTop}, "", hashOf(place));
+	history.replaceState(isGraph() ? {view: getView()} : {top: code.scrollTop}, "", hashOf(place));
 	drawn.hash = location.hash;
 }
 
@@ -361,6 +374,7 @@ async function poll() {
 		const now = JSON.stringify(rest);
 		if (lost || now !== shownState) {
 			await load();
+			forgetOthers();
 			state = answer;
 			shownState = now;
 			lost = false;
@@ -370,7 +384,9 @@ async function poll() {
 		} else if (failed) {
 			await draw(isDrawnPlace(wantedPlace()));
 		}
-		say(failed || (reload_error ? `The project has changed, but cannot be loaded: ${reload_error}` : ""));
+		const other = unsavedBeside(place.graph ? place.f : null);
+		say(failed || (reload_error ? `The project has changed, but cannot be loaded: ${reload_error}`
+			: other ? `Positions of blocks in the graph of ${data.functionAt.get(other)?.label ?? other} are not saved.` : lostMoves()));
 	} catch (e) {
 		if (e.state === undefined) lost = true;
 		say(lost ? "The server does not answer." + (data ? " This is what it said last." : "") : `Error: ${e.message}`);
@@ -411,9 +427,10 @@ document.addEventListener("click", e => {
 });
 
 code.addEventListener("click", e => {
-	const row = e.target.closest(".ins");
-	// Not after marking text to copy it.
-	if (row && getSelection().isCollapsed) choose(row);
+	const grip = e.target.closest(".grip"); // the heading of a block in the graph
+	const row = grip ? grip.closest(".box").querySelector(".ins") : e.target.closest(".ins");
+	// Not after marking text to copy it, which one cannot do in the graph.
+	if (row && (isGraph() || getSelection().isCollapsed)) choose(row, grip);
 });
 
 const steps = {ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity};
@@ -462,6 +479,11 @@ for (const name of ["listing", "graph"]) {
 		if (data) location.hash = hashOf({...wantedPlace(), graph: name === "graph"});
 	});
 }
+
+connect({reload: poll, changed: followMoves});
+
+// How large the graph is belongs to the entry in the history, too, and does not always scroll it.
+byId("graph-bar").addEventListener("click", () => isGraph() && saveSoon());
 
 window.addEventListener("hashchange", () => draw());
 document.addEventListener("visibilitychange", () => document.hidden || poll());

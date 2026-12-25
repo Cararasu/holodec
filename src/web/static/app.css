@@ -12,6 +12,9 @@
 	--hit: #fff0b8;     /* selected instruction */
 	--link: #0b57c2;
 	--warn: #a33a00;
+	--yes: #0b57c2;     /* lines in the graph: the condition holds, does not hold, always */
+	--no: #b04400;
+	--always: #4d6359;
 	--mono: Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -26,6 +29,9 @@
 		--hit: #4a3f12;
 		--link: #8dbbff;
 		--warn: #ffab7a;
+		--yes: #74adff;
+		--no: #ff9d5c;
+		--always: #9db1a8;
 	}
 }
 
@@ -103,8 +109,9 @@ input::placeholder { color: var(--dim); opacity: 1; }
 .fn[aria-current] small { color: inherit; }
 
 /* The middle: only the code moves, the bar stays */
-main { grid-area: main; display: grid; grid-template-rows: auto minmax(0, 1fr); padding-left: 20px; }
+main { grid-area: main; display: grid; grid-template-rows: auto auto minmax(0, 1fr); padding-left: 20px; }
 .bar {
+	grid-area: 1 / 1;
 	display: flex;
 	flex-wrap: wrap;
 	gap: 6px 16px;
@@ -121,7 +128,7 @@ h2 { font-size: 21px; font-weight: 600; line-height: 1.4; margin: 0; }
 .switch button { padding: 6px 14px; border-radius: 2px; }
 .switch button[aria-pressed=true] { background: var(--main); color: var(--on-main); }
 .switch button:disabled { color: var(--dim); cursor: default; }
-#code { overflow: auto; padding: 2px 20px 40px 0; }
+#code { grid-area: 3 / 1; overflow: auto; padding: 2px 20px 40px 0; }
 
 .block { padding: 12px 0 2px; }
 .block h3 { font: 600 14px/1.5 var(--mono); margin: 0 0 2px; color: var(--dim); }
@@ -155,6 +162,63 @@ h2 { font-size: 21px; font-weight: 600; line-height: 1.4; margin: 0; }
 	white-space: nowrap;
 	vertical-align: bottom;
 }
+
+/* The graph: #graph-bar stays, .graph scrolls in #code. drawing.js sets places and sizes. */
+#graph-bar { grid-area: 2 / 1; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; margin-right: 20px; padding: 6px 0; font-size: 13px; color: var(--dim); }
+#graph-bar .switch button, #reset { padding: 2px 10px; }
+#graph-bar button:not(:disabled) { color: var(--text); }
+#graph-bar button:disabled { opacity: .55; cursor: default; }
+#reset { border: 1px solid var(--edge); border-radius: 4px; }
+#zoom { min-width: 58px; text-align: center; }
+/* Over the lower edge of the graph, as nothing may jump when it appears. */
+#note {
+	grid-area: 3 / 1;
+	align-self: end;
+	justify-self: start;
+	z-index: 2;
+	margin: 0 30px 24px 0;
+	padding: 4px 10px;
+	max-height: 8em;
+	overflow: auto;
+	overflow-wrap: anywhere;
+	background: var(--side);
+	border: 1px solid var(--line);
+	border-radius: 4px;
+	font-size: 13px;
+}
+#note:empty, #graph-bar[hidden] ~ #note { display: none; }
+#code:has(> .graph) { padding: 0; }
+.graph { position: relative; min-width: 100%; min-height: 100%; user-select: none; cursor: grab; }
+.graph.moving { cursor: grabbing; }
+.plane { position: absolute; top: 0; left: 0; width: 0; height: 0; transform-origin: 0 0; }
+.plane svg { position: absolute; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.box {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: max-content;
+	min-width: 196px;
+	max-width: 460px;
+	padding-bottom: 3px;
+	border: 1px solid var(--text);
+	border-radius: 4px;
+	background: var(--page);
+	cursor: grab;
+}
+.box h3 { margin: 0 0 3px; border-bottom: 1px solid var(--line); }
+.grip { width: 100%; padding: 4px 8px 3px; font: 600 14px/1.4 var(--mono); cursor: grab; touch-action: none; }
+.box.moving, .box.moving .grip { cursor: grabbing; }
+.box.moving { z-index: 1; box-shadow: 0 4px 14px rgb(0 0 0 / .35); }
+.box .ins { padding: 0 8px; gap: 0 12px; border-radius: 0; font-size: 13px; line-height: 19px; cursor: inherit; scroll-margin: 60px; }
+.box .next { border-top: 1px solid var(--line); margin: 3px 0 0; padding-top: 3px; }
+.plane path { fill: none; stroke: var(--always); stroke-width: 1.5; }
+.plane .head { fill: var(--always); stroke: none; }
+.plane [data-kind=Branch] path { stroke: var(--yes); }
+.plane [data-kind=Branch] .head { fill: var(--yes); }
+.plane [data-kind=Not_Taken] path { stroke: var(--no); }
+.plane [data-kind=Not_Taken] .head { fill: var(--no); }
+.Branch { color: var(--yes); }
+.Not_Taken { color: var(--no); }
 
 /* Details */
 aside { grid-area: details; background: var(--side); overflow: auto; padding: 14px 16px; }

@@ -18,12 +18,14 @@
 // The paths are described in src/README.md, "Website".
 package web
 
+import "core:encoding/hex"
 import "core:encoding/json"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:strings"
 import "../export"
+import "../project"
 import "../session"
 
 // What the requests are answered from. respond only reads it, post may change the positions of blocks in the
@@ -160,7 +162,8 @@ route :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Answer {
 	scratch := virtual.arena_allocator(&arena)
 	switch path {
 	case "/api/program":
-		return json_answer(200, Part_Answer(export.Program_Part){export.VERSION, a.state, export.program_part(s, scratch)}, allocator)
+		answer := Program_Answer{export.program_part(s, scratch), project_id(s, scratch)}
+		return json_answer(200, Part_Answer(Program_Answer){export.VERSION, a.state, answer}, allocator)
 	case "/api/function":
 		part, found := export.function_part(s, q.entry, {ir = q.ir}, scratch)
 		if !found do return error_answer(a, 404, "there is no function at this entry", allocator)
@@ -180,6 +183,22 @@ Part_Answer :: struct($Part: typeid) {
 	holodec_export: int, // export.VERSION
 	state:          int, // App.state
 	using _:        Part, // the JSON has its fields beside ours only if it is called _
+}
+
+@(private = "file")
+Program_Answer :: struct {
+	using _:    export.Program_Part,
+	project_id: Maybe(string), // no part of the format either, see project_id
+}
+
+// Another one for each project file, so that a page sees when the program was started again with another project of
+// the same binary: positions of blocks must not get from one to the other. nil: there is no project.
+@(private = "file")
+project_id :: proc(s: ^session.Session, allocator: mem.Allocator) -> Maybe(string) {
+	if !s.seen.exists do return nil
+	hash, ok := project.path_hash(s.state_path)
+	if !ok do return nil
+	return string(hex.encode(hash[:], allocator))
 }
 
 @(private = "file")

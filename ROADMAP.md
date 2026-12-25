@@ -5,8 +5,8 @@ assumptions must be explicit and revocable, and later layers must be able to fee
 earlier ones.
 
 Status as of 2026-12-25: phases 0 and 1 (except the optional DWARF item of 1.4), most of 2.1
-(fact store), 2.2 (function composition) and 2.3 (session library and project file) done; layers
-0 to 2 work for classic AVR (`src/`, 510 tests passing). Next: the graph of 2.4.
+(fact store), 2.2 (function composition), 2.3 (session library and project file) and 2.4 (JSON export and
+website) done; layers 0 to 2 work for classic AVR (`src/`, 512 tests passing).
 
 ---
 
@@ -226,14 +226,14 @@ build of the binary, and `session_save_keeps_unknown_files` for files of others 
 - [x] Use Odin's own `core:http/server`. It listens on 127.0.0.1 by default, but does not check
       `Host` and `Origin`: that is ours. Handlers run on several threads unless `thread_count`
       is 1, and a session is for one thread at a time.
-- [ ] A function drawn as a graph whose blocks can be moved. The project file keeps the positions,
-      the only thing that the website writes. (The server does that already, the page does not.)
+- [x] A function drawn as a graph whose blocks can be moved. The project file keeps the positions
+      (`layout.json`). The website writes these layouts only, no facts and nothing else.
 
 **Exit (2.4):** the website shows the same functions and blocks as the CLI for a corpus
 binary (both compared with the JSON export in a test); a request with a foreign `Origin` is
 rejected (test).
-(Met, only the graph is missing: `web_shows_what_the_cli_shows` and `web_refuses_foreign_requests` in
-`tests/web_test.odin`. In CI `tools/web/check_page.py` also compares what a browser shows with the export.)
+(Met: `web_shows_what_the_cli_shows` and `web_refuses_foreign_requests` in
+`tests/web_test.odin`. In CI `tools/web/check_page.py` also compares what a browser shows, the graphs too, with the export.)
 
 ---
 
@@ -392,7 +392,7 @@ Start only after phase 6 works for AVR.
 
 ## Order of the next concrete steps
 
-Steps 1 to 5 are done, and of step 6 the session library (2.3). Next is 2.4.
+Steps 1 to 6 are done. Next is phase 3.
 
 1. Phase 0 completely (commit, legacy move, CI).
 2. 1.1 toolchain and a first corpus of ~10 programs.

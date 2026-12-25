@@ -25,6 +25,9 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "core:unicode"
+
+_ :: unicode // used on Windows only
 
 MANIFEST_PATH  :: "project.json"
 DECISIONS_PATH :: "decisions.json"
@@ -313,6 +316,28 @@ same_path :: proc(a, b: string) -> bool {
 		folder_a, err_a := os.get_absolute_path(os.dir(a), context.temp_allocator) // "" is the current folder
 		folder_b, err_b := os.get_absolute_path(os.dir(b), context.temp_allocator)
 		return err_a == nil && err_b == nil && folder_a == folder_b
+	}
+}
+
+// The same for all paths for which same_path is true, and tells nobody the path. Not ok if the folder is gone (not
+// noticed on Windows).
+path_hash :: proc(path: string) -> (hash: [32]byte, ok: bool) {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+	when ODIN_OS == .Windows {
+		// Not to_lower: that leaves some letters apart which are the same for equal_fold, like both small sigmas.
+		sb := strings.builder_make(context.temp_allocator)
+		for letter in strings.trim_prefix(full_path(path), `\\?\`) {
+			least := letter
+			for other := unicode.simple_fold(letter); other != letter; other = unicode.simple_fold(other) do least = min(least, other)
+			strings.write_rune(&sb, least)
+		}
+		return sha256_of(sb.buf[:]), true
+	} else {
+		full, err := os.get_absolute_path(os.dir(path), context.temp_allocator)
+		full = strings.concatenate({full, "/", os.base(path)}, context.temp_allocator)
+		return sha256_of(transmute([]byte)full), err == nil
 	}
 }
 

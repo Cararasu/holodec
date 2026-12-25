@@ -747,7 +747,7 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 |---|---|
 | `/`, `/app.css`, `/app.js` and others | the files in `src/web/static`, which are built into the program (`STATIC_FILES`) |
 | `/api/state` | `binary`, `project` (the file the decisions were read from, or null), its `revision`, `reload_error` or null |
-| `/api/program` | `program`, `warnings`, `symbols`, `call_graph`, and `functions` without their blocks |
+| `/api/program` | `program`, `warnings`, `symbols`, `call_graph`, `functions` without their blocks, and `project_id` |
 | `/api/function?entry=0x0610[&ir=1]` | `function` with its own blocks, its `instructions`, and `layout`, see "Moving blocks" |
 | `/api/listing?from=0x0000&count=200[&ir=1]` | up to `count` (1 to 500) blocks of the listing, their `instructions`, and `next` |
 | `/api/facts` | `facts`, `suppressed`, `disabled_sources` |
@@ -757,6 +757,8 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 * **Every JSON answer of `respond`** starts with `holodec_export` and, except for `/api/export`, `state`: the number of the
   session it comes from (`App.state`). A page must not mix answers with different ones. The first one is the time of
   the start in microseconds, so that a page which stayed open sees that the program was started again.
+* **`project_id`** in `/api/program` is a hash of the full path of the project file, or null without one. It is no part of the
+  export: a page tells by it that the server was started again with another project of the same binary.
 * **A changed project is loaded again** by `web.refresh` (`src/web/reload.odin`), which the server calls before
   `respond`. It acts only on a GET of `/api/state` that `respond` will answer: a refused request or a HEAD never
   starts anything, and `respond` itself only reads. It asks `session.state_changed`, opens a new session with the
@@ -831,7 +833,8 @@ revision, changes. So `/api/state` stays the same, and a page does not load ever
 
 Plain JavaScript modules without a build step. `app.js` draws what the address says and notices keys, clicks and
 new states; `place.js` has the address and all links, `data.js` what the server has said, `code.js` the blocks,
-`details.js` the right side, `dom.js` making elements.
+`details.js` the right side, `dom.js` making elements. For the graph `graph.js` says where blocks and lines go,
+`drawing.js` draws them and moves blocks, `moves.js` keeps and saves positions.
 
 * **All state is in the address:** `#f=ENTRY&i=INSTRUCTION` or `#l=ADDRESS`, `&ir=1`, `&view=graph`. Addresses are parsed as
   numbers before they are used. Selecting an instruction replaces the entry in the history, links add one. How far the
@@ -839,7 +842,7 @@ new states; `place.js` has the address and all links, `data.js` what the server 
 * **Text from the server** becomes a text node in `el`, or goes through `show`: control characters and those that
   change the direction are shown as `\x01` and `\u202e`, and the backslash is doubled, as in `write_decision`; so are characters that cannot be
   seen. A function whose name starts with a digit or is 4 or more hexadecimal digits is `0x010c (at 0x0104)`, and its name never
-  replaces the address in an instruction. So it is with names that look like what the page writes itself: `fn_0104` for a function
+  replaces the address in an instruction. So it is with names that look like what the page writes itself: `fn_0104` (4 or more digits) for a function
   without a name, and `(at 0x0104)` at the end.
 * **One state at a time:** everything but the functions' own blocks and the IR is loaded at the start, and all of it
   again when `/api/state` differs or the server was gone for a while. An answer with another `state` is not shown.
@@ -847,8 +850,33 @@ new states; `place.js` has the address and all links, `data.js` what the server 
   The listing is needed as a whole because only its blocks say which functions share an instruction.
 * **The function view shows `functions[].blocks`, the whole program `listing.blocks`,** so one block of a function
   can be several there. "partly shared" is a block that others have only a part of.
-* **Another view of a function** is an entry in `views` (`app.js`) that makes elements from its blocks. With rows from
-  `instructionRow` selecting, arrow keys and scrolling to the instruction work in it. Its button is in `index.html`.
+* **Both views of a function** have their rows from `instructionRow`, so selecting, arrow keys and scrolling to an
+  instruction are the same code in `app.js`.
+* **The graph has the function's own blocks** as elements, and the lines behind them as SVG. The namespace comes from the
+  `<svg>` in `index.html`, as no script may have an address in it. What no line can show (tail calls, unknown targets, code
+  that could not be read) is said below the block.
+* **Places** (`graph.js`) depend only on the edges and the sizes of the boxes: a block is in the row below the last one that
+  leads to it, without the edges that go back. A line that passes a row has a place of its own there, up to `BENDS_MAX` of
+  them, so it does not run through a block. A line from or to a moved block goes straight and can. x is 0 in the middle
+  of the entry and y at its top, so positions can be negative.
+* **Positions that the user has changed** are in `moves.js` until the server has them, whatever is shown. An answer of the server
+  counts for all blocks but the ones that were moved since the last save that worked; after a reset that is not saved yet it
+  counts for none. All moved blocks of the function are sent when one is dropped, or 0.5 s after the last key; one request
+  at a time for each function, and what changes meanwhile goes with the next one. It tries again after a 503, after no answer, and
+  after a 409 once the new state is there. Moves of blocks that are gone by then are forgotten, and the page
+  says so. Any other failure is shown until the next move.
+  Moves after a reset that is not saved yet are sent after it, by themselves, as only a request without blocks removes everything.
+  When the page is closed, what is left is sent with `keepalive`, which takes 64 KiB (more than 1000 blocks). That is
+  one request, so after such a reset with moves the positions of blocks that are gone stay.
+* **Another program or project at the same address** (the server was started again with other files): the page tells it by the
+  hash of the binary and by `project_id`, forgets all positions of the old one and says so if some were not saved. That
+  stays there until the next move after it was shown, also if the old program is back. Until the page
+  knows, the server refuses them for their `state`. If one of the ids is null it is the same project, as after
+  `holodec FILE -save`.
+* **While something is dragged** the page is not drawn anew; a new state is shown after the drop.
+* **`layout.blocks` null:** what is moved then stays on the page, but is not sent. If the project is only busy, it asks again
+  every 2 s, and adds the moves to the saved positions.
+* A page does not notice positions saved by another page until the graph is opened again; the last one to save a function wins.
 
 ### The server
 

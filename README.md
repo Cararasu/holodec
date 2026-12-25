@@ -62,8 +62,14 @@ exists already. It never makes a file. Without a project the positions are gone 
 
 In the page the arrow keys move through the list of functions and through the instructions. "IR" shows what each
 instruction does. The address of the page always says where you are, so bookmarks and going back work. "Whole
-program" is the listing that `holodec` prints, with the data about the device, the memory and the warnings. The
-graph of a function is not there yet.
+program" is the listing that `holodec` prints, with the data about the device, the memory and the warnings.
+
+"Graph" draws the blocks of a function with lines to where they go: blue if the condition holds, orange if not, grey
+always. Drag a block to put it somewhere else (with a finger or a pen by its heading), or go to its heading with Tab
+and use the arrow keys, with Shift for small steps. Dragging the background scrolls. A project keeps where you have put
+the blocks; "Reset layout" puts them back. If two pages move blocks of the same function, the last one wins: it saves
+where all blocks of the function are on that page. Blocks that are gone because of a new fact are where you had put them if
+you take the fact back, unless you have used "Reset layout" meanwhile.
 
 There are two kinds of blocks. The page of a function shows the function's own: they end only where this function
 jumps. The blocks of the whole program are also split where any other function jumps in, so there can be more of them

@@ -32,11 +32,24 @@
 <div class="switch"><button id="ir" type="button" aria-pressed="false" title="Show what each instruction does, in the intermediate language of holodec">IR</button></div>
 <div id="views" class="switch" role="group" aria-label="View" hidden>
 <button id="view-listing" type="button" aria-pressed="true">Listing</button>
-<button id="view-graph" type="button" aria-pressed="false" disabled title="Not available yet">Graph</button>
+<button id="view-graph" type="button" aria-pressed="false">Graph</button>
 </div>
 </div>
 </div>
+<div id="graph-bar" hidden>
+<p><span class="Branch">Blue:</span> the condition holds. <span class="Not_Taken">Orange:</span> it does not. Grey: always.</p>
+<div class="switches">
+<button id="reset" type="button" disabled title="Put all blocks back to where they go by themselves">Reset layout</button>
+<div class="switch" role="group" aria-label="Size">
+<button id="smaller" type="button" aria-label="Smaller">-</button>
+<button id="zoom" type="button" title="Back to 100%">100%</button>
+<button id="larger" type="button" aria-label="Larger">+</button>
+</div>
+</div>
+</div>
+<svg id="lines" aria-hidden="true" hidden></svg>
 <div id="code"></div>
+<p id="note" role="status"></p>
 </main>
 <aside aria-label="Details">
 <div id="selected" aria-live="polite"></div>

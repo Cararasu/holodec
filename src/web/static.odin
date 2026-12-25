@@ -16,6 +16,9 @@ STATIC_FILES := [?]Static_File{
 	{"/data.js",    "text/javascript; charset=utf-8", #load("static/data.js")},
 	{"/details.js", "text/javascript; charset=utf-8", #load("static/details.js")},
 	{"/dom.js",     "text/javascript; charset=utf-8", #load("static/dom.js")},
+	{"/drawing.js", "text/javascript; charset=utf-8", #load("static/drawing.js")},
+	{"/graph.js",   "text/javascript; charset=utf-8", #load("static/graph.js")},
 	{"/icon.png",   "image/png",                      #load("static/icon.png")},
+	{"/moves.js",   "text/javascript; charset=utf-8", #load("static/moves.js")},
 	{"/place.js",   "text/javascript; charset=utf-8", #load("static/place.js")},
 }

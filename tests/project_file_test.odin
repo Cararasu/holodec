@@ -1677,6 +1677,23 @@ long_path :: proc(folder: string, length: int, ending: string) -> string {
 	return fmt.tprintf("%s/%s%s", folder, strings.repeat("n", max(missing, 1), context.temp_allocator), ending)
 }
 
+// Names of small and large letters are one file on Windows only.
+@(test)
+project_path_hash_is_like_same_path :: proc(t: ^testing.T) {
+	paths := [?]string{
+		"build/x.holodec", "build/y.holodec", "build/../build/x.holodec", "build/X.holodec",
+		"build/\u03c3k.holodec", "build/\u03c2k.holodec", "build/\u03a3\u212a.holodec", // three sigmas, and the sign for Kelvin
+		"build/\u00dfs.holodec", "build/\u1e9e\u017f.holodec", "build/i.holodec", "build/\u0131.holodec", "build/\u0130.holodec",
+	}
+	for a in paths do for b in paths {
+		hash_a, ok_a := project.path_hash(a)
+		hash_b, ok_b := project.path_hash(b)
+		testing.expect(t, ok_a && ok_b)
+		testing.expectf(t, (hash_a == hash_b) == project.same_path(a, b), "%s and %s", a, b)
+	}
+	testing.expect_value(t, project.same_path(paths[5], paths[6]), ODIN_OS == .Windows)
+}
+
 // Windows has a limit of 260 with the zero at the end, for the file and those that a save puts beside
 // it. The package has none, so a check that does not find the file must not lead to a new one.
 @(test)

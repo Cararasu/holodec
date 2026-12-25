@@ -20,14 +20,16 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from smoke import LIMIT, check, read_address
+from smoke import LIMIT, check, fetch, read_address
 
 BROWSER_LIMIT = 60  # seconds for one page; the first start on a new computer is slow
 AT_ONCE = 4         # browsers
 POSIX = os.name == "posix"
 
-# The last one is the address of the function before it.
-HOSTILE_NAMES = ('</a></b><script>document.title="ran"</script>', "<img src=x onerror=alert(1)>", "0x0004")
+# The third one is the address of the function before it, the fifth one what the page calls the third, the sixth what it
+# would call the second if that had no name. `add` is a name like any other, though it has only hexadecimal digits.
+HOSTILE_NAMES = ('</a></b><script>document.title="ran"</script>', "<img src=x onerror=alert(1)>", "0x0004", "add", "0x0004 (at 0x0008)", "fn_0004", "add (at 0x0010)",
+                 "fn_add")
 
 
 # --- the browser ---
@@ -150,7 +152,7 @@ class Tree(html.parser.HTMLParser):
 def is_number(name):
     """One could take it for an address or for what the page calls another function, so the page never puts it in the
     place of an address, and says where the function is."""
-    return re.search(r"^\s*([0-9]|(fn_[0-9a-f]+|[0-9a-f]{4,})\s*$)|\(at\s+0x[0-9a-f]+\)\s*$", name, re.IGNORECASE)
+    return re.search(r"^\s*([0-9]|(fn_)?[0-9a-f]{4,}\s*$)|\(at\s+0x[0-9a-f]+\)\s*$", name, re.IGNORECASE)
 
 
 class Site:
@@ -167,10 +169,11 @@ class Site:
         self.instructions = {instr["addr"]: instr for instr in export["instructions"]}
         self.server = subprocess.Popen([program, binary, "-port=0"], bufsize=0, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            self.url = "http://127.0.0.1:%d/" % read_address(self.server)
+            self.port = read_address(self.server)
         except BaseException:
             self.server.kill()
             raise
+        self.url = "http://127.0.0.1:%d/" % self.port
 
     def function(self, name):
         return next(f for f in self.functions if f["name"] == name)
@@ -243,6 +246,51 @@ def check_function(open_page, site, function, place=None):
     check(title == site.label(function), "%s: the title is %r, not %r" % (where, title, site.label(function)))
 
 
+def check_graph(open_page, site, function, moved=None):
+    """The function drawn as a graph. `moved`: the saved positions of blocks, by address."""
+    place = "#f=" + function["entry"] + "&view=graph"
+    where = "%s %s" % (site.name, place)
+    page = open_page(site.url + place)
+    check_page(site, page, where, [], "&view=graph")  # nothing of the listing
+    note = page.by_id("note", where).text()
+    check(note == "", "%s: the note says %r" % (where, note))
+    code = page.by_id("code", where)
+
+    boxes = {}
+    for box in code.classed("box"):
+        start = box.attrs.get("data-block")
+        found = re.search(r"translate\((-?\d+)px, (-?\d+)px\)", box.attrs.get("style") or "")
+        check(found and start not in boxes, "%s: block %s has no place or is there twice" % (where, start))
+        boxes[start] = (int(found[1]), int(found[2]))
+        block = next((block for block in function["blocks"] if block["start"] == start), None)
+        check(block, "%s: block %s is not one of the function's own" % (where, start))
+        check_equal("%s, block %s" % (where, start), "instruction", shown_rows(box, where), site.rows(block))
+    check_equal(where, "block", list(boxes), [block["start"] for block in function["blocks"]])
+
+    edges = []
+    for edge in code.tagged("g"):
+        edges.append(tuple(edge.attrs.get("data-" + name) for name in ("from", "to", "kind")))
+        paths = [path.attrs.get("d") or "" for path in edge.tagged("path")]
+        check(len(paths) == 2 and all(re.match(r"M-?\d+ -?\d+\D", d) for d in paths), "%s: the line %s is %r" % (where, edges[-1], paths))
+    check_equal(where, "edge", edges, [(block["start"], edge["target"], edge["kind"])
+        for block in function["blocks"] for edge in block["edges"] if edge["target"] in boxes and not edge["tail_call"]])
+
+    for start, at in (moved or {}).items():
+        check(boxes[start] == at, "%s: block %s was saved at %s, but is at %s" % (where, start, at, boxes[start]))
+    check(len(set(boxes.values())) == len(boxes), where + ": blocks lie upon each other")
+    reset = page.by_id("reset", where)
+    check(("disabled" in reset.attrs) == (not moved), where + ": \"Reset layout\" is wrong")
+
+
+def save_positions(site, function, moved):
+    """As the page does it."""
+    state = json.loads(fetch(site.port, "/api/state")[1])["state"]
+    blocks = [{"start": start, "x": x, "y": y} for start, (x, y) in moved.items()]
+    body = json.dumps({"state": state, "entry": function["entry"], "blocks": blocks}).encode()
+    status, text = fetch(site.port, "/api/layout", body, Origin=site.url.rstrip("/"), Content_Type="application/json", X_Holodec="1")
+    check(status == 200 and json.loads(text)["only_in_memory"] is False, "saving positions: status %d, %r" % (status, text))
+
+
 def check_listing(open_page, site, first=0, size=None):
     """The page of the whole program that starts with block `first`. Returns how many blocks are on one page; that is not
     known for the first one, whose link to the next page then has to fit."""
@@ -259,11 +307,14 @@ def check_listing(open_page, site, first=0, size=None):
 
 
 def hostile_elf():
-    """An ELF for AVR with three functions, each calls the next one, with the hostile names."""
-    code = struct.pack("<5H", 0xD001, 0x9508, 0xD001, 0x9508, 0x9508)  # rcall 0x4, ret; rcall 0x8, ret; ret
+    """An ELF for AVR with eight functions, each calls the next one, with the hostile names. The second one also
+    runs into the third, which is a loop: its jump to its own start is a tail call for the second, and to an own block."""
+    # 0: rcall 0x4, ret; 4: rcall 0x8, breq 0x8; 8: sbrc r24, 0, rjmp 0x8, rcall 0x10, ret; 0x10: rcall 0x14, ret;
+    # 0x14: rcall 0x18, ret; 0x18: rcall 0x1c, ret; 0x1c: rcall 0x20, ret; 0x20: ret
+    code = struct.pack("<17H", 0xD001, 0x9508, 0xD001, 0xF001, 0xFD80, 0xCFFE, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0x9508)
     names = b"\0"
     symbols = bytes(16)
-    for addr, size, name in zip((0, 4, 8), (4, 4, 2), HOSTILE_NAMES):
+    for addr, size, name in zip((0, 4, 8, 0x10, 0x14, 0x18, 0x1C, 0x20), (4, 4, 8, 4, 4, 4, 4, 2), HOSTILE_NAMES):
         symbols += struct.pack("<3I2BH", len(names), addr, size, 0x12, 0, 1)  # global function
         names += name.encode() + b"\0"
     at_code = 52 + 32
@@ -279,12 +330,16 @@ def hostile_elf():
     return header + segment + code + symbols + names + sections
 
 
-def check_sites(open_page, pool, fibrec, media, hostile):
+def check_sites(open_page, pool, fibrec, media, hostile, project):
     # The two kinds of blocks: another function jumps into the middle of one of vfprintf's own.
     vfprintf = fibrec.function("vfprintf")
     listed = [block for block in fibrec.listing if vfprintf["entry"] in block["functions"]]
     check((len(vfprintf["blocks"]), len(listed)) == (2, 3), "vfprintf has %d own blocks and %d in the listing, not 2 and 3" % (len(vfprintf["blocks"]), len(listed)))
     check([f["name"] for f in hostile.functions] == list(HOSTILE_NAMES), "holodec does not find the hostile names")
+
+    second = hostile.functions[1]["blocks"]
+    own = {block["start"] for block in second}
+    check(any(edge["tail_call"] and edge["target"] in own for block in second for edge in block["edges"]), "no tail call to an own block to check")
 
     starts = {block["start"] for block in media.listing}
     split = [f for f in media.functions if any(block["start"] not in starts for block in f["blocks"])]
@@ -296,6 +351,13 @@ def check_sites(open_page, pool, fibrec, media, hostile):
     rest = [pool.submit(check_function, open_page, fibrec, fibrec.functions[0], "")]
     for site, functions in ((fibrec, [vfprintf]), (media, chosen.values()), (hostile, hostile.functions)):
         rest += [pool.submit(check_function, open_page, site, f) for f in functions]
+    most = max(media.functions, key=lambda f: len(f["blocks"]))
+    for site, functions in ((fibrec, [vfprintf, fibrec.function("__ultoa_invert")]), (media, [largest, most]), (hostile, hostile.functions)):
+        rest += [pool.submit(check_graph, open_page, site, f) for f in functions]
+    fibonacci = project.function("fibonacci")
+    moved = {"0x0054": (-321, 77), "0x005e": (400, -50)}
+    save_positions(project, fibonacci, moved)
+    rest.append(pool.submit(check_graph, open_page, project, fibonacci, moved))
     for site, result in zip(sites, first):
         size = result.result()
         rest += [pool.submit(check_listing, open_page, site, at, size) for at in range(size, len(site.listing), size)]
@@ -329,7 +391,11 @@ def main():
         path = os.path.join(folder, "hostile.elf")
         with open(path, "wb") as file:
             file.write(hostile_elf())
-        for binary in ("workingdir/fibrec.elf", "workingdir/media_unit_fw.hex", path):
+        copy = os.path.join(folder, "copy.elf")
+        shutil.copyfile("workingdir/fibrec.elf", copy)
+        done = subprocess.run([holodec, copy, "-save"], capture_output=True, timeout=LIMIT)  # makes copy.elf.holodec, which is used from now on
+        check(done.returncode == 0, "holodec -save: %r" % done.stderr)
+        for binary in ("workingdir/fibrec.elf", "workingdir/media_unit_fw.hex", path, copy):
             sites.append(Site(program, holodec, binary))
         pages = check_sites(lambda url: browse(browser, folder, url), pool, *sites)
         for site in sites:

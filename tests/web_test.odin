@@ -276,6 +276,7 @@ web_paths :: proc(t: ^testing.T) {
 	}
 	object, _ := program.(json.Object)
 	delete_key(&object, "functions") // compared by web_shows_what_the_cli_shows
+	delete_key(&object, "project_id") // see web_layout_tells_projects_apart
 	same(t, object, doc, "program", "warnings", "call_graph", "symbols")
 	same(t, get(t, &a, "/api/facts"), doc, "facts", "suppressed", "disabled_sources")
 

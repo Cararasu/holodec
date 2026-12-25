@@ -8,9 +8,9 @@ export let data = null;
 
 const PAGE_MAX = 500; // blocks in one answer, COUNT_MAX in src/web/checks.odin
 
-// An error has `state` if it is an answer of the server.
-export async function ask(path) {
-	const answer = await fetch(path, {signal: AbortSignal.timeout(20000)});
+// An error has `state` and `status` if it is an answer of the server. `options`: as for fetch.
+export async function ask(path, options = {}) {
+	const answer = await fetch(path, {signal: AbortSignal.timeout(20000), ...options});
 	const text = await answer.text();
 	let body;
 	try {
@@ -18,7 +18,7 @@ export async function ask(path) {
 	} catch {
 		body = {error: `the server has refused the request (${answer.status})`};
 	}
-	if (body.error !== undefined) throw Object.assign(new Error(body.error), {state: body.state ?? -1});
+	if (body.error !== undefined) throw Object.assign(new Error(body.error), {state: body.state ?? -1, status: answer.status});
 	return body;
 }
 
@@ -73,10 +73,11 @@ export function runOf(block, instructions) {
 	return run;
 }
 
-// An answer that fits what is shown, kept until the next state. One from another state is an error.
-export async function part(path) {
+// An answer that fits what is shown, kept until the next state. One from another state is an error. `anew`: ask
+// again, as the positions of blocks change without a new state.
+export async function part(path, anew = false) {
 	const d = data;
-	if (!d.answers.has(path)) {
+	if (anew || !d.answers.has(path)) {
 		const answer = await ask(path);
 		if (answer.state !== d.state) throw Object.assign(new Error("the project has changed"), {state: answer.state});
 		d.answers.set(path, answer);

@@ -62,7 +62,7 @@ function withName(text, block) {
 	return name ? [text.slice(0, -operand.length), el("span", nameClass(name), name)] : text;
 }
 
-const codeLink = to => data.functionAt.has(to) ? functionLink(to) : link(listingHash(to), to);
+export const codeLink = to => data.functionAt.has(to) ? functionLink(to) : link(listingHash(to), to);
 
 const EDGES = {
 	Jump: "jumps to ",
@@ -72,22 +72,24 @@ const EDGES = {
 	Call_Return: "continues after the call at ",
 };
 
-// A sentence about where the block goes. `target` makes the link to an address.
-function whatNext(block, target) {
-	const says = block.calls.map(to => ["calls ", codeLink(to)]);
+// A sentence about where the block goes. `target` makes the link to an address. With `drawn`, which says whether an
+// edge is a line in a graph, only what one cannot see there, which can be nothing.
+export function whatNext(block, target, drawn = null) {
+	const says = drawn ? [] : block.calls.map(to => ["calls ", codeLink(to)]);
 	const returns = block.edges.some(edge => edge.kind === "Call_Return");
 	if (block.indirect) says.push([returns ? "calls code that is not known" : "goes on at a place that is not known"]);
 	for (const edge of block.edges) {
+		if (drawn?.(edge)) continue;
 		const verb = EDGES[edge.kind] ?? "goes to ";
 		if (edge.tail_call || edge.tail_call_in_listing === "yes") says.push([verb, codeLink(edge.target), " (a tail call)"]);
 		// For the function that starts at the target it is a loop.
 		else if (edge.tail_call_in_listing === "except_target") says.push([verb, target(edge.target), " (a tail call, except in ", codeLink(edge.target), ")"]);
 		else says.push([verb, target(edge.target)]);
 	}
-	if (block.is_return) says.push(["returns"]);
+	if (block.is_return && !drawn) says.push(["returns"]);
 	if (block.lift_failed) says.push([el("span", "warn", "runs into code that could not be read")]);
 	if (block.calls.length > 0 && !returns && !block.lift_failed) says.push(["does not come back from there"]);
-	if (says.length === 0) says.push(["nothing follows"]);
+	if (block.calls.length + block.edges.length + says.length === 0 && !block.is_return) says.push(["nothing follows"]);
 	return says.map((part, i) => [i > 0 ? "; " : "", part]);
 }
 

@@ -507,6 +507,46 @@ web_layout_without_a_project :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(layout, `"x": 1, "y": 2`), layout)
 }
 
+// The id in /api/program, by which a page sees that its moves belong to another project of the same binary.
+@(test)
+web_layout_tells_projects_apart :: proc(t: ^testing.T) {
+	FOLDER :: "build/web_layout_ids"
+	BIN :: FOLDER + "/fibrec.elf"
+	ONE :: FOLDER + "/marker_one.holodec"
+	TWO :: FOLDER + "/marker_two.holodec"
+	_ = os.make_directory(FOLDER)
+	defer os.remove(FOLDER)
+	testing.expect_value(t, os.write_entire_file(BIN, FIBREC_ELF), nil)
+	defer os.remove(BIN)
+	defer os.remove(ONE)
+	defer os.remove(TWO)
+	make_project(t, ONE, fibrec())
+	make_project(t, TWO, fibrec())
+
+	// What is behind "project_id":, without the quotes. All else must be the same for every start.
+	id_of :: proc(t: ^testing.T, o: session.Open_Options, loc := #caller_location) -> string {
+		a, ok := open_app(t, o, loc)
+		if !ok do return ""
+		defer web.close_app(&a)
+		program := get(t, &a, "/api/program", loc)
+		testing.expect(t, !strings.contains(program, "marker") && !strings.contains(program, "web_layout_ids"), "a path in the answer", loc = loc)
+		_, _, id := strings.partition(program, `,"project_id":`)
+		testing.expect_value(t, get(t, &a, "/api/program", loc), program, loc = loc)
+		return strings.trim_suffix(id, "}\n")
+	}
+	one := id_of(t, {binary_path = BIN, state_path = ONE})
+	testing.expect_value(t, len(one), 64 + 2)
+	testing.expect_value(t, id_of(t, {binary_path = ONE}), one)
+	testing.expect_value(t, id_of(t, {binary_path = FOLDER + "/../web_layout_ids/marker_one.holodec"}), one)
+	when ODIN_OS == .Windows do testing.expect_value(t, id_of(t, {binary_path = `build\WEB_LAYOUT_IDS\Marker_One.holodec`}), one)
+	two := id_of(t, {binary_path = BIN, state_path = TWO})
+	testing.expect(t, len(two) == 64 + 2 && two != one, two)
+	// No project, or not yet.
+	testing.expect_value(t, id_of(t, {binary_path = BIN}), "null")
+	testing.expect_value(t, id_of(t, {binary = FIBREC_ELF}), "null")
+	testing.expect_value(t, id_of(t, {binary_path = BIN, state_path = FOLDER + "/marker_three.holodec"}), "null")
+}
+
 @(test)
 web_layout_that_cannot_be_saved :: proc(t: ^testing.T) {
 	PROJECT :: "build/web_layout_errors.holodec"
