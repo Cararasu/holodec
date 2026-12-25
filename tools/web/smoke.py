@@ -21,7 +21,7 @@ LIMIT = 30  # seconds for each step
 
 def check(ok, text):
     if not ok:
-        sys.exit("smoke.py: " + text)
+        sys.exit("%s: %s" % (os.path.basename(sys.argv[0]), text))
 
 
 def read_address(server):
@@ -190,4 +190,5 @@ def main():
     print("holodec-web answered on port %d and has ended" % port)
 
 
-main()
+if __name__ == "__main__":
+    main()

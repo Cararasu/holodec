@@ -5,6 +5,7 @@ cpython/
 capstone/
 clang/
 build/
+__pycache__/
 *.batch_build
 *.gch
 Debug/

@@ -853,7 +853,8 @@ new states; `place.js` has the address and all links, `data.js` what the server 
 ### The server
 
 `src/web/serve.odin` is the only file that uses `core:http/server`: `web.listen`, `serve`, `shutdown` and
-`destroy`. The program is `holodec-web/main.odin`; `tools/web/smoke.py` runs it in CI.
+`destroy`. The program is `holodec-web/main.odin`; `tools/web/smoke.py` runs it in CI,
+and `tools/web/check_page.py` compares what a browser shows with the export.
 
 * **One thread:** `listen`, `serve` and `destroy` are called on the thread of the session, and requests are
   answered there one after the other. A changed project is loaded there, too, so others wait for that long.

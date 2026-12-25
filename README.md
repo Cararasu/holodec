@@ -62,9 +62,12 @@ exists already. It never makes a file. Without a project the positions are gone 
 
 In the page the arrow keys move through the list of functions and through the instructions. "IR" shows what each
 instruction does. The address of the page always says where you are, so bookmarks and going back work. "Whole
-program" is the listing that `holodec` prints, with the data about the device, the memory and the warnings. Its
-blocks are also split where other functions jump in, so a function can have more of them there. The graph of a
-function is not there yet.
+program" is the listing that `holodec` prints, with the data about the device, the memory and the warnings. The
+graph of a function is not there yet.
+
+There are two kinds of blocks. The page of a function shows the function's own: they end only where this function
+jumps. The blocks of the whole program are also split where any other function jumps in, so there can be more of them
+for the same code. `vfprintf` in `workingdir/fibrec.elf` has 2 of its own, and 3 in the whole program.
 
 It can be reached only from the same computer, and refuses requests that come from other websites. **Other
 users and programs on this computer can open it, too,** see the firmware as long as it runs, and move blocks.
@@ -80,8 +83,8 @@ build/holodec.exe workingdir/fibrec.elf -json=fibrec.json
 
 If the file exists, it is replaced only if it is such an export. In Windows PowerShell use the file and not
 `-json=-` with `>`, which would write UTF-16. The fields are described in
-[`src/README.md`](src/README.md#json-export); they may still change, and `holodec_export` is the version of the
-format. The JSON of `-export` is something else: the saved decisions.
+[`src/README.md`](src/README.md#json-export); until phase 7 of the roadmap they may still change, and
+`holodec_export` is the version of the format. The JSON of `-export` is something else: the saved decisions.
 
 ## Projects
 

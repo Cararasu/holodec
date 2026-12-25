@@ -6,7 +6,7 @@ earlier ones.
 
 Status as of 2026-12-25: phases 0 and 1 (except the optional DWARF item of 1.4), most of 2.1
 (fact store), 2.2 (function composition) and 2.3 (session library and project file) done; layers
-0 to 2 work for classic AVR (`src/`, 436 tests passing). Next: 2.4.
+0 to 2 work for classic AVR (`src/`, 510 tests passing). Next: the graph of 2.4.
 
 ---
 
@@ -216,19 +216,24 @@ top of a newer revision is refused (test).
 build of the binary, and `session_save_keeps_unknown_files` for files of others in the project.)
 
 ### 2.4 JSON export and read-only website
-- [ ] JSON export of blocks, functions and the call graph. Later layers are added in their
-      own phase.
-- [ ] A local HTTP server as a second program on the session library: function list,
+- [x] JSON export of blocks, functions and the call graph. Later layers are added in their
+      own phase. (`-json=FILE`, `src/export/`.)
+- [x] A local HTTP server as a second program on the session library: function list,
       disassembly, call graph, facts with their sources. It keeps one session in memory.
-- [ ] It listens on the local machine only and rejects requests that come from other
+      (`holodec-web`, `src/web/`. The call graph is shown as callers and calls.)
+- [x] It listens on the local machine only and rejects requests that come from other
       websites (check `Host` and `Origin`).
-- [ ] Use Odin's own `core:http/server`. It listens on 127.0.0.1 by default, but does not check
+- [x] Use Odin's own `core:http/server`. It listens on 127.0.0.1 by default, but does not check
       `Host` and `Origin`: that is ours. Handlers run on several threads unless `thread_count`
       is 1, and a session is for one thread at a time.
+- [ ] A function drawn as a graph whose blocks can be moved. The project file keeps the positions,
+      the only thing that the website writes. (The server does that already, the page does not.)
 
 **Exit (2.4):** the website shows the same functions and blocks as the CLI for a corpus
 binary (both compared with the JSON export in a test); a request with a foreign `Origin` is
 rejected (test).
+(Met, only the graph is missing: `web_shows_what_the_cli_shows` and `web_refuses_foreign_requests` in
+`tests/web_test.odin`. In CI `tools/web/check_page.py` also compares what a browser shows with the export.)
 
 ---
 
