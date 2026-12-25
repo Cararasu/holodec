@@ -152,6 +152,9 @@ web_server_answers :: proc(t: ^testing.T) {
 	// Waiting for them would take too long here.
 	testing.expect_value(t, r.server.backend.opts.response_limits.min, web.STUCK_LIMIT)
 	testing.expect_value(t, r.server.backend.opts.request_limits.min, web.STUCK_LIMIT)
+	testing.expect_value(t, r.server.backend.opts.body_limits.min, web.STUCK_LIMIT)
+	testing.expect_value(t, r.server.backend.opts.body_limits.max, 2 * web.STUCK_LIMIT)
+	testing.expect_value(t, r.server.backend.opts.body_limits.max_size, web.BODY_MAX)
 	own := fmt.tprintf("Host: 127.0.0.1:%d\r\n", port)
 
 	// The same status, headers and body as from respond. The connection stays open for the next request.
@@ -286,4 +289,78 @@ web_server_silent_clients :: proc(t: ^testing.T) {
 	send(t, half, own[2:])
 	send(t, half, "\r\n")
 	testing.expect_value(t, receive(t, half).status, 200)
+}
+
+// POST /api/layout. What is in the body is tested in web_layout_test.odin.
+@(test)
+web_server_takes_a_body :: proc(t: ^testing.T) {
+	s := open_session(t)
+	if s == nil do return
+	defer session.close(s)
+	r := start(t, s)
+	if r == nil do return
+	defer stop(t, r)
+	port := r.server.app.port
+	host := fmt.tprintf("Host: 127.0.0.1:%d\r\n", port)
+	origin := fmt.tprintf("Origin: http://127.0.0.1:%d\r\n", port)
+	JSON :: "Content-Type: application/json\r\n"
+	MARK :: "X-Holodec: 1\r\n"
+	POST :: "POST /api/layout HTTP/1.1\r\n"
+	body := `{"state":1,"entry":"0x00b0","blocks":[{"start":"0x0610","x":1,"y":2}]}`
+	LENGTH := fmt.tprintf("Content-Length: %d\r\n", len(body))
+	get := fmt.tprintf("GET /api/function?entry=0x00b0 HTTP/1.1\r\n%s\r\n", host)
+	EMPTY :: `"layout":{"blocks":[],`
+
+	// Refused without reading the body, which does not even come here.
+	Case :: struct {
+		status:  int,
+		headers: []string,
+	}
+	for c in ([?]Case{
+		{403, {host, JSON, MARK, LENGTH}},
+		{403, {host, "Origin: http://marker.example\r\n", JSON, MARK, LENGTH}},
+		{403, {host, origin, "origin: http://marker.example\r\n", JSON, MARK, LENGTH}},
+		{403, {host, origin, JSON, "content-type: text/plain\r\n", MARK, LENGTH}},
+		{403, {host, origin, JSON, MARK, "x-holodec: 2\r\n", LENGTH}},
+		{403, {host, origin, JSON, LENGTH}},
+		{411, {host, origin, JSON, MARK, "Transfer-Encoding: chunked\r\n"}},
+		{413, {host, origin, JSON, MARK, fmt.tprintf("Content-Length: %d\r\n", web.BODY_MAX + 1)}},
+		{413, {host, origin, JSON, MARK, "Content-Length: 1000000000000\r\n", "Expect: 100-continue\r\n"}},
+	}) {
+		request := fmt.tprintf("%s%s\r\n", POST, strings.concatenate(c.headers, context.temp_allocator))
+		reply := fetch(t, r, request)
+		testing.expectf(t, reply.status == c.status, "%q: got %d", request, reply.status)
+		testing.expect(t, strings.has_prefix(reply_header(reply, "Content-Security-Policy"), "default-src 'none'"))
+		testing.expect_value(t, reply_header(reply, "Connection"), "close")
+	}
+	testing.expect(t, strings.contains(fetch(t, r, get).body, EMPTY), "a refused request was carried out")
+
+	// Never finished: it changes nothing and holds nobody up.
+	half, half_ok := connect(t, r)
+	if !half_ok do return
+	defer net.close(half)
+	send(t, half, fmt.tprintf("%s%s%s%s%s%s\r\n%s", POST, host, origin, JSON, MARK, LENGTH, body[:30]))
+
+	// In pieces. The requests in between make sure that the server has seen each of them alone.
+	socket, ok := connect(t, r)
+	if !ok do return
+	defer net.close(socket)
+	send(t, socket, fmt.tprintf("%s%s%s%s%s%s\r\n", POST, host, origin, JSON, MARK, LENGTH))
+	testing.expect(t, strings.contains(fetch(t, r, get).body, EMPTY))
+	for i := 0; i < len(body); i += 25 {
+		testing.expect(t, strings.contains(fetch(t, r, get).body, EMPTY), "carried out before the end of the body")
+		send(t, socket, body[i:min(i + 25, len(body))])
+	}
+	reply := receive(t, socket)
+	testing.expect_value(t, reply.status, 200)
+	testing.expect_value(t, reply.body, "{\"holodec_export\":1,\"state\":1,\"only_in_memory\":true}\n")
+	testing.expect(t, strings.has_prefix(reply_header(reply, "Content-Security-Policy"), "default-src 'none'"))
+	// The connection goes on with the next request, and with one that comes together with its body.
+	send(t, socket, get)
+	testing.expect(t, strings.contains(receive(t, socket).body, `"layout":{"blocks":[{"start":"0x0610","x":1,"y":2}],"only_in_memory":true,`))
+	send(t, socket, fmt.tprintf("%s%s%s%s%sContent-Length: 0\r\n\r\n", POST, host, origin, JSON, MARK))
+	testing.expect_value(t, receive(t, socket).status, 400)
+	largest := strings.repeat(" ", web.BODY_MAX, context.temp_allocator)
+	send(t, socket, fmt.tprintf("%s%s%s%s%sContent-Length: %d\r\n\r\n%s", POST, host, origin, JSON, MARK, len(largest), largest))
+	testing.expect_value(t, receive(t, socket).status, 400)
 }

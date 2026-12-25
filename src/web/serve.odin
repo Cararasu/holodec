@@ -35,9 +35,11 @@ STUCK_LIMIT :: 5 * time.Second
 listen :: proc(s: ^Server, port: int) -> Listen_Error {
 	s.app.port = 0 // refuses everything
 	s.handlers[0] = http.handler_with_data(s, handle)
-	send, receive := http.DEFAULT_SEND_LIMITS, http.DEFAULT_HEADERS_LIMITS
+	send, receive, body := http.DEFAULT_SEND_LIMITS, http.DEFAULT_HEADERS_LIMITS, http.DEFAULT_BODY_LIMITS
 	send.min = STUCK_LIMIT
 	receive.min, receive.max = STUCK_LIMIT, 2 * STUCK_LIMIT
+	body.min, body.max = STUCK_LIMIT, 2 * STUCK_LIMIT
+	body.max_size = BODY_MAX
 	s.backend = http.server_make({
 		// Never another address: the website is for this computer only.
 		address         = http.IP4_Loopback,
@@ -45,6 +47,7 @@ listen :: proc(s: ^Server, port: int) -> Listen_Error {
 		thread_count    = 1, // a session is for one thread at a time
 		handlers        = s.handlers[:],
 		request_limits  = receive,
+		body_limits     = body,
 		response_limits = send,
 	})
 	http.listen(&s.backend) or_return
@@ -97,21 +100,64 @@ handle :: proc(data: rawptr, ctx: ^http.Ctx) {
 	hosts, hosts_ok := all_values(headers, "Host", allocator)
 	origins, origins_ok := all_values(headers, "Origin", allocator)
 	sites, sites_ok := all_values(headers, "Sec-Fetch-Site", allocator)
-	if !hosts_ok || !origins_ok || !sites_ok {
+	types, types_ok := all_values(headers, "Content-Type", allocator)
+	markers, markers_ok := all_values(headers, "X-Holodec", allocator)
+	if !hosts_ok || !origins_ok || !sites_ok || !types_ok || !markers_ok {
 		http.connection_close(ctx)
 		return
 	}
-	// No path takes a body so far. One that was sent is not read, and the connection ends after the answer.
 	request := Request{
-		method      = http.method_string(ctx.req.line.method),
-		target      = ctx.req.line.target,
-		hosts       = hosts,
-		origins     = origins,
-		fetch_sites = sites,
+		method        = http.method_string(ctx.req.line.method),
+		target        = ctx.req.line.target,
+		hosts         = hosts,
+		origins       = origins,
+		fetch_sites   = sites,
+		content_types = types,
+		markers       = markers,
 	}
-	refresh(&s.app, request)
-	answer := respond(&s.app, request, allocator)
+	// The package has refused a wrong one, several, and one together with a chunked body.
+	if length, found, ok := http.get_content_length_header(&ctx.req); found && ok do request.body_length = length
 
+	if !takes_body(&s.app, request) {
+		// A body is not read then, and the connection ends after the answer.
+		refresh(&s.app, request)
+		send_answer(ctx, respond(&s.app, request, allocator))
+		return
+	}
+	upload := Upload{server = s, request = request}
+	upload.body.allocator = allocator
+	if _, err := http.context_add(ctx, upload); err != nil {
+		http.connection_close(ctx)
+		return
+	}
+	http.body(ctx, receive_body)
+}
+
+// A POST whose body is on its way. Other requests are answered meanwhile. The package drops it if the rest
+// does not come in time.
+@(private = "file")
+Upload :: struct {
+	server:  ^Server,
+	request: Request,
+	body:    [dynamic]u8,
+}
+
+// Not more than Content-Length bytes come, which takes_body has compared with BODY_MAX.
+@(private = "file")
+receive_body :: proc(ctx: ^http.Ctx, part: []u8, more: bool) {
+	u := http.context_get(ctx, Upload)
+	if more {
+		// `part` is only valid until we return.
+		if _, err := append(&u.body, ..part); err != nil do http.connection_close(ctx)
+		return
+	}
+	u.request.body = u.body[:]
+	send_answer(ctx, post(&u.server.app, u.request, http.transaction_allocator(ctx)))
+}
+
+@(private = "file")
+send_answer :: proc(ctx: ^http.Ctx, answer: Response) {
+	answer := answer
 	ctx.res.status = http.Status(answer.status)
 	for h in answer.headers[:] {
 		if http.set_header(ctx, h.name, h.value) == nil do continue

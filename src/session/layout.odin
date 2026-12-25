@@ -9,9 +9,9 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
-import "core:unicode/utf8"
 import "../facts"
 import "../project"
+import "../strict_json"
 
 // Where the user has put the blocks of a drawn graph. That says nothing about the program: it changes no
 // result and is no decision, so it is neither in decisions.json nor compared by a save. In the project it
@@ -103,7 +103,7 @@ set_function_layout :: proc(s: ^Session, entry: u64, blocks: []Block_Position) -
 	slice.sort_by(sorted, position_less)
 	for b, i in sorted {
 		if i > 0 && b.start == sorted[i - 1].start do return make_error(.Layout, "two positions for the block 0x%04x", b.start)
-		if !coordinate_ok(b.x) || !coordinate_ok(b.y) {
+		if !coordinate_ok(i64(b.x)) || !coordinate_ok(i64(b.y)) {
 			return make_error(.Layout, "the position of the block 0x%04x is out of range (%d to %d)", b.start, -LAYOUT_COORD_MAX, LAYOUT_COORD_MAX)
 		}
 	}
@@ -175,7 +175,7 @@ position_less :: proc(a, b: Block_Position) -> bool { return a.start < b.start }
 function_less :: proc(a, b: Layout_Function) -> bool { return a.entry < b.entry }
 
 @(private = "file")
-coordinate_ok :: proc(v: i32) -> bool { return v >= -LAYOUT_COORD_MAX && v <= LAYOUT_COORD_MAX }
+coordinate_ok :: proc(v: i64) -> bool { return v >= -LAYOUT_COORD_MAX && v <= LAYOUT_COORD_MAX }
 
 @(private = "file")
 layout_of :: proc(functions: []Layout_Function, entry: u64) -> (blocks: []Block_Position, found: bool) {
@@ -309,52 +309,41 @@ layout_problem_error :: proc(path: string, p: Layout_Problem, saving: bool) -> E
 	return make_error(.Layout, "%s: %s: damaged in line %d: %s%s", path, project.LAYOUT_PATH, p.line, p.text, what_now)
 }
 
-// Reads the tokens of a layout.json. After the first problem nothing goes on.
-@(private = "file")
-Layout_Reader :: struct {
-	t:       json.Tokenizer,
-	tok:     json.Token, // the next one
-	problem: Layout_Problem,
-}
-
-// The document is read token by token and not with the JSON parser, which takes double fields and numbers that
-// do not fit, and recurses once per nesting level. No text in it needs an escape, so one with an escape is
-// just a wrong name or address. The result is in context.temp_allocator and sorted; empty on a problem.
+// No text in the document needs an escape, so one with an escape is just a wrong name or address. The result
+// is in context.temp_allocator and sorted; empty on a problem.
 @(private = "file")
 parse_layout :: proc(data: []u8) -> (functions: []Layout_Function, problem: Layout_Problem) {
 	if facts.too_many_values(data) do return nil, {text = "too many values", line = 1}
-	// The tokenizer takes a NUL byte for the end.
-	if !utf8.valid_string(string(data)) || slice.contains(data, 0) do return nil, {text = "not valid JSON", line = 1}
+	r := strict_json.make_reader(data)
+	if r.problem.text != "" do return nil, {text = r.problem.text, line = r.problem.line}
 	// First, as a newer one may look different.
 	if v, found := layout_version(data); found && v != LAYOUT_VERSION {
 		return nil, {text = "unsupported holodec_layout version", version = v}
 	}
 
-	r := Layout_Reader{t = json.make_tokenizer(string(data), .JSON, true)}
-	advance(&r)
 	has_version, has_functions: bool
 	list := make([dynamic]Layout_Function, context.temp_allocator)
-	take(&r, .Open_Brace)
-	for first := true; next_item(&r, &first, .Close_Brace); {
-		switch field_name(&r) {
+	strict_json.take(&r, .Open_Brace)
+	for first := true; strict_json.next_item(&r, &first, .Close_Brace); {
+		switch strict_json.field_name(&r) {
 		case `"holodec_layout"`:
-			once(&r, &has_version)
-			take(&r, .Integer) // its value was checked above
+			strict_json.once(&r, &has_version)
+			strict_json.take(&r, .Integer) // its value was checked above
 		case `"functions"`:
-			once(&r, &has_functions)
-			take(&r, .Open_Bracket)
-			for first_function := true; next_item(&r, &first_function, .Close_Bracket); {
+			strict_json.once(&r, &has_functions)
+			strict_json.take(&r, .Open_Bracket)
+			for first_function := true; strict_json.next_item(&r, &first_function, .Close_Bracket); {
 				append(&list, take_function(&r))
 			}
 		case:
-			fail(&r, "unknown field")
+			strict_json.fail(&r, "unknown field")
 		}
 	}
-	if !has_version || !has_functions do fail(&r, "missing field")
-	take(&r, .EOF)
+	if !has_version || !has_functions do strict_json.fail(&r, "missing field")
+	strict_json.take(&r, .EOF)
 	slice.sort_by(list[:], function_less)
-	for f, i in list do if i > 0 && f.entry == list[i - 1].entry do fail(&r, "a function is there twice")
-	if r.problem.text != "" do return nil, r.problem
+	for f, i in list do if i > 0 && f.entry == list[i - 1].entry do strict_json.fail(&r, "a function is there twice")
+	if r.problem.text != "" do return nil, {text = r.problem.text, line = r.problem.line}
 	return list[:], {}
 }
 
@@ -381,129 +370,81 @@ layout_version :: proc(data: []u8) -> (v: i64, found: bool) {
 }
 
 @(private = "file")
-take_function :: proc(r: ^Layout_Reader) -> (f: Layout_Function) {
+take_function :: proc(r: ^strict_json.Reader) -> (f: Layout_Function) {
 	has_entry, has_blocks: bool
-	list := make([dynamic]Block_Position, context.temp_allocator)
-	take(r, .Open_Brace)
-	for first := true; next_item(r, &first, .Close_Brace); {
-		switch field_name(r) {
+	strict_json.take(r, .Open_Brace)
+	for first := true; strict_json.next_item(r, &first, .Close_Brace); {
+		switch strict_json.field_name(r) {
 		case `"entry"`:
-			once(r, &has_entry)
+			strict_json.once(r, &has_entry)
 			f.entry = take_address(r)
 		case `"blocks"`:
-			once(r, &has_blocks)
-			take(r, .Open_Bracket)
-			for first_block := true; next_item(r, &first_block, .Close_Bracket); {
-				if len(list) == LAYOUT_BLOCKS_MAX do fail(r, "too many blocks in a function")
-				append(&list, take_block(r))
-			}
+			strict_json.once(r, &has_blocks)
+			f.blocks = take_positions(r)
 		case:
-			fail(r, "unknown field")
+			strict_json.fail(r, "unknown field")
 		}
 	}
-	if !has_entry || !has_blocks do fail(r, "missing field")
-	slice.sort_by(list[:], position_less)
-	for b, i in list do if i > 0 && b.start == list[i - 1].start do fail(r, "a block is there twice")
-	f.blocks = list[:]
+	if !has_entry || !has_blocks do strict_json.fail(r, "missing field")
 	return
 }
 
+// The positions of one function's blocks, as a layout.json has them behind "blocks". For others who take positions
+// in the same form, like the website. In context.temp_allocator and sorted. They are not valid if the reader has a
+// problem afterwards: none is there twice or out of range, and there are not more than LAYOUT_BLOCKS_MAX.
+take_positions :: proc(r: ^strict_json.Reader) -> []Block_Position {
+	list := make([dynamic]Block_Position, context.temp_allocator)
+	strict_json.take(r, .Open_Bracket)
+	for first := true; strict_json.next_item(r, &first, .Close_Bracket); {
+		if len(list) == LAYOUT_BLOCKS_MAX do strict_json.fail(r, "too many blocks in a function")
+		append(&list, take_block(r))
+	}
+	slice.sort_by(list[:], position_less)
+	for b, i in list do if i > 0 && b.start == list[i - 1].start do strict_json.fail(r, "a block is there twice")
+	return list[:]
+}
+
 @(private = "file")
-take_block :: proc(r: ^Layout_Reader) -> (b: Block_Position) {
+take_block :: proc(r: ^strict_json.Reader) -> (b: Block_Position) {
 	has_start, has_x, has_y: bool
-	take(r, .Open_Brace)
-	for first := true; next_item(r, &first, .Close_Brace); {
-		switch field_name(r) {
+	strict_json.take(r, .Open_Brace)
+	for first := true; strict_json.next_item(r, &first, .Close_Brace); {
+		switch strict_json.field_name(r) {
 		case `"start"`:
-			once(r, &has_start)
+			strict_json.once(r, &has_start)
 			b.start = take_address(r)
 		case `"x"`:
-			once(r, &has_x)
+			strict_json.once(r, &has_x)
 			b.x = take_coordinate(r)
 		case `"y"`:
-			once(r, &has_y)
+			strict_json.once(r, &has_y)
 			b.y = take_coordinate(r)
 		case:
-			fail(r, "unknown field")
+			strict_json.fail(r, "unknown field")
 		}
 	}
-	if !has_start || !has_x || !has_y do fail(r, "missing field")
+	if !has_start || !has_x || !has_y do strict_json.fail(r, "missing field")
 	return
 }
 
-@(private = "file")
-take_address :: proc(r: ^Layout_Reader) -> u64 {
-	text := take(r, .String)
+// An address as a layout.json has it: a string with a number as facts.parse_number takes it.
+take_address :: proc(r: ^strict_json.Reader) -> u64 {
+	text := strict_json.take(r, .String)
 	if len(text) < 2 do return 0 // has failed
 	v, ok := facts.parse_number(text[1:len(text) - 1])
-	if !ok do fail(r, "bad address")
+	if !ok do strict_json.fail(r, "bad address")
 	return v
 }
 
 @(private = "file")
-take_coordinate :: proc(r: ^Layout_Reader) -> i32 {
-	text := take(r, .Integer)
+take_coordinate :: proc(r: ^strict_json.Reader) -> i32 {
+	text := strict_json.take(r, .Integer)
 	if text == "" do return 0 // has failed
-	// Longer ones could be too large for the parser, which would wrap them. The tokenizer refuses leading zeros.
+	// Checked before it becomes an i32, which would cut it off. What is no i64 either is not ok.
 	v, ok := strconv.parse_i64_of_base(text, 10)
-	if !ok || len(text) > len("-1000000") || !coordinate_ok(i32(v)) {
-		fail(r, "position out of range")
+	if !ok || !coordinate_ok(v) {
+		strict_json.fail(r, "position out of range")
 		return 0
 	}
 	return i32(v)
-}
-
-// The next field of an object with its quotes, up to the value.
-@(private = "file")
-field_name :: proc(r: ^Layout_Reader) -> string {
-	name := take(r, .String)
-	take(r, .Colon)
-	return name
-}
-
-// Whether there is another field or element. Takes the comma in front of it, or `close` behind the last one.
-@(private = "file")
-next_item :: proc(r: ^Layout_Reader, first: ^bool, close: json.Token_Kind) -> bool {
-	if r.problem.text != "" do return false
-	if r.tok.kind == close {
-		advance(r)
-		return false
-	}
-	if !first^ do take(r, .Comma)
-	first^ = false
-	return r.problem.text == ""
-}
-
-// "" if the next token is of another kind.
-@(private = "file")
-take :: proc(r: ^Layout_Reader, kind: json.Token_Kind) -> string {
-	if r.problem.text != "" do return ""
-	if r.tok.kind != kind {
-		fail(r, "not the expected JSON")
-		return ""
-	}
-	text := r.tok.text
-	advance(r)
-	return text
-}
-
-@(private = "file")
-once :: proc(r: ^Layout_Reader, has: ^bool) {
-	if has^ do fail(r, "field given twice")
-	has^ = true
-}
-
-@(private = "file")
-fail :: proc(r: ^Layout_Reader, text: string) {
-	if r.problem.text == "" do r.problem = {text = text, line = r.tok.line}
-}
-
-@(private = "file")
-advance :: proc(r: ^Layout_Reader) {
-	line := r.t.line
-	err: json.Error
-	r.tok, err = json.get_token(&r.t)
-	if err == .EOF do r.tok.kind = .EOF
-	else if err != .None do r.tok.kind = .Invalid
-	if r.tok.line == 0 do r.tok.line = line
 }

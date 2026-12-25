@@ -16,8 +16,9 @@ USAGE :: `usage: holodec-web <file> [options]
        holodec-web <project> [options]
 
 Shows what holodec finds in an AVR image (Intel HEX or AVR ELF) or in a project in the browser. Prints
-the address to open, and runs until Ctrl-C. Only programs on this computer can reach it. It changes no
-file; for that use holodec.
+the address to open, and runs until Ctrl-C. Only programs on this computer can reach it. The only thing
+it ever writes is where you have put the blocks of a graph, and only into a project that exists. To make
+one, or to save facts, use holodec.
 
 options:
   -port=N       listen on port N, and fail if that is not free. 0 is any free port. Without it, port
@@ -148,9 +149,16 @@ run :: proc() -> (exit_code: int) {
 	}
 	if err := web.serve(&server); err != nil {
 		fmt.eprintfln("the server has stopped: %v", err)
-		return 1
+		exit_code = 1
 	}
-	return 0
+	// Blocks that were moved when there was no project yet: there may be one now.
+	save_err := session.save_layouts(server.app.session)
+	defer session.error_destroy(&save_err)
+	if save_err.kind != .None {
+		fmt.eprintln(save_err.text)
+		exit_code = 1
+	}
+	return
 }
 
 // Only digits, not all that strconv takes ("0x50", "8_0", "+80").

@@ -157,7 +157,7 @@ web_refuses_foreign_requests :: proc(t: ^testing.T) {
 		// The method, after all of these.
 		{403, PORT, "POST", "/api/state", {IP}, {"http://marker.example"}, {}},
 		{405, PORT, "POST", "/", {IP}, {}, {}},
-		{405, PORT, "POST", "/api/layout", {IP}, {}, {}},
+		{405, PORT, "POST", "/api/program", {IP}, {}, {}},
 		{405, PORT, "PUT", "/api/state", {IP}, {}, {}},
 		{405, PORT, "DELETE", "/api/state", {IP}, {}, {}},
 		{405, PORT, "OPTIONS", "/api/state", {IP}, {}, {}},

@@ -8,8 +8,36 @@ import "core:strings"
 @(private)
 check :: proc(a: ^App, r: Request) -> (answer: Answer, refused: bool) {
 	if !is_our_own(a, r) do return text_answer(403, "refused\n"), true
+	path, _, query := strings.partition(r.target, "?")
+	if path == LAYOUT_PATH {
+		if r.method != "POST" do return text_answer(405, "only POST\n", allow = "POST"), true
+		return check_post(r, query)
+	}
 	if r.method != "GET" && r.method != "HEAD" do return text_answer(405, "only GET and HEAD\n", allow = "GET, HEAD"), true
 	return {}, false
+}
+
+// On top of is_our_own: what a POST must have, up to its body.
+@(private = "file")
+check_post :: proc(r: Request, query: string) -> (answer: Answer, refused: bool) {
+	// Browsers always send an Origin with a POST. A page of another website cannot send this type and
+	// X-Holodec before a CORS answer that we never give, and a form not at all. Each exactly once and as our
+	// page writes it, so no parameter like "; charset=utf-8" either: JSON has only one.
+	if len(r.origins) != 1 || !is_only(r.content_types, "application/json") || !is_only(r.markers, "1") {
+		return text_answer(403, "refused\n"), true
+	}
+	if query != "" do return text_answer(400, "nothing may follow the address\n"), true
+	// So a large body is refused before any of it is read. Without a length it would be a chunked one, which
+	// no browser sends for a text.
+	length, known := r.body_length.?
+	if !known do return text_answer(411, "the length is missing\n"), true
+	if length > BODY_MAX do return text_answer(413, "too large\n"), true
+	return {}, false
+}
+
+@(private = "file")
+is_only :: proc(values: []string, wanted: string) -> bool {
+	return len(values) == 1 && values[0] == wanted
 }
 
 @(private = "file")

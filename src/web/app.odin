@@ -5,8 +5,14 @@
 //	...                                                     // err.kind as from session.open
 //	defer web.close_app(&app)
 //	app.port = 8017
-//	web.refresh(&app, request)                              // may load a changed project, see reload.odin
-//	answer := web.respond(&app, request, request_allocator)
+//	answer: web.Response
+//	if web.takes_body(&app, request) {
+//		request.body = ...                              // only now read it
+//		answer = web.post(&app, request, request_allocator) // may write positions of blocks, see layout.odin
+//	} else {
+//		web.refresh(&app, request)                      // may load a changed project, see reload.odin
+//		answer = web.respond(&app, request, request_allocator)
+//	}
 //	...                                                     // send status, all headers, body
 //
 // The paths are described in src/README.md, "Website".
@@ -20,9 +26,9 @@ import "core:strings"
 import "../export"
 import "../session"
 
-// What the requests are answered from. respond only reads it, refresh may change all but the port. One thread
-// at a time, like the session. Without `input` it can also be filled by hand: then nothing is ever loaded
-// again, and the session stays the caller's.
+// What the requests are answered from. respond only reads it, post may change the positions of blocks in the
+// session and in its project, and refresh all but the port. One thread at a time, like the session. Without
+// `input` it can also be filled by hand: then nothing is ever loaded again, and the session stays the caller's.
 App :: struct {
 	session:      ^session.Session, // after an update
 	// Another one for each session, so that a page never mixes two of them: it goes up when `session` is
@@ -39,12 +45,15 @@ App :: struct {
 // All values as they were sent. Of a header that may be there several times, all of them: the checks
 // refuse more than one.
 Request :: struct {
-	method:      string,
-	target:      string,   // with the query: "/api/function?entry=0x0610"
-	hosts:       []string, // Host
-	origins:     []string, // Origin
-	fetch_sites: []string, // Sec-Fetch-Site
-	body:        []u8,
+	method:        string,
+	target:        string,   // with the query: "/api/function?entry=0x0610"
+	hosts:         []string, // Host
+	origins:       []string, // Origin
+	fetch_sites:   []string, // Sec-Fetch-Site
+	content_types: []string, // Content-Type
+	markers:       []string, // X-Holodec
+	body_length:   Maybe(int), // Content-Length; nil without one
+	body:          []u8,     // only for post
 }
 
 Header :: struct {
@@ -59,11 +68,21 @@ Response :: struct {
 
 // Never fails: every error is an answer. The body is in `allocator` or a constant, and the headers are
 // constants. Nothing points into the session or the request, so both may be gone when it is sent.
-respond :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> (out: Response) {
+//
+// It changes nothing, so a POST that passes the checks is an error here: that one is for post.
+respond :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Response {
 	answer, refused := check(a, r)
-	if !refused do answer = route(a, r, allocator)
+	switch {
+	case refused:
+	case r.method == "POST": answer = text_answer(500, "not carried out\n")
+	case:                    answer = route(a, r, allocator)
+	}
+	return response(answer)
+}
 
-	// The only place that makes a Response, so no answer is without these.
+// The only place that makes a Response, so no answer is without the fixed headers.
+@(private)
+response :: proc(answer: Answer) -> (out: Response) {
 	out.status, out.body = answer.status, answer.body
 	append(&out.headers, ..FIXED_HEADERS[:])
 	append(&out.headers, Header{"Content-Type", answer.content_type})
@@ -132,7 +151,7 @@ route :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Answer {
 	}
 
 	// Without results there is nothing to export, see package export.
-	if s.analysis.outcome.kind == .Fact do return error_answer(a, 500, "the analysis has failed, there are no results", allocator)
+	if s.analysis.outcome.kind == .Fact do return no_results(a, allocator)
 
 	// The parts hold texts of the session. Only what is written from them leaves this proc. The pages
 	// come from the system, not from `allocator`: no test sees it if they are not freed.
@@ -145,7 +164,8 @@ route :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Answer {
 	case "/api/function":
 		part, found := export.function_part(s, q.entry, {ir = q.ir}, scratch)
 		if !found do return error_answer(a, 404, "there is no function at this entry", allocator)
-		return json_answer(200, Part_Answer(export.Function_Part){export.VERSION, a.state, part}, allocator)
+		answer := Function_Answer{part, read_layout(a, q.entry, scratch)}
+		return json_answer(200, Part_Answer(Function_Answer){export.VERSION, a.state, answer}, allocator)
 	case "/api/listing":
 		part := export.listing_part(s, q.from, q.count, {ir = q.ir}, scratch)
 		return json_answer(200, Part_Answer(export.Listing_Part){export.VERSION, a.state, part}, allocator)
@@ -155,11 +175,17 @@ route :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Answer {
 	return json_answer(200, export.document(s, {}, scratch), allocator) // the same bytes as with -json=
 }
 
-@(private = "file")
+@(private)
 Part_Answer :: struct($Part: typeid) {
 	holodec_export: int, // export.VERSION
 	state:          int, // App.state
 	using _:        Part, // the JSON has its fields beside ours only if it is called _
+}
+
+@(private = "file")
+Function_Answer :: struct {
+	using _: export.Function_Part,
+	layout:  Layout, // no part of the format: it is not about the program
 }
 
 @(private = "file")
@@ -176,10 +202,15 @@ Error_Part :: struct {
 	error: string,
 }
 
-// `text` is a constant, and says nothing that was in the request.
-@(private = "file")
+// `text` says nothing that was in the request.
+@(private)
 error_answer :: proc(a: ^App, status: int, text: string, allocator: mem.Allocator) -> Answer {
 	return json_answer(status, Part_Answer(Error_Part){export.VERSION, a.state, {text}}, allocator)
+}
+
+@(private)
+no_results :: proc(a: ^App, allocator: mem.Allocator) -> Answer {
+	return error_answer(a, 500, "the analysis has failed, there are no results", allocator)
 }
 
 @(private = "file")
@@ -187,7 +218,7 @@ bad_query :: proc(a: ^App, allocator: mem.Allocator) -> Answer {
 	return error_answer(a, 400, "the part of the address after ? is not valid", allocator)
 }
 
-@(private = "file")
+@(private)
 json_answer :: proc(status: int, value: any, allocator: mem.Allocator) -> Answer {
 	sb: strings.Builder
 	sb.buf.allocator = allocator

@@ -1,16 +1,20 @@
-"""Runs holodec-web once and asks it for something: smoke.py <holodec-web> <binary> <its -json= export>
+"""Runs holodec-web once and asks it for something: smoke.py <holodec-web> <holodec> <binary> <its -json= export>
 
-Stops with the first check that fails. The server listens on a free port of 127.0.0.1 and is always ended.
+Stops with the first check that fails. The servers listen on a free port of 127.0.0.1 and are always ended. Run it in
+the root of the repository: its files are in a new folder in build/, which it removes.
 """
 import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
+import zipfile
 
 LIMIT = 30  # seconds for each step
 
@@ -34,22 +38,22 @@ def read_address(server):
     return int(found.group(1))
 
 
-def fetch(port, path, **headers):
-    """The answer to a GET. http.client adds the right Host if none is given."""
+def fetch(port, path, body=None, **headers):
+    """The answer to a GET, or to a POST if there is a body. http.client adds the right Host if none is given."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=LIMIT)
     connection.connect()
     # The timeout above starts again with every byte, this one does not. The read then ends.
     timer = threading.Timer(LIMIT, connection.sock.shutdown, [socket.SHUT_RDWR])
     timer.start()
     try:
-        connection.request("GET", path, headers={name.replace("_", "-"): value for name, value in headers.items()})
+        connection.request("GET" if body is None else "POST", path, body, headers={name.replace("_", "-"): value for name, value in headers.items()})
         answer = connection.getresponse()
-        body = answer.read()
+        text = answer.read()
     finally:
         timer.cancel()
         connection.close()
     check("default-src 'none'" in answer.headers.get("Content-Security-Policy", ""), path + ": no security policy")
-    return answer.status, body
+    return answer.status, text
 
 
 def check_refused_start(args, code, text):
@@ -92,9 +96,64 @@ def check_answers(port, export):
         check(body == b"refused\n", "%s: got %r" % (headers, body))
 
 
+def end(server):
+    """Ends it like Ctrl-C does. Windows sends that to everything in this console, Ctrl-Break only to one group."""
+    server.send_signal(signal.SIGINT if os.name == "posix" else signal.CTRL_BREAK_EVENT)
+    _, error = server.communicate(timeout=LIMIT)
+    check(server.returncode == 0, "exit code %d at the end, on stderr: %r" % (server.returncode, error))
+    check(not error, "wrote to stderr: %r" % error)
+
+
+def check_moved_blocks(program, holodec, binary, folder):
+    """Without a project the positions stay in memory. If there is one at the end, they are in it."""
+    copy = os.path.join(folder, "moved.elf")
+    project = copy + ".holodec"
+    shutil.copyfile(binary, copy)
+    group = 0 if os.name == "posix" else subprocess.CREATE_NEW_PROCESS_GROUP
+    server = subprocess.Popen([program, copy, "-port=0"], bufsize=0, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=group)
+    try:
+        port = read_address(server)
+        state = json.loads(fetch(port, "/api/state")[1])["state"]
+        function = json.loads(fetch(port, "/api/program")[1])["functions"][0]["entry"]
+
+        def layout():
+            return json.loads(fetch(port, "/api/function?entry=" + function)[1])["layout"]
+
+        blocks = [{"start": function, "x": 40, "y": -120}]
+        body = json.dumps({"state": state, "entry": function, "blocks": blocks})
+        headers = {"Content_Type": "application/json", "X_Holodec": "1"}
+        status, text = fetch(port, "/api/layout", body, Origin="http://evil.example", **headers)
+        check(status == 403 and text == b"refused\n", "a POST from another website: status %d, %r" % (status, text))
+        check(layout()["blocks"] == [], "a POST from another website has moved a block")
+
+        status, text = fetch(port, "/api/layout", body, Origin="http://127.0.0.1:%d" % port, **headers)
+        check(status == 200 and json.loads(text)["only_in_memory"], "a POST: status %d, %r" % (status, text))
+        check(layout()["blocks"] == blocks, "the block is not where it was put")
+        check(os.listdir(folder) == ["moved.elf"], "holodec-web has made a file")
+
+        # Nobody asks for the state after this, so only the end of the server can save them.
+        done = subprocess.run([holodec, copy, "-save"], capture_output=True, timeout=LIMIT)
+        check(done.returncode == 0, "holodec -save: %r" % done.stderr)
+        with zipfile.ZipFile(project) as file:
+            check("layout.json" not in file.namelist(), "the positions are in the project too early")
+        end(server)
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait(LIMIT)
+    with zipfile.ZipFile(project) as file:
+        check("layout.json" in file.namelist(), "the positions were not saved at the end")
+        saved = json.loads(file.read("layout.json"))
+    check(saved["functions"] == [{"entry": function, "blocks": blocks}], "saved at the end: %r" % saved)
+
+    with open(copy, "ab") as file:
+        file.write(b"another build")
+    check_refused_start([program, copy, "-port=0"], 1, "-replace-binary for this one (with holodec and -save)")
+
+
 def main():
-    program, binary, export_path = sys.argv[1:]
-    program = os.path.abspath(program)
+    program, holodec, binary, export_path = sys.argv[1:]
+    program, holodec = os.path.abspath(program), os.path.abspath(holodec)
     with open(export_path, "rb") as file:
         export = file.read()
 
@@ -126,6 +185,8 @@ def main():
         if server.poll() is None:
             server.kill()
             server.wait(LIMIT)
+    with tempfile.TemporaryDirectory(prefix="smoke_web_", dir="build") as folder:
+        check_moved_blocks(program, holodec, binary, folder)
     print("holodec-web answered on port %d and has ended" % port)
 
 

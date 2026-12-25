@@ -143,7 +143,7 @@ jobs:
         run: |
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf -json=- > build/smoke_web.json
           PY=$(command -v python3 || command -v python)
-          "$PY" tools/web/smoke.py build/holodec-web${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf build/smoke_web.json
+          "$PY" tools/web/smoke.py build/holodec-web${{ runner.os == 'Windows' && '.exe' || '' }} build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf build/smoke_web.json
 
   # Roadmap 1.5 budget: lift+discover of media_unit_fw.hex in an -o:speed build stays under
   # 50 ms (fastest of 5 runs). The number also goes to the run's summary page.

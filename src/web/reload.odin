@@ -112,9 +112,9 @@ RETRY_FACTOR :: 50
 @(private = "file")
 RETRY_WAIT_MAX :: 2 * time.Minute
 
-// How long a reload waits for a program that uses the project. Meanwhile there are no answers, and the page
+// How long a request waits for a program that uses the project. Meanwhile there are no answers, and the page
 // asks again anyway.
-@(private = "file")
+@(private)
 LOCK_WAIT :: 100 * time.Millisecond
 
 @(private = "file")

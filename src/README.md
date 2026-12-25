@@ -19,6 +19,8 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
     session  the library for programs built on holodec: open, change facts,
              update, save
     export   what a session has found as JSON; only reads a session
+    strict_json  reads JSON of a known form token by token, for input that others
+             can write
     web      the website: requests and answers as plain data, and the server that
              carries them
 L2+          signatures, SSA, AST: not written yet
@@ -746,10 +748,11 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 | `/`, `/app.css`, `/app.js` and others | the files in `src/web/static`, which are built into the program (`STATIC_FILES`) |
 | `/api/state` | `binary`, `project` (the file the decisions were read from, or null), its `revision`, `reload_error` or null |
 | `/api/program` | `program`, `warnings`, `symbols`, `call_graph`, and `functions` without their blocks |
-| `/api/function?entry=0x0610[&ir=1]` | `function` with its own blocks, and its `instructions` |
+| `/api/function?entry=0x0610[&ir=1]` | `function` with its own blocks, its `instructions`, and `layout`, see "Moving blocks" |
 | `/api/listing?from=0x0000&count=200[&ir=1]` | up to `count` (1 to 500) blocks of the listing, their `instructions`, and `next` |
 | `/api/facts` | `facts`, `suppressed`, `disabled_sources` |
 | `/api/export` | the whole document, the same bytes as from `-json=FILE` |
+| `/api/layout` | only POST, see "Moving blocks" |
 
 * **Every JSON answer of `respond`** starts with `holodec_export` and, except for `/api/export`, `state`: the number of the
   session it comes from (`App.state`). A page must not mix answers with different ones. The first one is the time of
@@ -772,7 +775,8 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 * **Checks,** before anything else: the target starts with `/`; exactly one `Host`, which is `127.0.0.1:PORT` or
   `localhost:PORT` with the port that is really used; no `Origin` or exactly one with such a host; no
   `Sec-Fetch-Site` or exactly one that is `same-origin` or `none`. Otherwise the answer is 403. They keep out other
-  websites, not other programs on the same computer. A method other than GET and HEAD is a 405.
+  websites, not other programs on the same computer. A method other than GET and HEAD is a 405, for
+  `/api/layout` one other than POST.
 * **Queries are strict:** a name that the path does not know or that is there twice, a missing one, and a value in
   another form than above are a 400. A path or function that does not exist is a 404. After the update error
   `.Fact` there are no results, and all that needs them is a 500. These errors are JSON with `state` and `error`,
@@ -785,6 +789,43 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 * **Text from binaries is hostile.** The server puts it only into JSON. The page may only use `textContent` and
   `createElement` for it; `web_page_has_nothing_forbidden` searches the files for anything else, for scripts inside
   the page, and for addresses of other websites.
+
+### Moving blocks
+
+Where the user has put the blocks of a graph is the only thing the website writes: `layout.json` in a project that
+exists (see "Positions of blocks" in "Session library"). It never makes a project, and no other member, not even the
+revision, changes. So `/api/state` stays the same, and a page does not load everything again after its own save.
+
+* **`layout` in `/api/function`** is next to the parts of the export, but no part of that format:
+  * `blocks`: `start`, `x` and `y` of the blocks that were moved, without those that the function no longer has. Null if
+    they are not known. `error` says why then, and a page must not save new ones over them. `busy`: only because
+    another program is using the project, so ask again.
+  * `only_in_memory`: there are positions, of this or another function, that are in no project. They are gone when the
+    program ends, unless there is a project by then. The page should name `holodec FILE -save`. `note`, if not null,
+    says why they are not in the project that there is.
+* **`POST /api/layout`** with `{"state": N, "entry": "0x0610", "blocks": [{"start": "0x0610", "x": 40, "y": 120}]}` replaces
+  the positions of one function's blocks; no blocks puts all of them back. The answer has `only_in_memory`.
+* **Positions of blocks that the function does not have now stay** in the project when others are saved: a fact that somebody tries and
+  takes back changes the blocks for a while. `post` reads and adds them itself, as a page does not know them. Only a POST without
+  blocks removes them, or one with so many that there is no room for both (`LAYOUT_BLOCKS_MAX`). If they cannot be read, nothing is saved.
+* **A POST is carried out only by `web.post`** (`src/web/layout.odin`); `respond` still only reads. `web.takes_body` tells from the
+  headers whether a request is one that `post` takes. For all others the body is never read. `post` makes all
+  checks again, as a project can be loaded again while the body is on its way.
+* **What it must have,** besides the checks of every request: exactly one `Origin` (a missing one is refused, too),
+  one `Content-Type` that is `application/json` to the letter, without `charset`, and one `X-Holodec: 1`. A page of another
+  website cannot send the last two without a CORS answer, which we never give. Otherwise it is a 403.
+* **The other refusals:** 411 without a `Content-Length` (so no chunked body), 413 for one above `BODY_MAX`, 256 KiB, which has
+  room for `LAYOUT_BLOCKS_MAX` blocks with the longest numbers; 400 for anything behind the address and a body
+  that is not exactly as above (fields that are unknown, missing or there twice, numbers out of range, a block that is there
+  twice or is not one of the function's own, no such function; a byte order mark in front is skipped); 409 for another `state`.
+* **When saving fails** nothing has changed, and `error` says why: 503 while another program is using the project,
+  so try again; 400 if there is no room for more positions; 500 for the rest, like a damaged `layout.json`, which is
+  never written over, or a project that is gone.
+* **Time:** a request waits at most 0.1 s for another program, a POST twice (it reads, then writes). But a save copies the
+  whole project, about 10 ms for
+  a small one, over 1 s for one of 64 MiB and about 4 s for one of 200 MiB (other files in it count, too), and nothing
+  else is answered meanwhile. That is close to `STUCK_LIMIT`, see "A long pause" below. So save when a block is dropped,
+  not while it moves.
 
 ### The page
 
@@ -822,17 +863,21 @@ new states; `place.js` has the address and all links, `data.js` what the server 
 * **All values of a header** go to the checks, not only the first one. Without the memory for all of them, or
   for all headers of the answer, the connection is closed without an answer.
 * **Not from `respond`,** so without its headers, are the answers that `core:http/server` gives itself, all
-  without a body: 400 for a malformed request, for HTTP/1.1 without `Host` or for two of them, 408, 414 and 431
+  without a body: 400 for a malformed request, for HTTP/1.1 without `Host` or for two of them, 408 (also for a body), 414 and 431
   for one that is too slow or too long, 501 and 505 for an unknown method or version, 500 if there is no memory
   to read it, and 200 for `OPTIONS *`.
-* **Bodies are not read.** After a request with one the connection is closed.
+* **Only the body of a POST that `takes_body` allows is read,** in pieces, while other requests are answered. It has the
+  time limits of the headers: 5 s, refilled by 1 s for every 500 bytes, and 10 s in all. After any other request with a
+  body the connection is closed; whoever is still sending then may not see the answer.
 * **The end:** Ctrl-C (on Linux also SIGTERM and SIGHUP) ends `holodec-web` with code 0 when the requests
   that have begun are answered. A client that is stuck delays that by `STUCK_LIMIT`, 5 s; one that sends or
   reads slowly can delay it longer. A second Ctrl-C ends it at once. A shell that starts a program in the
-  background may have it ignore SIGINT.
+  background may have it ignore SIGINT. At the end positions of blocks that are only in memory go into the project
+  if there is one by now; if that fails, the code is 1.
 * **A long pause loses requests on Linux:** if one answer keeps the thread busy for more than `STUCK_LIMIT`,
   other connections count as stuck, even if their next request has arrived meanwhile, and are closed. Only
-  extreme files take that long ("Hostile binaries" in the roadmap); loading a project again takes milliseconds.
+  extreme files take that long ("Hostile binaries" in the roadmap), and saving positions in a project of more than
+  about 200 MiB; loading a project again takes milliseconds.
 * **Port:** 8017, or a free one if that cannot be used. With `-port=N` that is an error (code 1),
   as it is if the address cannot be printed.
 * **Output:** only the address goes to stdout, in one line, once the server listens. Requests are not

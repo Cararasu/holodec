@@ -53,8 +53,12 @@ build/holodec-web.exe fw.hex                     # or a project: fw.hex.holodec
 
 It prints the address to open, usually http://127.0.0.1:8017/, and runs until Ctrl-C. If port 8017 is taken
 it picks a free one; `-port=N` picks one yourself. The options about the device, the entries and the facts
-are those of `holodec`. It changes no file: corrections are saved with `holodec`, also while it runs, as it loads
-a project again that has changed. After a new build of the firmware itself start it again.
+are those of `holodec`. Corrections are saved with `holodec`, also while it runs, as it loads a project again that
+has changed. After a new build of the firmware itself start it again.
+
+The program writes one thing only: where the blocks of a function's graph are, and that only into a project that
+exists already. It never makes a file. Without a project the positions are gone when it ends;
+`holodec fw.hex -save` makes one, also while it runs.
 
 In the page the arrow keys move through the list of functions and through the instructions. "IR" shows what each
 instruction does. The address of the page always says where you are, so bookmarks and going back work. "Whole
@@ -63,7 +67,7 @@ blocks are also split where other functions jump in, so a function can have more
 function is not there yet.
 
 It can be reached only from the same computer, and refuses requests that come from other websites. **Other
-users and programs on this computer can open it, too,** and see the firmware as long as it runs.
+users and programs on this computer can open it, too,** see the firmware as long as it runs, and move blocks.
 
 ## JSON
 
