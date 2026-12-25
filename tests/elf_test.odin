@@ -3,10 +3,12 @@ package tests
 import "core:encoding/endian"
 import "core:mem"
 import "core:slice"
+import "core:strings"
 import "core:testing"
 import "../src/arch"
 import "../src/avr"
 import "../src/loader"
+import "../src/session"
 
 PRIME_ELF :: #load("../workingdir/prime.elf")
 LEO_ELF64 :: #load("../workingdir/leo") // x86-64
@@ -661,6 +663,74 @@ elf_bad_symbol_entries_rejected :: proc(t: ^testing.T) {
 		bin, err := load_avr(data)
 		if err.kind == .None do loader.binary_destroy(&bin)
 		testing.expectf(t, err == loader.Elf_Error{.Bad_Symbol_Table, SYMTAB_INDEX}, "%s: %v", c.what, err)
+	}
+}
+
+// Symbols and sections can share a name in the string table, so a small file can have very long names
+// in all.
+@(test)
+elf_shared_names_are_limited :: proc(t: ^testing.T) {
+	NAME :: 1 << 16
+	COUNT :: 24 // more than are needed to reach the limit
+	EHDR_SHOFF, EHDR_SHNUM, EHDR_SHSTRNDX :: 32, 48, 50
+	put :: proc(data: []u8, at: int, v: u32) { endian.put_u32(data[at:], .Little, v) }
+	get :: proc(data: []u8, at: int) -> int {
+		v, _ := endian.get_u32(data[at:], .Little)
+		return int(v)
+	}
+	// Names of `total` bytes in all, for entries of `size` bytes that begin with the offset of the name.
+	// A name can begin in the middle of another one.
+	share :: proc(data: []u8, at, size, total: int) -> (used: int) {
+		left := total
+		for i in 0 ..< COUNT {
+			n := min(left, NAME)
+			put(data, at + i * size, n > 0 ? u32(1 + NAME - n) : 0)
+			left -= n
+			if n > 0 do used += 1
+		}
+		assert(left == 0)
+		return
+	}
+	symbols: [COUNT]Elf_Symbol
+	for &sym in symbols do sym.value = 0x100
+	symbols[0].name = strings.repeat("x", NAME, context.temp_allocator) // at offset 1
+	for of_sections in ([?]bool{false, true}) {
+		for over in 0 ..= 1 {
+			data := make_elf({0x9508}, symbols[:])
+			shdrs := get(data, EHDR_SHOFF)
+			table := get(data, shdrs + 2 * 40 + 16)
+			limit := loader.NAMES_BASE + 2 * get(data, shdrs + 3 * 40 + 20)
+			used, at_fault := 0, 2 // .symtab
+			if of_sections {
+				// More section headers, of type NULL, behind the four that are there.
+				more := make([]u8, len(data) + COUNT * 40, context.temp_allocator)
+				copy(more, data)
+				data = more
+				endian.put_u16(data[EHDR_SHNUM:], .Little, 4 + COUNT)
+				endian.put_u16(data[EHDR_SHSTRNDX:], .Little, 3)
+				put(data, table, 0) // the one symbol with a name
+				used = share(data, shdrs + 4 * 40, 40, limit + over)
+				at_fault = 4 + used - 1
+			} else {
+				used = share(data, table, 16, limit + over)
+			}
+			bin, err := load_avr(data)
+			defer loader.binary_destroy(&bin)
+			if over == 0 {
+				testing.expect_value(t, err, loader.Elf_Error{})
+				testing.expect_value(t, len(bin.symbols), of_sections ? 0 : used)
+				continue
+			}
+			testing.expect_value(t, err, loader.Elf_Error{.Names_Too_Long, at_fault})
+			if of_sections do continue
+			// Undefined symbols are dropped, but reading their names takes time as well.
+			for i in 0 ..< COUNT do endian.put_u16(data[table + i * 16 + 14:], .Little, 0)
+			s, open_err := session.open({binary = data, binary_path = "a.elf"})
+			defer session.close(s)
+			defer session.error_destroy(&open_err)
+			testing.expect_value(t, open_err.kind, session.Error_Kind.Binary_Invalid)
+			testing.expect_value(t, open_err.text, "a.elf: ELF: Names_Too_Long (index 2)")
+		}
 	}
 }
 

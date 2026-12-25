@@ -553,6 +553,13 @@ Steps 1 to 5 are done, and of step 6 the session library (2.3). Next is 2.4.
   One made for it still takes up to about 250 MB and one to two seconds (half a second optimized), and
   such a project can be very small. A server that opens projects of strangers needs its own limits for
   memory and time.
+- **Hostile binaries:** the names in an ELF are limited, as many symbols can share a long one. Two things
+  are not. Overlapping functions each have a copy of what they share, so the update, `/api/program` and the
+  export grow with the square of the code: a file of 35 KB with 2000 function symbols on a run of 2000
+  `rcall`s takes 10 s and 1.3 GB to update, and gives 192 MB from `/api/program` (debug build). And memory
+  that a file only declares is analysed: an ELF of 265 bytes with 8 MiB (`p_memsz`) of flash is lifted as
+  4 million `nop`s, in 20 s and 1 GB. Accepted, as users open only files of their own choice. A server
+  that opens files of strangers needs limits for memory and time.
 - **Converted line ends:** git with `core.autocrlf` changes the bytes of a `.hex`, so the same firmware
   is refused as another build. The project opens without the file, and `-replace-binary` helps, too. If
   that becomes a nuisance, compare the loaded segments as well.

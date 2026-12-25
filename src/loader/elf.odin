@@ -38,6 +38,12 @@ STB_WEAK   :: 2
 SHN_UNDEF     :: 0
 SHN_LORESERVE :: 0xff00
 
+// The names of all symbols, and those of all sections, may together have NAMES_BASE bytes and twice
+// the size of their string table. Many entries can point at one long name, so without a limit a small
+// file takes minutes to read, and gigabytes when the symbols are written out. The names of a real
+// file share ends of names and stay near the size of the table, also in a large one.
+NAMES_BASE :: 1 << 20
+
 @(private = "file")
 EHDR32_SIZE :: 52
 @(private = "file")
@@ -109,6 +115,7 @@ Elf_Error_Kind :: enum u8 {
 	Bad_Segment, // filesz > memsz, or a segment that does not fit its region
 	Overlapping_Segments, // index: the first program header that overlaps an earlier one or itself
 	Bad_Symbol_Table, // index: the .symtab section; bad entry size, string table link or entry
+	Names_Too_Long, // index: the .symtab section, or the section whose name is one too many; see NAMES_BASE
 }
 
 Elf_Error :: struct {
@@ -351,6 +358,7 @@ parse_elf :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := contex
 		names = slice.clone(data[off:][:size], allocator)
 		append(&bin.owned, names)
 	}
+	names_len := 0
 	for i in 0 ..< shnum {
 		s := data[shoff + u64(i) * SHDR32_SIZE:][:SHDR32_SIZE]
 		sec := Elf_Section {
@@ -370,6 +378,7 @@ parse_elf :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := contex
 		if has_names {
 			name, ok := string_at(names, u64(le32(s, 0)))
 			if !ok do return {.Out_Of_Bounds, i}
+			if !count_name(&names_len, name, names) do return {.Names_Too_Long, i}
 			sec.name = name
 		}
 		append(&bin.elf.sections, sec)
@@ -382,7 +391,8 @@ parse_elf :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := contex
 // a section, whose value maps through a region. Dropped are SECTION and FILE symbols,
 // undefined, absolute (AVR I/O numbers like __SREG__ = 0x3f are no address in any space) and
 // common symbols, and values outside every region (__eeprom_end at 0x810000). Every entry is
-// checked, also a dropped one, so a bad table fails whatever it holds.
+// checked, also a dropped one, so a bad table fails whatever it holds, and
+// NAMES_BASE counts all of them, which also bounds the time.
 @(private = "file")
 read_symbols :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := context.allocator) -> Elf_Error {
 	secs := bin.elf.sections[:]
@@ -405,10 +415,12 @@ read_symbols :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := con
 	table := data[st.offset:][:st.size]
 	count := int(st.size / SYM32_SIZE)
 	reserve(&bin.symbols, count)
+	names_len := 0
 	for i in 0 ..< count {
 		e := table[i * SYM32_SIZE:][:SYM32_SIZE]
 		name, name_ok := string_at(names, u64(le32(e, 0)))
 		if !name_ok do return {.Bad_Symbol_Table, symtab}
+		if !count_name(&names_len, name, names) do return {.Names_Too_Long, symtab}
 		value := u64(le32(e, 4))
 		info := e[12]
 		shndx := le16(e, 14)
@@ -436,6 +448,13 @@ read_symbols :: proc(bin: ^Binary, data: []u8, cfg: Elf_Config, allocator := con
 		})
 	}
 	return {}
+}
+
+// Adds a name from `table` to the length of those before it. False: over the limit, see NAMES_BASE.
+@(private = "file")
+count_name :: proc(total: ^int, name: string, table: []u8) -> bool {
+	total^ += len(name)
+	return total^ <= NAMES_BASE + 2 * len(table)
 }
 
 // The NUL-terminated string at `off` in a string table, without the NUL. Fails if `off` is

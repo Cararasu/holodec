@@ -77,7 +77,9 @@ prints the options (see below).
   `.symtab`), and a header line counts how many function symbols discovery found as
   entries. Function symbols (`kind == .Function`) also seed discovery, as `Binary_Metadata`
   `Function_Entry` facts with their name and size (see "Facts"); `Object` and `Other`
-  symbols only label the output.
+  symbols only label the output. Symbols can share one long name, so all their names
+  together may have 1 MiB and twice the size of the string table (`NAMES_BASE`). The same holds for the
+  names of the sections.
 * Known limitation: ELFs linked without a vector table whose `e_entry` is 0 although data is
   there (`notes.elf`, `prime.elf` start with the PROGMEM table `__c.2224`) decode that data as
   code and stop at "could not lift 0x000a". holodec follows `e_entry` as given; the functions
