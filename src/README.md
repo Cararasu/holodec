@@ -566,6 +566,12 @@ save_err := session.save(s)  // to fw.hex.holodec
   listing. The core of an ELF is a result and is not saved. A saved name that this version does not know
   is a `.State` error that names the file, except for a device or override that a given device replaces.
   `.Device` is only about a given device, or an ELF for avrtiny.
+* **Command lines of programs.** `parse_open_flag` puts the input file, `-device=`, `-project=`, the
+  overrides and the options into `Open_Options`, and `write_flag_error` has the text if that fails. Programs
+  use these and `facts.fact_from_flag` with `facts.write_cli_error`, so that a flag means the same in all of
+  them. `parse_file_flag` is for a program's own flags with a file. A program sets `state_must_exist` itself
+  if `-project=` was given and it does not create that file. A new row in `option_names` or
+  `avr.override_names` is parsed at once, but the usage texts are written by hand.
 * **Looking at decisions and forgetting them** (`src/session/decisions.odin`). `write_decisions`
   (`-decisions`) lists what is in effect, one line per decision, which right after an `open` with nothing
   but files is what is saved. The text has no paths, revisions or times, and backslashes, control and

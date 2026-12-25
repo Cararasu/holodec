@@ -1,5 +1,6 @@
 package facts
 
+import "core:fmt"
 import "core:strings"
 
 // Command-line flags that state facts. They are parsed here, not in package main, so tests
@@ -63,6 +64,16 @@ fact_from_flag :: proc(flag: string) -> (f: Cli_Flag, err: Cli_Error) {
 		return Cli_Flag{kind = .Fact, key = make_key(t.kind, subject), value = t.value}, .None
 	}
 	return {}, .Not_A_Fact_Flag
+}
+
+// One line for the user, without a newline at the end. .Not_A_Fact_Flag is an error only if the caller
+// does not know `flag` either.
+write_cli_error :: proc(sb: ^strings.Builder, err: Cli_Error, flag: string) {
+	switch err {
+	case .None:
+	case .Not_A_Fact_Flag: fmt.sbprintf(sb, "unknown option %s", flag)
+	case .Bad_Address:     fmt.sbprintf(sb, "bad address in %s", flag)
+	}
 }
 
 // Applies a parsed flag: a User fact (its id is returned) or a disabled source (id 0).

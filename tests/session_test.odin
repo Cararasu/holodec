@@ -2071,6 +2071,80 @@ option_names_are_complete :: proc(t: ^testing.T) {
 	}
 }
 
+// Each row is a command line. Its last argument gives `result`, the ones before it are good.
+@(test)
+session_parse_open_flag :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		args:   []string,
+		result: session.Flag_Result,
+		o:      session.Open_Options, // after all arguments
+		text:   string,
+	}{
+		{{"fw.hex"}, .Handled, {binary_path = "fw.hex"}, ""},
+		{{""}, .Handled, {}, ""},
+		{{"-pc3"}, .Handled, {overrides = {pc3 = true}}, ""},
+		{{"-rampz"}, .Handled, {overrides = {rampz = true}}, ""},
+		{{"-eind"}, .Handled, {overrides = {eind = true}}, ""},
+		{{"-no-isa-check"}, .Handled, {overrides = {no_isa_check = true}}, ""},
+		{{"-no-default-entry"}, .Handled, {options = {.No_Default_Entry}}, ""},
+		{{"-no-guess"}, .Handled, {options = {.No_Guesses}}, ""},
+		{{"-device=avr5"}, .Handled, {device = "avr5"}, ""},
+		{{"-project=a=b.holodec"}, .Handled, {state_path = "a=b.holodec"}, ""},
+		// They add up in any order, and the last device counts.
+		{{"-pc3", "-no-guess", "-device=avr5", "fw.hex", "-eind", "-pc3", "-project=p", "-no-default-entry", "-device=avr6"}, .Handled,
+			{binary_path = "fw.hex", state_path = "p", device = "avr6", overrides = {pc3 = true, eind = true}, options = {.No_Default_Entry, .No_Guesses}}, ""},
+
+		{{"-device="}, .Missing_Value, {}, "missing name in -device="},
+		{{"-device=avr5", "-device="}, .Missing_Value, {device = "avr5"}, "missing name in -device="},
+		{{"-project="}, .Missing_Value, {}, "missing file name in -project="},
+		{{"-project=p", "-project="}, .Missing_Value, {state_path = "p"}, "missing file name in -project="},
+		{{"-project=a=b", "-project=c=d"}, .Given_Twice, {state_path = "a=b"}, "-project= given twice, with a=b and c=d: only one can be used"},
+		{{"-project=p", "-project=p"}, .Given_Twice, {state_path = "p"}, "-project= given twice, with p and p: only one can be used"},
+		{{"a.hex", "b=c.holodec"}, .Given_Twice, {binary_path = "a.hex"},
+			"two input files, a.hex and b=c.holodec: only one can be given; the project for it is named with -project=FILE"},
+
+		{{"-"}, .Not_Ours, {}, ""},
+		{{"--pc3"}, .Not_Ours, {}, ""},
+		{{"-PC3"}, .Not_Ours, {}, ""},
+		{{"-pc3=1"}, .Not_Ours, {}, ""},
+		{{"-device"}, .Not_Ours, {}, ""},
+		{{"-project"}, .Not_Ours, {}, ""},
+		{{"-no_guess"}, .Not_Ours, {}, ""},
+		// For facts.fact_from_flag, and those that not every program has.
+		{{"-entry=0x10"}, .Not_Ours, {}, ""},
+		{{"-no-heuristic"}, .Not_Ours, {}, ""},
+		{{"-replace-binary"}, .Not_Ours, {}, ""},
+		{{"-forget=all"}, .Not_Ours, {}, ""},
+		{{"-import=a"}, .Not_Ours, {}, ""},
+	}
+	for c in cases {
+		o: session.Open_Options
+		for arg, i in c.args {
+			result, earlier := session.parse_open_flag(&o, arg)
+			last := i == len(c.args) - 1
+			testing.expectf(t, result == (last ? c.result : .Handled), "%v: %s gives %v", c.args, arg, result)
+			if !last do continue
+			sb := strings.builder_make(context.temp_allocator)
+			session.write_flag_error(&sb, result, arg, earlier)
+			testing.expect_value(t, strings.to_string(sb), c.text)
+		}
+		same := o.binary_path == c.o.binary_path && o.state_path == c.o.state_path && o.device == c.o.device
+		same &&= o.overrides == c.o.overrides && o.options == c.o.options
+		same &&= !o.state_must_exist && !o.replace_binary && o.forget == nil && o.binary == nil
+		testing.expectf(t, same, "%v gives %v", c.args, o)
+	}
+
+	// The same for the flags of a single program.
+	name: string
+	result, _ := session.parse_file_flag(&name, "-jsonx=a", "-json=")
+	testing.expect(t, result == .Not_Ours && name == "", "another flag")
+	result, _ = session.parse_file_flag(&name, "-json=a", "-json=")
+	testing.expect(t, result == .Handled && name == "a", "not set")
+	earlier: string
+	result, earlier = session.parse_file_flag(&name, "-json=b", "-json=")
+	testing.expect(t, result == .Given_Twice && earlier == "a" && name == "a", "given twice")
+}
+
 // --- listing, forgetting, exporting and importing decisions ---------------------------------
 
 @(private = "file")

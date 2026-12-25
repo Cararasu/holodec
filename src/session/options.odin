@@ -1,5 +1,6 @@
 package session
 
+import "core:fmt"
 import "core:strings"
 import "../avr"
 import "../project"
@@ -33,6 +34,80 @@ option_from_name :: proc(name: string) -> (option: Option, ok: bool) {
 	}
 	return {}, false
 }
+
+// What an argument of a command line was. For everything but .Handled nothing has changed, and
+// write_flag_error has the text for the last two.
+Flag_Result :: enum u8 {
+	Handled,
+	Not_Ours,      // another flag: the caller goes on with facts.fact_from_flag and its own flags
+	Missing_Value, // nothing behind the "="
+	Given_Twice,   // a file that can be given only once
+}
+
+// Puts one argument into `o`. This is for all programs that open what their command line names, so
+// that the same flags mean the same in all of them: the input file (all that does not start with
+// "-"), -device=NAME (the last one counts), -project=FILE, and the flags of avr.override_names and
+// option_names. The rest of Open_Options is not for every program, so its flags are .Not_Ours.
+//
+// The caller sets o.state_must_exist afterwards if there is a state_path that it is not about to
+// create, or a mistyped -project= would open without the saved facts and without an error.
+//
+// `o` gets parts of `arg`, no copies. `earlier` is what write_flag_error needs: with .Given_Twice the
+// file that was there already.
+parse_open_flag :: proc(o: ^Open_Options, arg: string) -> (result: Flag_Result, earlier: string) {
+	if !strings.has_prefix(arg, "-") {
+		// Never let one win: with a binary and a project that would leave out one of them unseen.
+		if o.binary_path != "" do return .Given_Twice, o.binary_path
+		o.binary_path = arg
+		return .Handled, ""
+	}
+	if strings.has_prefix(arg, DEVICE_FLAG) {
+		if len(arg) == len(DEVICE_FLAG) do return .Missing_Value, ""
+		o.device = arg[len(DEVICE_FLAG):]
+		return .Handled, ""
+	}
+	for row in avr.override_names {
+		if row.flag != arg do continue
+		override, _ := avr.override_from_name(row.name)
+		o.overrides = avr.overrides_union(o.overrides, override)
+		return .Handled, ""
+	}
+	for row, option in option_names {
+		if row.word != arg[1:] do continue
+		o.options += {option}
+		return .Handled, ""
+	}
+	return parse_file_flag(&o.state_path, arg, "-project=")
+}
+
+// Sets `name` to what is behind `prefix` in `arg`, for a file that can be given only once. For
+// -project= and for flags like it that only one program has. See parse_open_flag.
+parse_file_flag :: proc(name: ^string, arg, prefix: string) -> (result: Flag_Result, earlier: string) {
+	if !strings.has_prefix(arg, prefix) do return .Not_Ours, ""
+	if len(arg) == len(prefix) do return .Missing_Value, ""
+	if name^ != "" do return .Given_Twice, name^
+	name^ = arg[len(prefix):]
+	return .Handled, ""
+}
+
+// One line for the user, without a newline at the end, about what the two procs above say of `arg`.
+write_flag_error :: proc(sb: ^strings.Builder, result: Flag_Result, arg, earlier: string) {
+	switch result {
+	case .Handled, .Not_Ours: // no error
+	case .Missing_Value:
+		fmt.sbprintf(sb, "missing %s in %s", arg == DEVICE_FLAG ? "name" : "file name", arg)
+	case .Given_Twice:
+		if !strings.has_prefix(arg, "-") {
+			fmt.sbprintf(sb, "two input files, %s and %s: only one can be given; the project for it is named with -project=FILE", earlier, arg)
+			return
+		}
+		value := strings.index_byte(arg, '=') + 1
+		fmt.sbprintf(sb, "%s given twice, with %s and %s: only one can be used", arg[:value], earlier, arg[value:])
+	}
+}
+
+@(private = "file")
+DEVICE_FLAG :: "-device="
 
 // Adds what the project says to what open was given, which is in `s` already. A given device replaces
 // the saved one and the saved overrides, which correct that one profile. These are not even checked

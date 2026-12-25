@@ -1285,11 +1285,17 @@ cli_flags_become_user_facts :: proc(t: ^testing.T) {
 	for flag in bad {
 		_, err := facts.fact_from_flag(flag)
 		testing.expectf(t, err == .Bad_Address, "%s: %v, want Bad_Address", flag, err)
+		sb := strings.builder_make(context.temp_allocator)
+		facts.write_cli_error(&sb, err, flag)
+		testing.expect_value(t, strings.to_string(sb), fmt.tprintf("bad address in %s", flag))
 	}
 	other := [?]string{"-ir", "-entry", "-returns", "-no-proven=1", "-no-guess", "-project=x.json", "-save", "-facts", "fibrec.hex"}
 	for flag in other {
 		_, err := facts.fact_from_flag(flag)
 		testing.expectf(t, err == .Not_A_Fact_Flag, "%s: %v, want Not_A_Fact_Flag", flag, err)
+		sb := strings.builder_make(context.temp_allocator)
+		facts.write_cli_error(&sb, err, flag)
+		testing.expect_value(t, strings.to_string(sb), fmt.tprintf("unknown option %s", flag))
 	}
 }
 

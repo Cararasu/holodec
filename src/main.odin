@@ -104,29 +104,17 @@ main :: proc() {
 	show_ir, show_functions, show_facts, show_decisions, save: bool
 
 	for arg in os.args[1:] {
+		if is_handled(arg, session.parse_open_flag(&input, arg)) do continue
 		switch {
 		case arg == "-ir":               show_ir = true
 		case arg == "-functions":        show_functions = true
 		case arg == "-facts":            show_facts = true
 		case arg == "-save":             save = true
 		case arg == "-decisions":        show_decisions = true
-		case arg == "-pc3":              input.overrides.pc3 = true
-		case arg == "-rampz":            input.overrides.rampz = true
-		case arg == "-eind":             input.overrides.eind = true
-		case arg == "-no-isa-check":     input.overrides.no_isa_check = true
-		case arg == "-no-default-entry": input.options += {.No_Default_Entry}
-		case arg == "-no-guess":         input.options += {.No_Guesses}
 		case arg == "-replace-binary":   input.replace_binary = true
-		case strings.has_prefix(arg, "-device="):
-			input.device = arg[len("-device="):]
-			if input.device == "" {
-				fmt.eprintln("missing name in -device=")
-				os.exit(2)
-			}
-		case strings.has_prefix(arg, "-project="): set_file_name(&input.state_path, arg, "-project=")
-		case strings.has_prefix(arg, "-import="):  set_file_name(&import_path, arg, "-import=")
-		case strings.has_prefix(arg, "-export="):  set_file_name(&export_path, arg, "-export=")
-		case strings.has_prefix(arg, "-json="):    set_file_name(&json_path, arg, "-json=")
+		case is_handled(arg, session.parse_file_flag(&import_path, arg, "-import=")):
+		case is_handled(arg, session.parse_file_flag(&export_path, arg, "-export=")):
+		case is_handled(arg, session.parse_file_flag(&json_path, arg, "-json=")):
 		case strings.has_prefix(arg, "-forget="):
 			what, known := session.forget_from_word(arg[len("-forget="):])
 			if !known {
@@ -136,26 +124,16 @@ main :: proc() {
 				os.exit(2)
 			}
 			append(&forget, what)
-		case strings.has_prefix(arg, "-"):
-			flag, err := facts.fact_from_flag(arg)
-			switch err {
-			case .None:
-				append(&flags, flag)
-			case .Bad_Address:
-				fmt.eprintfln("bad address in %s", arg)
-				os.exit(2)
-			case .Not_A_Fact_Flag:
-				fmt.eprintfln("unknown option %s\n", arg)
-				fmt.eprint(USAGE)
-				os.exit(2)
-			}
 		case:
-			// Never let one win: with a binary and a project that would leave out one of them unseen.
-			if input.binary_path != "" {
-				fmt.eprintfln("two input files, %s and %s: only one can be given; the project for it is named with -project=FILE", input.binary_path, arg)
+			flag, err := facts.fact_from_flag(arg)
+			if err != .None {
+				text := strings.builder_make(context.temp_allocator)
+				facts.write_cli_error(&text, err, arg)
+				fmt.eprintln(strings.to_string(text))
+				if err == .Not_A_Fact_Flag do fmt.eprint("\n" + USAGE)
 				os.exit(2)
 			}
-			input.binary_path = arg
+			append(&flags, flag)
 		}
 	}
 	// With other flags it would not be clear whether they are saved already.
@@ -277,17 +255,17 @@ main :: proc() {
 	fmt.print(strings.to_string(out))
 }
 
-// Sets `name` to what is behind `prefix` in `arg`. The flag can be given only once.
-set_file_name :: proc(name: ^string, arg, prefix: string) {
-	if len(arg) == len(prefix) {
-		fmt.eprintfln("missing file name in %s", arg)
-		os.exit(2)
+// Whether the library has dealt with `arg`. Ends the process if `arg` is wrong.
+is_handled :: proc(arg: string, result: session.Flag_Result, earlier: string) -> bool {
+	switch result {
+	case .Handled:  return true
+	case .Not_Ours: return false
+	case .Missing_Value, .Given_Twice:
 	}
-	if name^ != "" {
-		fmt.eprintfln("%s given twice, with %s and %s: only one can be used", prefix, name^, arg[len(prefix):])
-		os.exit(2)
-	}
-	name^ = arg[len(prefix):]
+	text := strings.builder_make(context.temp_allocator)
+	session.write_flag_error(&text, result, arg, earlier)
+	fmt.eprintln(strings.to_string(text))
+	os.exit(2)
 }
 
 // Ends the process, which also frees everything that main holds.
