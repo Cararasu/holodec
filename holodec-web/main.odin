@@ -91,7 +91,7 @@ run :: proc() -> (exit_code: int) {
 	// A mistyped name must not open the binary without its saved facts. This program never makes the file.
 	input.state_must_exist = input.state_path != ""
 
-	s, open_err := session.open(input)
+	app, open_err := web.open_app({input, flags[:]})
 	defer session.error_destroy(&open_err)
 	if open_err.kind != .None {
 		fmt.eprint(open_err.text)
@@ -102,25 +102,19 @@ run :: proc() -> (exit_code: int) {
 		}
 		return 1
 	}
-	defer session.close(s)
+	server := web.Server{app = app}
+	defer web.close_app(&server.app)
+	s := app.session // only until the server runs: a changed project replaces it
 	if s.device_note != "" do fmt.eprintln(s.device_note)
 	if s.state_note != "" do fmt.eprintln(s.state_note)
-	for flag in flags {
-		if err := session.apply_flag(s, flag); err != .None {
-			fmt.eprintfln("cannot add a command-line fact: %v", err)
-			return 1
-		}
-	}
-	if err := session.update(s); err.kind != .None {
-		functions.write_update_error(&text, err)
+	if s.analysis.outcome.kind != .None { // .Not_Converged, a warning
+		functions.write_update_error(&text, s.analysis.outcome)
 		fmt.eprintln(strings.to_string(text))
 		strings.builder_reset(&text)
-		if err.kind == .Fact do return 1 // no results; after .Not_Converged they are valid
 	}
 	// No error: the page can still show the facts and the program.
 	if len(s.analysis.discovery.functions) == 0 do fmt.eprintln("no entry points; give -entry=ADDR")
 
-	server := web.Server{app = {session = s, state = 1}}
 	defer web.destroy(&server)
 	wanted, fixed := port.?
 	if !fixed do wanted = DEFAULT_PORT

@@ -110,22 +110,12 @@ set_function_layout :: proc(s: ^Session, entry: u64, blocks: []Block_Position) -
 
 	new := Layout_Function{entry, sorted}
 	if has_project_file(s) do return write_project_layout(s, slice.concatenate([][]Layout_Function{{new}, kept_layouts(s)}, context.temp_allocator))
-
-	e := Layout_Edit{functions = {new}}
-	text, _ := edit_layout(&e, s.layout, s.layout != nil) // our own text is always valid
-	if len(text) > project.LAYOUT_MAX {
-		return layout_error("the positions in memory", {kind = .Too_Large, member = .Layout, limit = project.LAYOUT_MAX}, saving = true)
-	}
-	kept, alloc_err := slice.clone(text)
-	if alloc_err != nil do return make_error(.Layout, "no memory for the positions of the blocks")
-	delete(s.layout)
-	s.layout = len(kept) > 0 ? kept : nil
-	return {}
+	return keep_layouts(s, {new})
 }
 
 // Writes the positions that are only in the memory of this session into the project, if there is one now.
-// For a program that is about to close the session, above all to open the project that another program has
-// just made. Without such positions or without a project it does nothing. The errors are those of
+// For a program that is about to close the session. One that opens another in its place calls hand_over_layouts
+// instead. Without such positions or without a project it does nothing. The errors are those of
 // set_function_layout, and the positions stay in memory then.
 save_layouts :: proc(s: ^Session) -> Error {
 	if s.layout == nil do return {}
@@ -134,6 +124,25 @@ save_layouts :: proc(s: ^Session) -> Error {
 	context = enter(s.allocator, &scratch)
 	if !has_project_file(s) do return {}
 	return write_project_layout(s, kept_layouts(s))
+}
+
+// For a program that replaces the session `from` by `to`, a new one of the same files, before it closes `from`:
+// no position that is only in the memory of `from` gets lost. They are saved like with save_layouts, and if that
+// is not possible, `to` keeps them in its memory from then on, and its layout_note says why. `from` stays as it
+// is then. If `to` has another binary they are left out, as a save with replace_binary does it.
+//
+// On an error (.Layout, no memory) `to` has not got them, and only `from` still does.
+hand_over_layouts :: proc(from, to: ^Session) -> Error {
+	save_err := save_layouts(from)
+	defer error_destroy(&save_err)
+	if from.layout == nil do return {}
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context = enter(to.allocator, &scratch)
+	if session_binary_sha256(from) != session_binary_sha256(to) do return {}
+	if err := keep_layouts(to, kept_layouts(from)); err.kind != .None do return err
+	if save_err.kind != .None do set_layout_note(to, save_err.text)
+	return {}
 }
 
 // --- private ----------------------------------------------------------------------------
@@ -196,6 +205,22 @@ kept_layouts :: proc(s: ^Session) -> []Layout_Function {
 	return functions
 }
 
+// Adds `functions` to the positions in memory, in place of those that are there for the same functions.
+@(private = "file")
+keep_layouts :: proc(s: ^Session, functions: []Layout_Function) -> Error {
+	e := Layout_Edit{functions = functions}
+	text, _ := edit_layout(&e, s.layout, s.layout != nil) // our own text is always valid
+	if len(text) > project.LAYOUT_MAX {
+		return layout_error("the positions in memory", {kind = .Too_Large, member = .Layout, limit = project.LAYOUT_MAX}, saving = true)
+	}
+	kept, alloc_err := slice.clone(text)
+	if alloc_err != nil do return make_error(.Layout, "no memory for the positions of the blocks")
+	delete(s.layout)
+	s.layout = len(kept) > 0 ? kept : nil
+	if s.layout == nil do set_layout_note(s, "")
+	return {}
+}
+
 // Waits for other programs like read_file. In context.temp_allocator.
 @(private = "file")
 read_project_layout :: proc(s: ^Session) -> (l: project.Layout, err: project.Error) {
@@ -224,6 +249,7 @@ write_project_layout :: proc(s: ^Session, functions: []Layout_Function) -> Error
 	if err.kind != .None do return layout_error(s.state_path, err, saving = true)
 	delete(s.layout)
 	s.layout = nil
+	set_layout_note(s, "")
 	return {}
 }
 

@@ -651,9 +651,10 @@ save_err := session.save(s)  // to fw.hex.holodec
   * A damaged, too large or newer `layout.json` is no obstacle for `open` and `save`, which keeps it as it is.
     `function_layout` says what is wrong (`.Layout`), and `set_function_layout` refuses to write over it.
   * Without a project no file is made. The positions are in the memory of the session until there is one:
-    `save` writes them right after the decisions (if only that fails, `state_note` says so), and so does the
+    `save` writes them right after the decisions (if only that fails, `layout_note` says so), and so does the
     next `set_function_layout` if another program has made the project meanwhile. A program that replaces its
-    session by a new one then calls `save_layouts` on the old one first.
+    session by a new one calls `hand_over_layouts` before it closes the old one: that saves them, or moves them
+    into the memory of the new session if they cannot be saved.
 * The options are the decisions that are neither facts nor about the device: `No_Default_Entry`
   (`-no-default-entry`, saved as `no_default_entry`) and `No_Guesses` (`-no-guess`, `no_guess`). The
   overrides are saved as `pc3`, `rampz`, `eind` and `no_isa_check` (`avr.override_names`).
@@ -751,7 +752,23 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 | `/api/export` | the whole document, the same bytes as from `-json=FILE` |
 
 * **Every JSON answer of `respond`** starts with `holodec_export` and, except for `/api/export`, `state`: the number of the
-  session it comes from (`App.state`). A page must not mix answers with different ones.
+  session it comes from (`App.state`). A page must not mix answers with different ones. The first one is the time of
+  the start in microseconds, so that a page which stayed open sees that the program was started again.
+* **A changed project is loaded again** by `web.refresh` (`src/web/reload.odin`), which the server calls before
+  `respond`. It acts only on a GET of `/api/state` that `respond` will answer: a refused request or a HEAD never
+  starts anything, and `respond` itself only reads. It asks `session.state_changed`, opens a new session with the
+  same options and flags as at the start (`web.open_session`, for both), and only if that has results does it
+  replace the old one and raise `state`. No entry points and facts that contradict each other are no reason to
+  refuse it. Positions of blocks that were only in memory go along (`hand_over_layouts`).
+  * **Otherwise the old session stays,** and `reload_error` says why: what `open` says, or that the project is
+    gone. It has the path as the user gave it, not only the name. It is null again once
+    the project is as it was or could be loaded. While another program is using the project nothing changes, and
+    the page asks again.
+  * **A failed reload is not repeated with every request:** only if the size or time of the project or of the
+    binary's own file is another one, or 10 s after it has failed (50 times as long as the attempt took, if that is
+    more, but at most 2 minutes). Only while a file is locked is it tried each time, for 0.1 s at most.
+  * Not noticed: a new version of the binary's own file, and an old JSON file. Restart for these.
+  * An `App` without `input` (filled by hand, as in tests) never loads anything.
 * **Checks,** before anything else: the target starts with `/`; exactly one `Host`, which is `127.0.0.1:PORT` or
   `localhost:PORT` with the port that is really used; no `Origin` or exactly one with such a host; no
   `Sec-Fetch-Site` or exactly one that is `same-origin` or `none`. Otherwise the answer is 403. They keep out other
@@ -775,7 +792,8 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 `destroy`. The program is `holodec-web/main.odin`; `tools/web/smoke.py` runs it in CI.
 
 * **One thread:** `listen`, `serve` and `destroy` are called on the thread of the session, and requests are
-  answered there one after the other. Only `shutdown` may come from elsewhere, also from a signal handler.
+  answered there one after the other. A changed project is loaded there, too, so others wait for that long.
+  Only `shutdown` may come from elsewhere, also from a signal handler.
 * **Always 127.0.0.1,** there is no option for another address. `listen` puts the port that the system really
   gave into `App.port`; before that every request is refused.
 * **All values of a header** go to the checks, not only the first one. Without the memory for all of them, or

@@ -52,7 +52,8 @@ build/holodec-web.exe fw.hex                     # or a project: fw.hex.holodec
 
 It prints the address to open, usually http://127.0.0.1:8017/, and runs until Ctrl-C. If port 8017 is taken
 it picks a free one; `-port=N` picks one yourself. The options about the device, the entries and the facts
-are those of `holodec`. It changes no file: corrections are saved with `holodec`.
+are those of `holodec`. It changes no file: corrections are saved with `holodec`, also while it runs, as it loads
+a project again that has changed. After a new build of the firmware itself start it again.
 
 It can be reached only from the same computer, and refuses requests that come from other websites. **Other
 users and programs on this computer can open it, too,** and see the firmware as long as it runs.

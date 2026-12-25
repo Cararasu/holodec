@@ -133,6 +133,7 @@ Session :: struct {
 	// Positions of blocks that are in no project yet, as the text of a layout.json; nil if there are none.
 	// See set_function_layout.
 	layout:       []u8,
+	layout_note:  string,          // why they could not be saved there when a save or hand_over_layouts tried; "" without any
 	binary_sha256: Maybe([32]u8),  // of binary_data, once it was needed
 	lock_wait:    time.Duration,   // may be changed at any time
 	// In effect: what open was given together with what the project had. save writes these three.
@@ -221,6 +222,7 @@ close :: proc(s: ^Session) {
 	delete(s.state_note)
 	project.seen_destroy(&s.seen)
 	delete(s.layout)
+	delete(s.layout_note)
 	delete(s.device)
 	delete(s.device_note)
 	free(s)
@@ -334,7 +336,7 @@ update :: proc(s: ^Session) -> functions.Update_Error {
 // Every other save clears state_note.
 //
 // Positions of blocks that this session keeps in memory (see set_function_layout) go into the project right
-// after that. If only this fails, the save has still worked: state_note says so, and they stay in memory.
+// after that. If only this fails, the save has still worked: layout_note says so, and they stay in memory.
 //
 // It does not look at the results. A program that wants to refuse decisions that leave no entry
 // checks that itself, after update.
@@ -362,9 +364,7 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 	}
 	if layout_err := save_layouts(s); layout_err.kind != .None {
 		defer error_destroy(&layout_err)
-		note := s.state_note
-		s.state_note = note == "" ? strings.clone(layout_err.text) : fmt.aprintf("%s; %s", note, layout_err.text)
-		delete(note)
+		set_layout_note(s, layout_err.text)
 	}
 	return {}
 }
@@ -401,6 +401,12 @@ state_changed :: proc(s: ^Session) -> State_Check {
 }
 
 // --- private ----------------------------------------------------------------------------
+
+@(private)
+set_layout_note :: proc(s: ^Session, text: string) {
+	delete(s.layout_note)
+	s.layout_note = text == "" ? "" : strings.clone(text)
+}
 
 // One try of state_changed. `denied`: .Unreadable, but for a reason that a file has on Windows while it is
 // being deleted or replaced: there is no permission to open it, or it is neither a file nor a folder, as

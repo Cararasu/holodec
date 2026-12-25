@@ -1,7 +1,11 @@
 // Package web is the website. respond answers its requests, as plain data in and out: no socket, no
 // thread, no printing. serve.odin is the server around it, which fills a Request and sends what respond gives:
 //
-//	app := web.App{session = s, state = 1, port = 8017}     // after session.update(s)
+//	app, err := web.open_app({options = {binary_path = "fw.hex"}})
+//	...                                                     // err.kind as from session.open
+//	defer web.close_app(&app)
+//	app.port = 8017
+//	web.refresh(&app, request)                              // may load a changed project, see reload.odin
 //	answer := web.respond(&app, request, request_allocator)
 //	...                                                     // send status, all headers, body
 //
@@ -16,13 +20,20 @@ import "core:strings"
 import "../export"
 import "../session"
 
-// What the requests are answered from. respond only reads it. One thread at a time, like the session.
+// What the requests are answered from. respond only reads it, refresh may change all but the port. One thread
+// at a time, like the session. Without `input` it can also be filled by hand: then nothing is ever loaded
+// again, and the session stays the caller's.
 App :: struct {
 	session:      ^session.Session, // after an update
-	// Goes up when `session` is replaced by another one, so that a page never mixes two of them.
+	// Another one for each session, so that a page never mixes two of them: it goes up when `session` is
+	// replaced, and starts with the time, as a page can stay open while the program is started again.
 	state:        int,
 	port:         int,              // the one that is really listened on; the checks compare with it
-	reload_error: string,           // why a changed project could not be loaded, "" if nothing is wrong
+	// Why the session is not what the project has now, "" if nothing is wrong. With `input` it is in the
+	// allocator of the session.
+	reload_error: string,
+	input:        Maybe(Input),     // what `session` was opened with
+	failed:       Maybe(Failed_Load), // the last reload, if it did not work
 }
 
 // All values as they were sent. Of a header that may be there several times, all of them: the checks

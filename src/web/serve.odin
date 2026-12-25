@@ -10,7 +10,8 @@ import http "core:http/server"
 // The website on a real socket. This file is the only one that uses core:http/server: everything it has
 // to do is to turn its requests into ours and to send what respond gives.
 //
-//	server := web.Server{app = {session = s, state = 1}}
+//	server := web.Server{app = app}                         // from web.open_app
+//	defer web.close_app(&server.app)
 //	defer web.destroy(&server)
 //	if err := web.listen(&server, 0); err != nil { ... }    // now server.app.port is known
 //	err := web.serve(&server)                               // until shutdown
@@ -18,7 +19,7 @@ import http "core:http/server"
 // listen, serve and destroy belong on one thread, the one of the session. A Server must not be moved
 // after listen.
 Server :: struct {
-	app:      App, // the caller sets `session` and `state`, listen sets `port`
+	app:      App, // the caller fills it but for `port`, which listen sets
 	backend:  http.Server,
 	handlers: [1]http.Handler,
 }
@@ -67,7 +68,7 @@ shutdown :: proc "contextless" (s: ^Server) -> bool {
 	return http.shutdown_async(&s.backend)
 }
 
-// Also after an error, and if listen was never called. The session stays open.
+// Also after an error, and if listen was never called. The app stays open.
 destroy :: proc(s: ^Server) {
 	if s.backend.allocator.procedure == nil do return
 	http.server_destroy(&s.backend)
@@ -101,13 +102,15 @@ handle :: proc(data: rawptr, ctx: ^http.Ctx) {
 		return
 	}
 	// No path takes a body so far. One that was sent is not read, and the connection ends after the answer.
-	answer := respond(&s.app, {
+	request := Request{
 		method      = http.method_string(ctx.req.line.method),
 		target      = ctx.req.line.target,
 		hosts       = hosts,
 		origins     = origins,
 		fetch_sites = sites,
-	}, allocator)
+	}
+	refresh(&s.app, request)
+	answer := respond(&s.app, request, allocator)
 
 	ctx.res.status = http.Status(answer.status)
 	for h in answer.headers[:] {

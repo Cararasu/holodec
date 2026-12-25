@@ -429,14 +429,15 @@ layout_that_fails_after_the_save :: proc(t: ^testing.T) {
 	put_member(t, PROJECT, "layout.json", "damaged")
 	add_entry(t, s, 0x24)
 	no_error(t, session.save(s, overwrite = true))
-	testing.expect_value(t, s.state_note, PROJECT + ": layout.json: damaged in line 1: not the expected JSON" + NOT_SAVED)
+	testing.expect_value(t, s.layout_note, PROJECT + ": layout.json: damaged in line 1: not the expected JSON" + NOT_SAVED)
+	testing.expect_value(t, s.state_note, "") // which is in the export
 	testing.expect_value(t, s.revision, 2)
 	expect_layout(t, s, 0x20, {{0x20, 1, 1}}) // still in memory
 	text, _ := member(t, PROJECT, "layout.json")
 	testing.expect_value(t, text, "damaged")
 	put_member(t, PROJECT, "layout.json", `{"holodec_layout": 1, "functions": []}`)
 	no_error(t, session.save(s)) // nothing new but the positions
-	testing.expect(t, s.state_note == "" && s.layout == nil && s.revision == 2)
+	testing.expect(t, s.layout_note == "" && s.layout == nil && s.revision == 2)
 	expect_layout(t, s, 0x20, {{0x20, 1, 1}})
 }
 
