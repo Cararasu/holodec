@@ -1,5 +1,6 @@
 package tests
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "../src/arch"
@@ -231,6 +232,7 @@ project_rejects_bad_files :: proc(t: ^testing.T) {
 		{"duplicate section", `{"holodec_project": 1, "facts": [], "facts": []}`, .Duplicate_Field, .Document, 0, "facts", .None},
 		{"duplicate key deeper", `{"holodec_project": 1, "facts": [{"kind": "Jump_Targets", "subject": "code", "addr": "0x10", "targets": [{"a": 1, "a": 2}], "complete": true}]}`, .Duplicate_Field, .Document, 0, "", .None},
 		{"leading zero", `{"holodec_project": 1, "facts": [{"kind": "Stack_Delta", "subject": "call_site", "addr": "0x100", "delta": 01}]}`, .Not_Json, .Document, 0, "", .None},
+		{"names without commas", `{"holodec_project": 1, "a": 1, "a": "b": "c": 2}`, .Not_Json, .Document, 0, "", .None},
 		{"NUL after the document", "{\"holodec_project\": 1}\x00{", .Not_Json, .Document, 0, "", .None},
 		{"delta above i64", `{"holodec_project": 1, "facts": [` + GOOD + `, {"kind": "Stack_Delta", "subject": "call_site", "addr": "0x100", "delta": 18446744073709551614}]}`, .Bad_Number, .Facts, 1, "delta", .None},
 		{"delta below i64", `{"holodec_project": 1, "facts": [{"kind": "Stack_Delta", "subject": "call_site", "addr": "0x100", "delta": -9223372036854775809}]}`, .Bad_Number, .Facts, 0, "delta", .None},
@@ -302,6 +304,113 @@ project_rejects_bad_files :: proc(t: ^testing.T) {
 		facts.write_project_error(&sb, err)
 		testing.expectf(t, strings.builder_len(sb) > 0, "%s: empty message", c.name)
 		strings.builder_destroy(&sb)
+	}
+}
+
+// `first`, then `part` until there are `size` bytes, then `last`. The caller owns it.
+@(private = "file")
+repeated :: proc(first, part, last: string, size: int) -> string {
+	b := strings.builder_make()
+	strings.write_string(&b, first)
+	for strings.builder_len(b) < size do strings.write_string(&b, part)
+	strings.write_string(&b, last)
+	return strings.to_string(b)
+}
+
+// A valid document with exactly `n` values, most of them targets of one jump.
+@(private = "file")
+doc_with_values :: proc(n: int) -> string {
+	b := strings.builder_make()
+	strings.write_string(&b, `{"holodec_project":1,"facts":[{"kind":"Jump_Targets","subject":"code","addr":"0x10","complete":true,"targets":["1"`)
+	for _ in 0 ..< n - 10 do strings.write_string(&b, `,"1"`)
+	strings.write_string(&b, `]}]}`)
+	return strings.to_string(b)
+}
+
+@(private = "file")
+load_kind :: proc(doc: string) -> facts.Project_Error_Kind {
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	return facts.project_from_json(&fs, transmute([]byte)doc, avr.architecture()).kind
+}
+
+// Small values take many times their size in memory, so their number is limited before parsing.
+@(test)
+project_refuses_too_many_values :: proc(t: ^testing.T) {
+	MB :: 1 << 20
+	START :: `{"holodec_project":1,"facts":[`
+	names := strings.builder_make()
+	defer strings.builder_destroy(&names)
+	strings.write_string(&names, `{"holodec_project":1`)
+	for i in 0 ..< facts.PROJECT_VALUES_MAX do fmt.sbprintf(&names, `,"%d":0`, i)
+	strings.write_string(&names, "}")
+	docs := [?]string{
+		repeated(START, `{"a":[0]},`, `0]}`, 2 * MB),
+		repeated(START, `{"a":0},`, `0]}`, 2 * MB),
+		repeated(START, `[0],`, `0]}`, 2 * MB),
+		// A valid entry, too: the shape does not matter. (That it is the same fact is found later.)
+		repeated(START, `{"kind":"No_Return","subject":"function","addr":"0x10","no_return":true},`, `0]}`, 5 * MB),
+		repeated("", "[", "", MB), // no JSON, but the count comes first
+	}
+	defer for doc in docs do delete(doc)
+	for doc, i in docs do testing.expectf(t, load_kind(doc) == .Too_Many_Values, "document %d: %v", i, load_kind(doc))
+	testing.expect_value(t, load_kind(strings.to_string(names)), facts.Project_Error_Kind.Too_Many_Values)
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	facts.write_project_error(&sb, {kind = .Too_Many_Values})
+	testing.expect_value(t, strings.to_string(sb), "too many values (at most 262144)")
+}
+
+@(test)
+project_values_at_the_limit :: proc(t: ^testing.T) {
+	at_limit, above := doc_with_values(facts.PROJECT_VALUES_MAX), doc_with_values(facts.PROJECT_VALUES_MAX + 1)
+	defer delete(at_limit)
+	defer delete(above)
+	testing.expect(t, !facts.too_many_values(transmute([]byte)at_limit))
+	testing.expect(t, facts.too_many_values(transmute([]byte)above))
+	testing.expect_value(t, load_kind(at_limit), facts.Project_Error_Kind.None)
+	testing.expect_value(t, load_kind(above), facts.Project_Error_Kind.Too_Many_Values)
+	testing.expect(t, !facts.too_many_values(nil))
+
+	// Inside of strings nothing counts, also after an escaped quote or backslash. What follows does.
+	Case :: struct { note: string, more: bool }
+	for c in ([?]Case{{`,[{`, false}, {`\",[{\"`, false}, {`\\`, false}, {`\\",0,"`, true}}) {
+		doc := strings.concatenate({at_limit[:len(at_limit) - 3], `,"note":"`, c.note, `"}]}`})
+		defer delete(doc)
+		// The note itself is one value, so one target less.
+		less, _ := strings.replace(doc, `,"1"`, "", 1)
+		defer delete(less)
+		testing.expectf(t, facts.too_many_values(transmute([]byte)less) == c.more, "note %s", c.note)
+		testing.expectf(t, load_kind(less) == (c.more ? .Too_Many_Values : .None), "note %s: %v", c.note, load_kind(less))
+	}
+}
+
+// What is written can be read again: one value more is an error of the writer.
+@(test)
+project_to_json_refuses_too_many_values :: proc(t: ^testing.T) {
+	// The fact has 9 values without its targets, as in doc_with_values, and an empty list counts as two.
+	FIT :: facts.PROJECT_VALUES_MAX - 9 - 4
+	addrs := make([]u64, FIT + 1)
+	defer delete(addrs)
+	for &addr, i in addrs do addr = u64(i)
+	for n in ([?]int{FIT, FIT + 1}) {
+		fs: facts.Store
+		facts.store_init(&fs)
+		defer facts.store_destroy(&fs)
+		user_ok(t, &fs, .Jump_Targets, facts.code(0x10), facts.Targets{addrs = addrs[:n], complete = true})
+		data, err := facts.project_to_json(&fs, avr.architecture())
+		defer delete(data)
+		if n == FIT {
+			testing.expect_value(t, err.kind, facts.Project_Error_Kind.None)
+			back := reload(t, data)
+			defer facts.store_destroy(&back)
+			expect_same_project(t, &fs, &back)
+		} else {
+			testing.expect_value(t, err.kind, facts.Project_Error_Kind.Too_Many_Values)
+			testing.expect(t, data == nil)
+		}
 	}
 }
 

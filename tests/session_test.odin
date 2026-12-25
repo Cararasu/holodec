@@ -2170,6 +2170,80 @@ session_export_import_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(EXPORT), "a failed export left a file")
 }
 
+// More decisions than a project may have: nothing is written, and such a project still opens without them.
+@(test)
+session_too_many_values :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_too_many_values.holodec"
+	EXPORT :: "build/session_too_many_values.json"
+	TEXT :: "too many values (at most 262144)"
+	remove_files(PROJECT, EXPORT)
+	defer remove_files(PROJECT, EXPORT)
+	s := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	addrs := make([]u64, facts.PROJECT_VALUES_MAX)
+	defer delete(addrs)
+	for &addr, i in addrs do addr = u64(i)
+	key := facts.make_key(.Jump_Targets, facts.code(0x10))
+	testing.expect_value(t, session.set_fact(s, key, facts.Targets{addrs = addrs, complete = true}), facts.Error.None)
+	expect_error(t, session.save(s), .State, PROJECT + ": " + TEXT)
+	expect_error(t, session.export_decisions(s, EXPORT), .Export, EXPORT + ": " + TEXT)
+	testing.expect(t, !os.exists(PROJECT) && !os.exists(EXPORT), "something was written")
+	data, err := session.decisions_to_json(s)
+	testing.expect(t, data == nil)
+	testing.expect_value(t, err.project.kind, facts.Project_Error_Kind.Too_Many_Values)
+	expect_error(t, err, .Export, "the decisions: " + TEXT)
+
+	many := strings.repeat("[", facts.PROJECT_VALUES_MAX)
+	defer delete(many)
+	expect_error(t, session.import_decisions(s, transmute([]u8)many), .Import, "the decisions: " + TEXT)
+	c := fibrec_project()
+	c.decisions = transmute([]u8)many
+	make_project(t, PROJECT, c)
+	open_fails(t, {binary_path = PROJECT}, .State, PROJECT + ": decisions.json: " + TEXT)
+	mended := open_ok(t, {binary_path = PROJECT, forget = {{kind = .All}}})
+	if mended == nil do return
+	defer session.close(mended)
+	no_error(t, session.save(mended))
+	expect_saved(t, PROJECT, "", {}, {})
+}
+
+// Nor more bytes than a project or an import may have. Their own limits are tested in
+// session_import_of_a_bad_file_changes_nothing and container_limits. Each \x01 is six bytes of JSON, so there is less work than with a plain note.
+@(test)
+session_decisions_too_large :: proc(t: ^testing.T) {
+	EXPORT :: "build/session_decisions_too_large.json"
+	remove_files(EXPORT)
+	defer remove_files(EXPORT)
+	s := open_ok(t, {binary = FIBREC_ELF})
+	if s == nil do return
+	defer session.close(s)
+
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY, "x"), facts.Error.None)
+	small, small_err := session.decisions_to_json(s)
+	no_error(t, small_err)
+	defer delete(small)
+	room := project.DECISIONS_MAX - len(small) + 1
+	head := strings.repeat("x", room % 6 + 1)
+	defer delete(head)
+	tail := strings.repeat("\x01", room / 6)
+	defer delete(tail)
+	note := strings.concatenate({head, tail}) // one byte too many
+	defer delete(note)
+
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY, note[1:]), facts.Error.None)
+	data, json_err := session.decisions_to_json(s)
+	defer delete(data)
+	no_error(t, json_err)
+	testing.expect_value(t, len(data), project.DECISIONS_MAX)
+
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY, note), facts.Error.None)
+	err := session.export_decisions(s, EXPORT)
+	testing.expect_value(t, err.container.kind, project.Error_Kind.Too_Large)
+	expect_error(t, err, .Export, EXPORT + ": too large (more than 16777216 bytes)")
+	testing.expect(t, !os.exists(EXPORT), "a refused export left a file")
+}
+
 // The file is closed: on Windows package project does not open a file that is open for writing.
 @(test)
 session_export_closes_the_file :: proc(t: ^testing.T) {

@@ -36,6 +36,7 @@
 //   error that names the entry, never a silent default.
 // - The document must be valid UTF-8; saving refuses a name or note that is not, rather than
 //   write a file that cannot be loaded.
+// - A document has at most PROJECT_VALUES_MAX values; loading and saving refuse more.
 // - Output is sorted by key, so saving the same store twice gives identical bytes.
 package facts
 
@@ -61,6 +62,7 @@ Project_Error_Kind :: enum u8 {
 	Encode_Failed,    // the JSON writer failed, or a name or note is not valid UTF-8
 	Not_Json,         // not valid JSON (also: a malformed number or string escape, nesting
 	                  // deeper than PROJECT_DEPTH_MAX), or text after the document
+	Too_Many_Values,  // more than PROJECT_VALUES_MAX, in a document or in one to be written
 	Duplicate_Field,  // one name twice in one JSON object
 	Not_A_Project,    // the document is not a JSON object
 	Bad_Version,      // holodec_project missing, not an i64 or not PROJECT_VERSION
@@ -91,6 +93,10 @@ PROJECT_NAME_MAX :: 32
 // Nesting levels a document may have (arrays and objects). The format needs 4; the parser
 // recurses once per level, so a deeper document is refused before it is parsed.
 PROJECT_DEPTH_MAX :: 16
+
+// JSON values a document may have, counting objects and arrays, too. In memory a value can take more
+// than 100 times its size in the file, so a limit in bytes alone would have to be very low.
+PROJECT_VALUES_MAX :: 1 << 18
 
 // Errors are plain values that own no memory. `field` is a static string (never points into
 // the document); "" for an unknown field or when no field is concerned. The name of an
@@ -145,7 +151,7 @@ Project_File :: struct {
 
 // The user facts (including disabled ones), suppressions and disabled sources of `fs` as a
 // JSON document ending in a newline. `a` names registers and memory spaces. The bytes belong
-// to the caller.
+// to the caller. What project_from_json would refuse is an error here, too.
 project_to_json :: proc(fs: ^Store, a: ^arch.Architecture, allocator := context.allocator) -> (data: []byte, err: Project_Error) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
@@ -191,8 +197,31 @@ project_to_json :: proc(fs: ^Store, a: ^arch.Architecture, allocator := context.
 		strings.builder_destroy(&b)
 		return nil, {kind = .Encode_Failed}
 	}
+	if too_many_values(b.buf[:]) {
+		strings.builder_destroy(&b)
+		return nil, {kind = .Too_Many_Values}
+	}
 	strings.write_byte(&b, '\n')
 	return b.buf[:], {}
+}
+
+// Whether `data` has more than PROJECT_VALUES_MAX values. Needs no parser and no memory: every value
+// but the first comes after one of , [ { outside of a string. An empty array or object counts as two.
+// Only for JSON is the count right; of anything else the parser never sees more than was counted here.
+too_many_values :: proc(data: []byte) -> bool {
+	n := 1
+	in_string := false
+	for i := 0; i < len(data); i += 1 {
+		switch data[i] {
+		case '"':
+			in_string = !in_string
+		case '\\':
+			if in_string do i += 1
+		case ',', '[', '{':
+			if !in_string do n += 1
+		}
+	}
+	return n > PROJECT_VALUES_MAX
 }
 
 // Adds the facts of a project document to `fs`: each fact becomes a user fact (replacing the
@@ -323,6 +352,7 @@ write_project_error :: proc(sb: ^strings.Builder, e: Project_Error) {
 	case .Read_Failed:      label = "cannot read file"
 	case .Encode_Failed:    label = "cannot encode JSON"
 	case .Not_Json:         label = "not valid JSON"
+	case .Too_Many_Values:  label = "too many values"
 	case .Duplicate_Field:  label = "field given twice"
 	case .Not_A_Project:    label = "not a holodec project (expected a JSON object)"
 	case .Bad_Version:      label = "unsupported holodec_project version (expected 1)"
@@ -341,6 +371,7 @@ write_project_error :: proc(sb: ^strings.Builder, e: Project_Error) {
 	case .Bad_Fact:         label = "rejected by the fact store"
 	}
 	strings.write_string(sb, label)
+	if e.kind == .Too_Many_Values do fmt.sbprintf(sb, " (at most %d)", PROJECT_VALUES_MAX)
 	if e.kind == .Unknown_Field {
 		name := e.name_buf
 		fmt.sbprintf(sb, " %q", string(name[:e.name_len]))
@@ -434,6 +465,8 @@ parse_document :: proc(data: []byte, allocator: mem.Allocator) -> (v: json.Value
 	// On a syntax error the parser frees what it has built through context.allocator, so that
 	// must be the allocator it builds with.
 	context.allocator = allocator
+	// Before anything that allocates.
+	if too_many_values(data) do return nil, false, {kind = .Too_Many_Values}
 	// JSON text is UTF-8. Older parsers (dev-2026-03) assert on an invalid byte in a string
 	// instead of returning an error, so check before parsing.
 	if !utf8.valid_string(string(data)) do return nil, false, {kind = .Not_Json}
@@ -468,7 +501,8 @@ Scan :: struct {
 
 // A token pass before the parser. It refuses what the parser would crash on or accept
 // silently: nesting deeper than PROJECT_DEPTH_MAX, tokenizer errors (the parser reads "01"
-// as 1) and bad string escapes (see valid_string_token). It also finds what the parser
+// as 1) and bad string escapes (see valid_string_token), and also names that do not follow a
+// comma or brace, which too_many_values has not counted. It also finds what the parser
 // handles badly and reports it with its section, entry index and field, like the checks
 // that follow: integers that do not fit in i64 (strconv.parse_i64 wraps them), empty keys
 // (the parser drops them) and duplicate keys (the parser does not say where). Duplicate
@@ -486,6 +520,7 @@ scan_document :: proc(data: []byte, allocator: mem.Allocator) -> (scan: Scan) {
 	top_keys := make(map[string]struct{}, allocator)
 	entry_keys := make(map[string]struct{}, allocator)
 	prev: json.Token
+	before_prev := json.Token_Kind.Invalid
 	first := true
 	version_next := false // the next token is the value of the first "holodec_project"
 
@@ -527,6 +562,7 @@ scan_document :: proc(data: []byte, allocator: mem.Allocator) -> (scan: Scan) {
 		case .Comma:
 		case .Colon:
 			// The token before a colon is a key.
+			if before_prev != .Comma && before_prev != .Open_Brace do return
 			if depth == 1 || depth == 3 {
 				name := key_name(prev, allocator)
 				// The parser drops an empty key with its value, which would hide it from the
@@ -572,6 +608,7 @@ scan_document :: proc(data: []byte, allocator: mem.Allocator) -> (scan: Scan) {
 				if !fits_i64(tok.text) do found(&scan, here(.Bad_Number, depth, index, top_key, entry_key))
 			}
 		}
+		before_prev = prev.kind
 		prev = tok
 	}
 	scan.valid = true

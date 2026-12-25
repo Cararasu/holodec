@@ -295,7 +295,10 @@ read as hex or decimal as on the command line, so other JSON tools cannot round 
 is sorted by key: saving twice gives the same bytes. Loading is strict: an unknown name or
 field, a missing field, a duplicate key, an integer out of range or a bad escape is an
 error, naming the entry where there is one, and the store stays unchanged,
-because a silent default would quietly change the analysis. Package `session` reads and writes the files.
+because a silent default would quietly change the analysis. More than 262144 values
+(`PROJECT_VALUES_MAX`, about 50000 facts) are refused before parsing, as small values take more than 100
+times their size in memory; saving and exporting refuse them, too. An empty `[]` or `{}` counts as two.
+`-forget=all` still opens such a project. Package `session` reads and writes the files.
 
 **Command line.** `session.open` fills the store with the project file, then the entry seeds
 (`session.add_seeds`; `-no-default-entry` leaves out `.Default_Entry`); `src/main.odin` then
@@ -591,10 +594,11 @@ save_err := session.save(s)  // to fw.hex.holodec
   `check_export` finds such errors before a save that comes with an export.
   `import_decisions` and `import_file` (`-import=`) replace all of them by those of a document, an old
   project file, or a project with the same binary (another one is `.Binary_Changed`; JSON does not say
-  what it was made for). More than 16 MiB of JSON are refused. Device, overrides and options stay. Everything is checked first; then the decisions go into a new fact store with
-  the seeds, as in a long session (below), so the results are empty until `update`. Only `save` writes them to
-  the project. The command line checks the export before the save and exports last, so not at all if there
-  are no entry points or the save fails.
+  what it was made for). More than 16 MiB of JSON are refused, by an export, too. Device, overrides and
+  options stay. Everything is checked first; then the decisions go into a new fact store with the seeds, as
+  in a long session (below), so the results are empty until `update`. Only `save` writes them to the project.
+  The command line checks the export before the save and exports last, so not at all if there are no entry
+  points or the save fails.
 * Facts are changed with `set_fact`, `remove_fact`, `set_fact_enabled`, `set_source_enabled` and
   `apply_flag` (a parsed command-line flag). They name a fact by key and source: ids last only
   until the next change or update. The packages below may read a session, never change it.
@@ -672,8 +676,8 @@ write_err := export.write(&sb, part)                      // a part, or a struct
   back or replaced stays there as `retracted`, until the session is opened again or `update` starts a new
   fact store (see "Long sessions" above). The exception "two guesses for one
   entry" (see "Functions") is the same as in the listing.
-* Call `session.update` first. `converged` is false, with a warning, after `.Not_Converged`. "No entry
-  points" is only a warning here. The structs of a document or a part hold texts of the session and many
+* Call `session.update` first; after its error `.Fact` there is nothing to export. `converged` is false, with a
+  warning, after `.Not_Converged`. "No entry points" is only a warning here. The structs of a document or a part hold texts of the session and many
   small allocations: give them an arena, and write them before the session changes. The written JSON is
   independent of the session.
 

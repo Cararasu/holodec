@@ -549,10 +549,10 @@ Steps 1 to 5 are done, and of step 6 the session library (2.3). Next is 2.4.
 - **One damaged file loses everything:** binary and decisions are in one zip. A save never writes over
   a damaged one; the backup is a copy of the project, or `-export` for facts, suppressions and disabled
   sources (not for device and options).
-- **Hostile decisions:** a `decisions.json` made for it, near its limit of 16 MiB, takes up to
-  about 180 times its size in memory (~2.9 GB, 3 s) before it is refused, and such a project can be as
-  small as 60 KB. A server that opens projects of strangers needs its own limits for memory and time, or
-  a lower one here.
+- **Hostile decisions:** a `decisions.json` may have at most 262144 values, checked before it is parsed.
+  One made for it still takes up to about 250 MB and one to two seconds (half a second optimized), and
+  such a project can be very small. A server that opens projects of strangers needs its own limits for
+  memory and time.
 - **Converted line ends:** git with `core.autocrlf` changes the bytes of a `.hex`, so the same firmware
   is refused as another build. The project opens without the file, and `-replace-binary` helps, too. If
   that becomes a nuisance, compare the loaded segments as well.

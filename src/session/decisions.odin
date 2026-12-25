@@ -1,6 +1,7 @@
 package session
 
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:strings"
@@ -120,16 +121,13 @@ forget_address :: proc(s: ^Session, addr: u64) -> bool {
 }
 
 // The user facts, suppressions and disabled sources in effect as JSON: byte for byte the
-// decisions.json that save would write now. The device and the options are not in it. The caller owns
-// `data`.
+// decisions.json that save would write now. The device and the options are not in it. What save would
+// refuse as too much is an error here, too. The caller owns `data`.
 decisions_to_json :: proc(s: ^Session, allocator := context.allocator) -> (data: []u8, err: Error) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
 	context = enter(s.allocator, &scratch)
-	json_err: facts.Project_Error
-	data, json_err = facts.project_to_json(&s.fs, s.fe.arch, allocator)
-	if json_err.kind != .None do return nil, state_error("the decisions", json_err, kind = .Export)
-	return data, {}
+	return make_json(s, "the decisions", allocator)
 }
 
 // The error that export_decisions would give for `path` now, as far as that can be known without making
@@ -171,8 +169,8 @@ export_decisions :: proc(s: ^Session, path: string) -> Error {
 	defer virtual.arena_destroy(&scratch)
 	context = enter(s.allocator, &scratch)
 	if err := check_export(s, path); err.kind != .None do return err
-	data, json_err := facts.project_to_json(&s.fs, s.fe.arch, context.temp_allocator)
-	if json_err.kind != .None do return state_error(path, json_err, kind = .Export)
+	data, json_err := make_json(s, path, context.temp_allocator)
+	if json_err.kind != .None do return json_err
 
 	full := project.full_path(path)
 	f, os_err := os.open(full, {.Write, .Create, .Excl}, os.Permissions_Read_All + {.Write_User})
@@ -203,6 +201,22 @@ import_decisions :: proc(s: ^Session, data: []u8, name := "the decisions") -> Er
 }
 
 // --- private ----------------------------------------------------------------------------
+
+// For decisions_to_json and export_decisions: never more than import_decisions takes. `name` is for the
+// error text. Call it with the context of enter.
+@(private = "file")
+make_json :: proc(s: ^Session, name: string, allocator: mem.Allocator) -> (data: []u8, err: Error) {
+	json_err: facts.Project_Error
+	data, json_err = facts.project_to_json(&s.fs, s.fe.arch, allocator)
+	if json_err.kind != .None do return nil, state_error(name, json_err, kind = .Export)
+	if len(data) > project.DECISIONS_MAX {
+		delete(data, allocator)
+		err = container_error(name, {kind = .Too_Large, limit = project.DECISIONS_MAX})
+		err.kind = .Export
+		return nil, err
+	}
+	return data, {}
+}
 
 // Whether a path from full_path has a colon that is not the one of a drive, as in C:\a or \\?\C:\a: on
 // Windows that names an alternate data stream of a file or folder.

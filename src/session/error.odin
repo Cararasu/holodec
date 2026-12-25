@@ -25,7 +25,7 @@ Error_Kind :: enum u8 {
 	No_State_File,  // a state file is needed, but no name for one is known
 	Not_Saved,      // open: the state file has nothing of what is to be forgotten
 	Import,         // import: the file cannot be read or is invalid; see container, project
-	Export,         // export: the file exists or cannot be written, see os_err; or see project
+	Export,         // export: the file exists or cannot be written, see os_err; or see container, project
 	Fact,           // open: a bug in holodec, the store refused an entry of the file; see fact
 }
 
@@ -36,7 +36,7 @@ Error :: struct {
 	text:      string, // one line for the user, without a newline at the end
 	os_err:    os.Error,            // Binary_Unread, Export
 	load:      loader.Load_Error,   // Binary_Invalid
-	container: project.Error,       // State_Changed, _Locked; Binary_Unread: this one or os_err; State, Import: or `project`
+	container: project.Error,       // State_Changed, _Locked; Binary_Unread: this one or os_err; State, Import, Export: or `project`
 	project:   facts.Project_Error, // State, Import: the decisions, or an old JSON file; Export; has an os_err of its own
 	fact:      facts.Error,         // Fact
 	allocator: mem.Allocator,       // of text: the one given to open
