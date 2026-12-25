@@ -12,6 +12,7 @@ import "../src/avr"
 import "../src/facts"
 import "../src/functions"
 import "../src/loader"
+import "../src/project"
 import "../src/session"
 
 @(private = "file")
@@ -380,6 +381,65 @@ session_print_summary_lines :: proc(t: ^testing.T) {
 		FIRST :: "; 1 blocks, 1 function entries, 1 instructions lifted\n"
 		want := strings.concatenate({FIRST, c.want, "\n"}, context.temp_allocator)
 		testing.expectf(t, strings.has_prefix(text, want), "case %d: got\n%swant first\n%s", i, text, want)
+	}
+}
+
+// The device line and the project line show what only the project says, and tell it from what was given.
+@(test)
+session_print_saved_options :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_print_saved_options.holodec"
+	defer os.remove(PROJECT)
+	hex := transmute([]u8)string(RET_HEX)
+	elf := make_elf({0x9508}, {})
+	Case :: struct {
+		binary:    []u8,
+		device:    string, // these three in the project
+		overrides: []string,
+		options:   []string,
+		o:         session.Open_Options,
+		line:      string, // about the device, "" for none
+		project:   string, // behind the number of facts
+	}
+	cases := [?]Case{
+		{hex, "", {}, {}, {}, "", ""},
+		{hex, "", {}, {}, {overrides = {pc3 = true}}, "", ""},
+		{hex, "atmega2560", {}, {}, {}, "; device atmega2560 (avr6, from project file)", ""},
+		{hex, "atmega328p", {"pc3", "no_isa_check"}, {}, {}, "; device atmega328p (avr5, from project file; overrides -pc3 -no-isa-check)", ""},
+		// What is in both counts as saved.
+		{hex, "atmega328p", {"eind"}, {}, {overrides = {pc3 = true, eind = true}},
+			"; device atmega328p (avr5, from project file; overrides -eind; overrides from command line -pc3)", ""},
+		{hex, "atmega328p", {}, {}, {overrides = {pc3 = true}}, "; device atmega328p (avr5, from project file; overrides from command line -pc3)", ""},
+		{hex, "", {"pc3"}, {}, {}, "; device unknown (no device data, from project file; overrides -pc3)", ""},
+		{hex, "", {"pc3"}, {}, {overrides = {rampz = true}},
+			"; device unknown (no device data, from project file; overrides -pc3; overrides from command line -rampz)", ""},
+		{elf, "", {"pc3"}, {}, {}, "; device avr5 (avr5, from ELF; overrides from project file -pc3)", ""},
+		{elf, "", {"pc3"}, {}, {overrides = {eind = true}}, "; device avr5 (avr5, from ELF; overrides -eind; overrides from project file -pc3)", ""},
+		{hex, "atmega2560", {"pc3"}, {}, {device = "atmega328p"}, "; device atmega328p (avr5, from -device)", ""},
+		{hex, "atmega2560", {"pc3"}, {}, {device = "atmega328p", overrides = {eind = true}}, "; device atmega328p (avr5, from -device; overrides -eind)", ""},
+
+		{elf, "", {}, {"no_guess", "no_default_entry"}, {}, "; device avr5 (avr5, from ELF)", ", no default entry, no guesses"},
+		// Only the saved ones: the others are on the command line.
+		{hex, "", {}, {"no_guess"}, {}, "", ", no guesses"},
+		{elf, "", {}, {"no_guess"}, {options = {.No_Default_Entry, .No_Guesses}}, "; device avr5 (avr5, from ELF)", ", no guesses"},
+		{elf, "", {}, {}, {options = {.No_Default_Entry}}, "; device avr5 (avr5, from ELF)", ""},
+	}
+	for &c, i in cases {
+		make_project(t, PROJECT, project.Contents{
+			binary_name = "a", binary = c.binary, decisions = transmute([]u8)string(`{"holodec_project": 1, "facts": []}`),
+			device = c.device, overrides = c.overrides, options = c.options,
+		})
+		c.o.state_path = PROJECT
+		s := open_updated(t, c.o)
+		if s == nil do return
+		defer session.close(s)
+		device_line, project_line: string
+		for line in strings.split_lines(listing(s), context.temp_allocator) {
+			if strings.has_prefix(line, "; device ") do device_line = line
+			if strings.has_prefix(line, "; project: ") do project_line = line
+		}
+		testing.expectf(t, device_line == c.line, "case %d: got\n%s\nwant\n%s", i, device_line, c.line)
+		want := fmt.tprintf("; project: %s (0 user facts%s)", PROJECT, c.project)
+		testing.expectf(t, project_line == want, "case %d: got\n%s\nwant\n%s", i, project_line, want)
 	}
 }
 

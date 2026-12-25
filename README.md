@@ -50,6 +50,10 @@ build/holodec.exe fw.hex                         # reads it
 build/holodec.exe fw.hex.holodec                 # the same, without fw.hex
 ```
 
+It also keeps `-device`, `-pc3`, `-rampz`, `-eind`, `-no-isa-check`, `-no-default-entry` and `-no-guess`
+for the next run. Giving `-device` again, even the same one, replaces the saved device and drops the
+saved `-pc3`, `-rampz`, `-eind` and `-no-isa-check`.
+
 It is a zip file with the binary in it, so **whoever gets the project gets the firmware**. Saved facts
 are addresses, so another build of the binary is refused; `-replace-binary` uses it anyway, and with
 `-save` puts it in the place of the old one. The older `<file>.holodec.json` is still read. The first

@@ -1,5 +1,6 @@
 package tests
 
+import "core:reflect"
 import "core:strings"
 import "core:testing"
 import "../src/avr"
@@ -151,5 +152,52 @@ device_wins_over_unknown_elf_core :: proc(t: ^testing.T) {
 		testing.expectf(t, ok, "-device rejected with e_flags 0x%X", c.flags)
 		testing.expectf(t, cfg.profile.name == "atmega328p" && cfg.check_isa, "e_flags 0x%X gave %s, check %v", c.flags, cfg.profile.name, cfg.check_isa)
 		testing.expectf(t, strings.contains(note, c.label) && strings.contains(note, "atmega328p"), "e_flags 0x%X: note %q", c.flags, note)
+	}
+}
+
+@(test)
+resolve_note_names_the_source :: proc(t: ^testing.T) {
+	FROM :: "project file device"
+	_, note, ok := avr.resolve_config("atmega2560", u32(0x85), {}, FROM)
+	testing.expect(t, ok, "rejected")
+	testing.expect_value(t, note, "project file device atmega2560 (avr6) overrides the ELF core avr5")
+	_, note, ok = avr.resolve_config("atmega328p", u32(7), {}, FROM)
+	testing.expect(t, ok, "rejected")
+	testing.expect_value(t, note, "project file device atmega328p (avr5) overrides the ELF e_flags 0x7 (unknown architecture 7)")
+	_, note, ok = avr.resolve_config("atmega328p", u32(100), {}, FROM)
+	testing.expect(t, !ok, "accepted")
+	testing.expect_value(t, note, "avrtiny (reduced core) is not supported; project file device does not change the code in the file")
+
+	// Without a source it is the command line.
+	_, note, _ = avr.resolve_config("atmega2560", u32(0x85), {})
+	testing.expect_value(t, note, "-device atmega2560 (avr6) overrides the ELF core avr5")
+	_, note, _ = avr.resolve_config("atmega328p", u32(100), {})
+	testing.expect_value(t, note, "avrtiny (reduced core) is not supported; -device does not change the code in the file")
+}
+
+@(test)
+override_names_are_complete :: proc(t: ^testing.T) {
+	// The names are in saved files, so they are written out here once more.
+	want := [?]struct { name, flag: string, o: avr.Overrides }{
+		{"pc3", "-pc3", {pc3 = true}},
+		{"rampz", "-rampz", {rampz = true}},
+		{"eind", "-eind", {eind = true}},
+		{"no_isa_check", "-no-isa-check", {no_isa_check = true}},
+	}
+	testing.expect_value(t, len(want), reflect.struct_field_count(avr.Overrides))
+	testing.expect_value(t, len(want), avr.OVERRIDE_COUNT)
+	all: avr.Overrides
+	for w, i in want {
+		testing.expect_value(t, avr.override_names[i], avr.Override_Name{w.name, w.flag})
+		o, ok := avr.override_from_name(w.name)
+		testing.expectf(t, ok && o == w.o, "%s is %v", w.name, o)
+		for on, j in avr.overrides_set(w.o) do testing.expectf(t, on == (i == j), "%s: number %d is %v", w.name, j, on)
+		all = avr.overrides_union(all, o)
+		testing.expect_value(t, avr.overrides_union(all, o), all)
+	}
+	testing.expect_value(t, all, avr.Overrides{pc3 = true, rampz = true, eind = true, no_isa_check = true})
+	for name in ([?]string{"", "-pc3", "PC3", "no-isa-check"}) {
+		_, ok := avr.override_from_name(name)
+		testing.expectf(t, !ok, "%q is accepted", name)
 	}
 }

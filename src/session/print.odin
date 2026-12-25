@@ -17,7 +17,8 @@ import "../loader"
 
 // The listing: summary lines that start with ';', then every block after an empty line, with the
 // function it starts, its instructions and where it goes. With `show_ir` the lifted operations
-// follow each instruction. The "; project:" line says what open read, also after a save.
+// follow each instruction. The "; project:" line and the sources in the "; device" line say what open
+// read, also after a save.
 write_listing :: proc(sb: ^strings.Builder, s: ^Session, show_ir := false) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
@@ -36,7 +37,11 @@ write_listing :: proc(sb: ^strings.Builder, s: ^Session, show_ir := false) {
 		fmt.sbprintfln(sb, "; could not lift 0x%04x: %s", addr, blocks.instr(&s.code, s.code.by_addr[addr]).text)
 	}
 	if s.state_from != "" {
-		fmt.sbprintfln(sb, "; project: %s (%d user fact%s)", s.state_from, s.state_facts, s.state_facts == 1 ? "" : "s")
+		fmt.sbprintf(sb, "; project: %s (%d user fact%s", s.state_from, s.state_facts, s.state_facts == 1 ? "" : "s")
+		for row, o in option_names {
+			if o in s.state_options do fmt.sbprintf(sb, ", %s", row.text)
+		}
+		strings.write_string(sb, ")\n")
 	}
 	if s.bin.format == .Elf do write_elf_lines(sb, &s.bin)
 	if len(s.bin.symbols) > 0 {
@@ -110,24 +115,31 @@ write_facts :: proc(sb: ^strings.Builder, s: ^Session) {
 	}
 }
 
-// "; device NAME (CORE, from -device; overrides -pc3 ...)". Nothing without device data, so that
-// the listing of a plain HEX file does not talk about devices.
+// "; device NAME (CORE, from SOURCE; overrides -pc3 ...)", where SOURCE is -device, project file or
+// ELF. Overrides that come from elsewhere follow in a list of their own that says so: what only the
+// project says must be visible. Nothing if there is no device data and the project has no overrides,
+// so that the listing of a plain HEX file does not talk about devices.
 @(private = "file")
 write_device_line :: proc(sb: ^strings.Builder, s: ^Session) {
 	core := s.cfg.profile.core
-	if s.device == "" && core == .Unknown do return
-	fmt.sbprintf(sb, "; device %s (%s, from %s", s.cfg.profile.name, avr.core_name(core), s.device != "" ? "-device" : "ELF")
-	sep := "; overrides"
-	switches := [?]struct {set: bool, name: string}{
-		{s.overrides.pc3, "-pc3"},
-		{s.overrides.rampz, "-rampz"},
-		{s.overrides.eind, "-eind"},
-		{s.overrides.no_isa_check, "-no-isa-check"},
-	}
-	for sw in switches {
-		if !sw.set do continue
-		fmt.sbprintf(sb, "%s %s", sep, sw.name)
-		sep = ""
+	saved := avr.overrides_set(s.state_overrides)
+	any_saved := s.state_overrides != {}
+	if core == .Unknown && !any_saved do return
+
+	from_project := s.state_device || core == .Unknown
+	source := from_project ? "project file" : s.device != "" ? "-device" : "ELF"
+	core_text := core == .Unknown ? s.cfg.profile.source : avr.core_name(core)
+	fmt.sbprintf(sb, "; device %s (%s, from %s", s.cfg.profile.name, core_text, source)
+
+	// First the overrides from the same place, or from the command line beside an ELF.
+	for listed_saved in ([2]bool{from_project, !from_project}) {
+		sep := "; overrides"
+		if listed_saved != from_project do sep = listed_saved ? "; overrides from project file" : "; overrides from command line"
+		for on, i in avr.overrides_set(s.overrides) {
+			if !on || saved[i] != listed_saved do continue
+			fmt.sbprintf(sb, "%s %s", sep, avr.override_names[i].flag)
+			sep = ""
+		}
 	}
 	strings.write_string(sb, ")\n")
 }

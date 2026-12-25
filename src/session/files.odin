@@ -47,7 +47,8 @@ take :: proc(from: ^$T) -> T {
 }
 
 // Finds and reads the project and the binary, compares them, and puts the decisions into the still
-// empty fact store. Sets all binary_ and state_ fields of `s`, revision and seen.
+// empty fact store. Sets all binary_ and state_ fields of `s`, revision and seen, and adds the saved
+// device, overrides and options to the given ones.
 @(private)
 load_files :: proc(s: ^Session, o: Open_Options) -> Error {
 	binary, state: File
@@ -124,12 +125,7 @@ load_files :: proc(s: ^Session, o: Open_Options) -> Error {
 	case .Project:
 		if state.err.kind != .None do return container_error(s.state_from, state.err)
 		c := &state.contents
-		// This version neither uses these nor writes them, so going on would ignore them, and a save
-		// would drop them.
-		if c.device != "" || len(c.overrides) > 0 || len(c.options) > 0 {
-			return make_error(.State, "%s: %s: has a device, overrides or options, which this version of holodec cannot use; a newer one can",
-				s.state_from, project.MANIFEST_PATH)
-		}
+		if err := add_saved_options(s, c); err.kind != .None do return err
 		if err := facts.project_from_json(&s.fs, c.decisions, avr.architecture()); err.kind != .None {
 			return state_error(s.state_from, err, project.DECISIONS_PATH)
 		}

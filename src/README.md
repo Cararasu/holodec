@@ -87,7 +87,8 @@ prints the options (see below).
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-returns=ADDR`, `-no-heuristic`,
 `-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`, `-replace-binary`. User facts are read
 from the project `<file>.holodec` if it exists and written there (or to `-project=FILE`) only with
-`-save`. The input can be a project itself, see "Session library".
+`-save`, together with the device, its overrides, `-no-default-entry` and `-no-guess`. The input can
+be a project itself, see "Session library".
 `-device` takes a device (`atmega328p`) or a generic core (`avr5`), case-insensitive; an unknown
 name exits 2 and lists the known ones.
 The inputs are checked in the order project file, input file, device, and only the first error is
@@ -96,7 +97,11 @@ one with `-project`), `-replace-binary` without a binary, an unknown device, an 
 core that is not supported (avrtiny, where no other argument helps) and no entry points, and 1 for
 any other error.
 `-pc3`, `-rampz` and `-eind` override the chosen profile. When a device is known, the second
-output line says which one: `; device atmega328p (avr5, from -device)`, plus any overrides.
+output line says which one: `; device atmega328p (avr5, from -device)`, plus any overrides. Instead
+of `-device` it can say `ELF` or `project file`. Overrides from another place than the device are
+listed on their own: `; device avr5 (avr5, from ELF; overrides -eind; overrides from project file
+-pc3)`. If only overrides are saved, the line is there without a device, too:
+`; device unknown (no device data, from project file; overrides -pc3)`.
 
 ## AVR device profiles
 
@@ -113,10 +118,11 @@ come from:
   a peripheral access into a register access. Exceptions, because code built for the core
   uses them: SPH on avr2/avr25, RAMPZ on avr31.
 
-The profile is chosen by `avr.resolve_config`: `-device` wins over the ELF `e_flags` core,
-and with neither there is no device data (`UNKNOWN_PROFILE`, the classic layout). An avrtiny
-ELF is fatal, even with `-device`; an unknown `e_flags` number warns and falls back to no
-device data. `main` passes the `e_flags` for ELF input only; a HEX file gives no core.
+The profile is chosen by `avr.resolve_config`: `-device`, or else the device saved in the project,
+wins over the ELF `e_flags` core, and with neither there is no device data (`UNKNOWN_PROFILE`, the
+classic layout). An avrtiny ELF is fatal, even with a device; an unknown `e_flags` number warns and
+falls back to no device data. `session.open` passes the `e_flags` for ELF input only; a HEX file gives
+no core.
 
 From the profile come:
 
@@ -303,15 +309,16 @@ entries guessed from tail calls alike, and `-no-proven` the `Proven` source: no 
 never returning unless the user says so. Entries are still guessed then, but code after calls that
 never return is reached, which can change a guess. `-no-guess` hides only the entries guessed from
 tail calls. It is no source but an option of the session
-(`session.Option.No_Guesses`), so like `-no-default-entry` and the device it is not saved: a run
-that reads the project file has to be given it again.
+(`session.Option.No_Guesses`) like `-no-default-entry`; both are saved in the project, too.
 `-facts` prints every key with its winner and the other facts, except those that an analysis
 added and took back itself (`facts.is_discarded`);
 `-project=FILE` names the project file (it must exist unless `-save` is given with a binary); `-save`
 writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
 is worse than retyping a flag. A saved disabled source (`-no-heuristic`, `-no-proven`) is undone only
-by editing `decisions.json` in the project or deleting the project, and so is a saved fact; the opposite flag (`-entry` for `-noentry`,
-`-returns` for `-noreturn`) can only replace it.
+by editing `decisions.json` in the project or deleting the project, and so is a saved fact; the
+opposite flag (`-entry` for `-noentry`, `-returns` for `-noreturn`) can only replace it. The device,
+the overrides and the options are in `project.json`; `-device` replaces the saved device and
+overrides, anything else about them is undone there.
 
 ## Functions
 
@@ -543,23 +550,29 @@ save_err := session.save(s)  // to fw.hex.holodec
   decisions are used, and the first save writes P. While both exist only P counts. `state_note` says
   both, for the user. All this only if P ends in `.holodec`: `fw.json` may have nothing to do with
   `fw`. Saving to an old file that was named by `state_path` is the error `.State_Old`.
-* A project that has a device, overrides or options is refused for now (`.State`): they can be neither
-  used nor saved yet, and must not get lost.
+* **Device, overrides and options** (`src/session/options.odin`) of the project are used together with
+  what `open` is given. A given device replaces the saved one and the saved overrides, as these correct
+  that one profile. Given overrides without a device are added to the saved ones, and given options
+  always. `Session.device`, `overrides` and `options` are what is in effect, and `save` writes them;
+  `state_device`, `state_overrides` and `state_options` are the part that came from the project, for the
+  listing. The core of an ELF is a result and is not saved. A saved name that this version does not know
+  is a `.State` error that names the file, except for a device or override that a given device replaces.
+  `.Device` is only about a given device, or an ELF for avrtiny.
 * Facts are changed with `set_fact`, `remove_fact`, `set_fact_enabled`, `set_source_enabled` and
   `apply_flag` (a parsed command-line flag). They name a fact by key and source: ids last only
   until the next change or update. The packages below may read a session, never change it.
 * Errors are values: `kind` for decisions, `text` for the user, plus the error of the layer below.
   "No entry points" is no error here; the caller decides what to do about it (the command line
   refuses the run before it saves).
-* `save` writes binary and decisions to the project, whatever the results look like. Device, overrides
-  and options are not saved. If somebody else has changed the file since this session read or saved it,
-  the error is `.State_Changed` and nothing is written; the session can go on, and the next save
-  compares again. `overwrite` saves anyway, also if the file is gone (not offered by the command line,
-  which says to run the command again). While another program uses the file, `open` and `save` wait for
-  up to `lock_wait` (1 s), then the error is `.State_Locked`. On Windows a file that may not be read
-  also takes that long to be reported.
-* `Open_Options.options` holds the decisions that are no facts, for as long as the session is open:
-  `No_Default_Entry` (`-no-default-entry`) and `No_Guesses` (`-no-guess`).
+* `save` writes binary and decisions to the project, whatever the results look like. If somebody else
+  has changed the file since this session read or saved it, the error is `.State_Changed` and nothing
+  is written; the session can go on, and the next save compares again. `overwrite` saves anyway, also
+  if the file is gone (not offered by the command line, which says to run the command again). While
+  another program uses the file, `open` and `save` wait for up to `lock_wait` (1 s), then the error is
+  `.State_Locked`. On Windows a file that may not be read also takes that long to be reported.
+* The options are the decisions that are neither facts nor about the device: `No_Default_Entry`
+  (`-no-default-entry`, saved as `no_default_entry`) and `No_Guesses` (`-no-guess`, `no_guess`). The
+  overrides are saved as `pc3`, `rampz`, `eind` and `no_isa_check` (`avr.override_names`).
 * `write_listing` and `write_facts` append what the command line prints (the listing, and `-facts` with
   its empty line in front) to a `strings.Builder` of the caller. Call `update` first, also after a
   change of the facts: they print the results as they are.
@@ -595,7 +608,7 @@ Package `session` decides which file that is.
 | anything else | not ours: ignored, and kept by a save with its comment and packing |
 
 * **Layers.** Decisions are bytes to this package, device, overrides and options are strings. Which
-  names are valid is checked above it.
+  names are valid is checked above it, in `src/session/options.odin`.
 * **Strict.** Our three members must be there exactly once, as unencrypted regular files, and the
   binary must match its hash. The manifest is plain JSON without unknown or double fields, a number is
   written as an integer that fits, and only `device`, `overrides` and `options` may be missing. The

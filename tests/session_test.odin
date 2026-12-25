@@ -391,7 +391,7 @@ session_open_options :: proc(t: ^testing.T) {
 		slice.fill(transmute([]u8)device, 'x')
 		testing.expect_value(t, s.binary_path, "firmware.elf")
 		testing.expect_value(t, s.state_path, "") // no file is looked for by the name of an upload
-		testing.expect_value(t, s.device, "ATmega328P")
+		testing.expect_value(t, s.device, "atmega328p") // its own name
 		testing.expect_value(t, s.overrides, avr.Overrides{pc3 = true})
 		testing.expect_value(t, s.device_note, "-device atmega328p (avr5) overrides the ELF core avr2")
 		testing.expect_value(t, s.cfg.profile.name, "atmega328p")
@@ -1043,6 +1043,7 @@ session_project_opens_without_the_binary :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.revision, 1)
 		testing.expect_value(t, s.state_note, "") // nothing was moved
 		testing.expect_value(t, s.state_from, "") // what open has read
+		expect_saved(t, PROJECT, "", {}, {}) // the ELF names a core, but that is no decision
 	}
 	testing.expect_value(t, os.remove(BIN), nil)
 	for o in ([?]session.Open_Options{{binary_path = PROJECT}, {state_path = PROJECT, state_must_exist = true}}) {
@@ -1578,22 +1579,240 @@ session_error_texts_for_projects :: proc(t: ^testing.T) {
 		session.close(s)
 	}
 
-	NEWER :: ": project.json: has a device, overrides or options, which this version of holodec cannot use; a newer one can"
 	bad := [?]struct { change: proc(c: ^project.Contents), kind: session.Error_Kind, text: string }{
 		{proc(c: ^project.Contents) { c.decisions = transmute([]u8)string(`{"holodec_project": 1, "facts": [{"kind": "Nope"}]}`) },
 			.State, B + ": decisions.json: facts[0]: unknown fact kind (field kind)"},
 		{proc(c: ^project.Contents) { c.binary = MEDIA_RAW; c.binary_name = "media" },
 			.Binary_Invalid, B + ": binary/media: unknown format (neither Intel HEX nor ELF)"},
-		// Not dropped and not ignored, until they can be used.
-		{proc(c: ^project.Contents) { c.device = "atmega8" }, .State, B + NEWER},
-		{proc(c: ^project.Contents) { c.overrides = strings.split("pc3", ",", context.temp_allocator) }, .State, B + NEWER},
-		{proc(c: ^project.Contents) { c.options = strings.split("no_guess", ",", context.temp_allocator) }, .State, B + NEWER},
 	}
 	for b in bad {
 		c := fibrec_project()
 		b.change(&c)
 		make_project(t, B, c)
 		open_fails(t, {binary_path = B}, b.kind, b.text)
+	}
+}
+
+// --- device, overrides and options in the project ------------------------------------------
+
+@(private = "file")
+project_with :: proc(device: string, overrides, options: []string) -> project.Contents {
+	c := fibrec_project()
+	c.binary, c.binary_name = INETSEC, "inetsec.hex"
+	c.device, c.overrides, c.options = device, overrides, options
+	return c
+}
+
+// What the project at `path` has.
+@(private = "file")
+expect_saved :: proc(t: ^testing.T, path, device: string, overrides, options: []string, loc := #caller_location) {
+	c, seen, err := project.read(path, context.temp_allocator)
+	defer project.seen_destroy(&seen, context.temp_allocator)
+	testing.expect_value(t, err.kind, project.Error_Kind.None, loc = loc)
+	testing.expect_value(t, c.device, device, loc = loc)
+	testing.expectf(t, slice.equal(c.overrides, overrides), "overrides %v, want %v", c.overrides, overrides, loc = loc)
+	testing.expectf(t, slice.equal(c.options, options), "options %v, want %v", c.options, options, loc = loc)
+}
+
+@(test)
+session_device_comes_from_the_project :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_device.holodec"
+	os.remove(PROJECT)
+	defer os.remove(PROJECT)
+	plain := open_ok(t, {binary = INETSEC})
+	s := open_ok(t, {binary = INETSEC, state_path = PROJECT, device = "ATmega2560", overrides = {no_isa_check = true}})
+	defer session.close(plain)
+	defer session.close(s)
+	if plain == nil || s == nil do return
+	update_ok(t, plain)
+	update_ok(t, s)
+	testing.expect(t, winners_text(s) != winners_text(plain), "the device changes nothing, so this tests little")
+	no_error(t, session.save(s))
+	expect_saved(t, PROJECT, "atmega2560", {"no_isa_check"}, {})
+
+	again := open_ok(t, {state_path = PROJECT})
+	if again == nil do return
+	defer session.close(again)
+	testing.expect_value(t, again.device, "atmega2560")
+	testing.expect(t, again.state_device && !s.state_device, "wrong source of the device")
+	testing.expect(t, again.cfg == s.cfg, "another configuration")
+	update_ok(t, again)
+	expect_same_text(t, results_text(again), results_text(s), "results")
+	expect_same_text(t, facts_text(again), facts_text(s), "facts") // also the vector entries
+	no_error(t, session.save(again))
+	testing.expect_value(t, again.revision, 1) // nothing has changed
+}
+
+// The saved overrides correct the saved device, so they go with it. A save writes what is in effect,
+// also over what somebody else has saved meanwhile, if it is told to.
+@(test)
+session_device_flag_replaces_saved_device_and_overrides :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_device_flag.holodec"
+	defer os.remove(PROJECT)
+	make_project(t, PROJECT, project_with("atmega2560", {"pc3", "rampz"}, {"no_guess"}))
+	s := open_ok(t, {state_path = PROJECT, device = "atmega328p", overrides = {eind = true}})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.device, "atmega328p")
+	testing.expect(t, !s.state_device, "the device is not from the project")
+	testing.expect_value(t, s.overrides, avr.Overrides{eind = true})
+	testing.expect_value(t, s.state_overrides, avr.Overrides{})
+	testing.expect_value(t, s.options, session.Options{.No_Guesses})
+	testing.expect_value(t, s.cfg.profile.pc_bytes, 2)
+
+	make_project(t, PROJECT, project_with("atmega8", {"pc3"}, {"no_default_entry"}))
+	err := session.save(s)
+	testing.expect_value(t, err.kind, session.Error_Kind.State_Changed)
+	session.error_destroy(&err)
+	expect_saved(t, PROJECT, "atmega8", {"pc3"}, {"no_default_entry"})
+	no_error(t, session.save(s, overwrite = true))
+	expect_saved(t, PROJECT, "atmega328p", {"eind"}, {"no_guess"})
+}
+
+@(test)
+session_override_flags_add_to_saved_ones :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_overrides.holodec"
+	defer os.remove(PROJECT)
+	// With and without a device in the project.
+	for device in ([?]string{"", "atmega328p"}) {
+		make_project(t, PROJECT, project_with(device, {"rampz", "eind"}, {}))
+		before := file_text(t, PROJECT)
+		s := open_ok(t, {state_path = PROJECT, overrides = {pc3 = true, eind = true}})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.device, device)
+		testing.expect_value(t, s.overrides, avr.Overrides{pc3 = true, rampz = true, eind = true})
+		testing.expect_value(t, s.state_overrides, avr.Overrides{rampz = true, eind = true})
+		testing.expect_value(t, s.cfg.profile.pc_bytes, 3)
+		testing.expect(t, avr.has_rampz(s.cfg.profile) && avr.has_eind(s.cfg.profile), "RAMPZ or EIND is missing")
+		update_ok(t, s)
+		testing.expect(t, file_text(t, PROJECT) == before, "only save may write")
+		if device == "" do continue
+		no_error(t, session.save(s))
+		expect_saved(t, PROJECT, device, {"pc3", "rampz", "eind"}, {})
+	}
+}
+
+@(test)
+session_options_survive_reopening :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_options.holodec"
+	os.remove(PROJECT)
+	defer os.remove(PROJECT)
+	BOTH :: session.Options{.No_Default_Entry, .No_Guesses}
+	has_reset :: proc(s: ^session.Session) -> bool {
+		for f in s.fs.facts do if f.note == "reset vector" do return true
+		return false
+	}
+	binary := transmute([]u8)string(MEDIA_UNIT_FW)
+	{
+		s := open_ok(t, {binary = binary, state_path = PROJECT, options = BOTH})
+		if s == nil do return
+		defer session.close(s)
+		update_ok(t, s)
+		no_error(t, session.save(s))
+		expect_saved(t, PROJECT, "", {}, {"no_default_entry", "no_guess"})
+
+		again := open_ok(t, {state_path = PROJECT})
+		if again == nil do return
+		defer session.close(again)
+		testing.expect_value(t, again.options, BOTH)
+		update_ok(t, again)
+		expect_same_text(t, results_text(again), results_text(s), "results")
+		expect_same_text(t, facts_text(again), facts_text(s), "facts")
+		// They hold for a new fact store as well.
+		if !force_rebuild(t, again) do return
+		expect_same_text(t, results_text(again), results_text(s), "results after a rebuild")
+		testing.expect(t, again.analysis.no_guesses && !has_reset(again), "an option is lost")
+	}
+	// Given ones are added, and each of the two works alone.
+	for option in session.Option {
+		make_project(t, PROJECT, project_with("", {}, {session.option_names[option].name}))
+		alone := open_ok(t, {state_path = PROJECT})
+		both := open_ok(t, {state_path = PROJECT, options = BOTH - {option}})
+		defer session.close(alone)
+		defer session.close(both)
+		if alone == nil || both == nil do return
+		testing.expect_value(t, alone.options, session.Options{option})
+		testing.expect_value(t, alone.analysis.no_guesses, option == .No_Guesses)
+		testing.expect_value(t, has_reset(alone), option != .No_Default_Entry)
+		testing.expect_value(t, both.options, BOTH)
+		testing.expect_value(t, both.state_options, session.Options{option})
+		testing.expect(t, both.analysis.no_guesses && !has_reset(both), "an option has no effect")
+	}
+}
+
+@(test)
+session_unknown_saved_names_are_state_errors :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_unknown_names.holodec"
+	defer os.remove(PROJECT)
+	cases := [?]struct { c: project.Contents, field, text: string }{
+		{project_with("nope", {}, {}), "device", `unknown device "nope"; known devices: atmega8, atmega16, atmega328p, atmega32u4, atmega128, ` +
+			`atmega2560, attiny85; generic cores: avr1, avr2, avr25, avr3, avr31, avr35, avr4, avr5, avr51, avr6, xmega2, xmega3, xmega4, ` +
+			`xmega5, xmega6, xmega7`},
+		{project_with("atmega8", {"pc3", "PC3"}, {}), "overrides", `unknown override "PC3"; known overrides: pc3, rampz, eind, no_isa_check`},
+		{project_with("", {}, {"no_guess", "-no-guess"}), "options", `unknown option "-no-guess"; known options: no_default_entry, no_guess`},
+	}
+	for c in cases {
+		make_project(t, PROJECT, c.c)
+		s, err := session.open({state_path = PROJECT})
+		testing.expect(t, s == nil, "it opens")
+		session.close(s)
+		testing.expect_value(t, err.container.kind, project.Error_Kind.Bad_Value)
+		testing.expect_value(t, err.container.field, c.field)
+		expect_error(t, err, .State, strings.concatenate({PROJECT + ": project.json: ", c.text}, context.temp_allocator))
+
+		// What a given device replaces does not matter.
+		if c.field == "options" {
+			s, err = session.open({state_path = PROJECT, device = "avr5"})
+			testing.expect_value(t, err.kind, session.Error_Kind.State)
+			session.error_destroy(&err)
+		} else {
+			s = open_ok(t, {state_path = PROJECT, device = "avr5"})
+		}
+		session.close(s)
+	}
+	// This one is about the command line.
+	_, err := session.open({state_path = PROJECT, device = "nope"})
+	testing.expect_value(t, err.kind, session.Error_Kind.State) // the options are still bad, and come first
+	session.error_destroy(&err)
+	make_project(t, PROJECT, project_with("nope", {}, {}))
+	_, err = session.open({state_path = PROJECT, device = "nope2"})
+	testing.expect_value(t, err.kind, session.Error_Kind.Device)
+	testing.expectf(t, strings.has_prefix(err.text, `unknown device "nope2"; `), "%s", err.text)
+	session.error_destroy(&err)
+}
+
+// The saved device also wins over the core of another binary, and the note says where it is from. An
+// ELF for avrtiny is refused because of its code, whatever the project says.
+@(test)
+session_saved_device_and_another_core :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_other_core.holodec"
+	defer os.remove(PROJECT)
+	make_project(t, PROJECT, project_with("atmega2560", {}, {}))
+	s := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT, replace_binary = true})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.cfg.profile.name, "atmega2560")
+	testing.expect_value(t, s.device_note, "project file device atmega2560 (avr6) overrides the ELF core avr2")
+
+	avrtiny := slice.clone(FIBREC_ELF, context.temp_allocator)
+	endian.put_u32(avrtiny[36:], .Little, 100) // e_flags
+	open_fails(t, {binary = avrtiny, state_path = PROJECT, replace_binary = true}, .Device,
+		"avrtiny (reduced core) is not supported; project file device does not change the code in the file")
+}
+
+@(test)
+option_names_are_complete :: proc(t: ^testing.T) {
+	want := [session.Option]string{.No_Default_Entry = "no_default_entry", .No_Guesses = "no_guess"}
+	for name, option in want {
+		testing.expect_value(t, session.option_names[option].name, name) // it is in saved files
+		testing.expect(t, session.option_names[option].text != "", "no text for the listing")
+		found, ok := session.option_from_name(name)
+		testing.expect(t, ok && found == option, "not found by its name")
+	}
+	for name in ([?]string{"", "No_Guesses", "no guesses"}) {
+		_, ok := session.option_from_name(name)
+		testing.expectf(t, !ok, "%q is accepted", name)
 	}
 }
 

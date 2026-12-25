@@ -15,9 +15,10 @@ Error_Kind :: enum u8 {
 	Two_Projects,   // open: binary_path is a project file, and state_path names another one
 	Binary_Unread,  // open: see os_err, or container if it is too large (also as bytes) or a folder
 	Binary_Invalid, // open: see load
-	Device,         // open: the device is unknown, or the core of the binary is not supported
+	Device,         // open: the given device is unknown, or the core of the binary is not supported
 	Binary_Changed, // open: the binary is not the one in the project
-	State,          // the state file cannot be read or written, or is invalid; see container, project
+	State,          // the state file cannot be read or written, or is invalid; see container, project.
+	                // Also a saved device, override or option of an unknown name
 	State_Changed,  // save: another program has changed, made or removed the file; nothing was saved
 	State_Locked,   // another program is using the file; a save has done nothing. See container
 	State_Old,      // save: the state file is an old JSON file, which is never written

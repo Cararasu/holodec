@@ -36,14 +36,6 @@ import "../functions"
 import "../loader"
 import "../project"
 
-// Decisions of the user that are no facts. They are not saved yet, see save.
-Option :: enum u8 {
-	No_Default_Entry, // do not assume an entry at 0 when the file gives none
-	No_Guesses,       // do not guess entries from tail calls, see functions.Analysis.no_guesses
-}
-
-Options :: bit_set[Option; u8]
-
 // The default of Session.growth_limit. A program that is analysed once never gets there.
 GROWTH_LIMIT :: 4096
 
@@ -78,9 +70,11 @@ Open_Options :: struct {
 	// Use the given binary although the project has another one, with all saved decisions. The next save
 	// puts it into the project, and the old one is gone.
 	replace_binary:   bool,
-	device:           string, // see avr.resolve_config; "": the core an ELF names, if any
-	overrides:        avr.Overrides,
-	options:          Options,
+	// See avr.resolve_config. "": the device in the project, else the core an ELF names, if any. A device
+	// given here replaces the saved one and also the saved overrides.
+	device:           string,
+	overrides:        avr.Overrides, // added to the saved ones, unless a device is given
+	options:          Options,       // added to the saved ones
 	// How long open and save wait for a program that uses the file; nil: project.WAIT_MAX.
 	lock_wait:        Maybe(time.Duration),
 }
@@ -118,9 +112,14 @@ Session :: struct {
 	revision:     i64,             // of the project as last read or saved, 0 before there is one
 	seen:         project.Seen,    // the same: what a save compares the file with
 	lock_wait:    time.Duration,   // may be changed at any time
-	device:       string,          // these three as given to open, fixed until close
+	// In effect: what open was given together with what the project had. save writes these three.
+	device:       string,          // the profile's own name; "" if neither names one, also if an ELF does
 	overrides:    avr.Overrides,
 	options:      Options,
+	// The part of them that open has taken from the project; the same after a save.
+	state_device:    bool,
+	state_overrides: avr.Overrides, // {} if a device was given
+	state_options:   Options,
 	device_note:  string,          // a warning about the choice of the device, "" if none
 
 	// When update starts a new fact store, see has_outgrown.
@@ -269,14 +268,15 @@ update :: proc(s: ^Session) -> functions.Update_Error {
 	return err
 }
 
-// Writes the project to state_path: the binary, the user facts, the suppressions and the disabled
-// sources. The device, the overrides and the options are not saved yet. If the file has all that
-// already, nothing is written. Whoever gets the file gets the binary as well.
+// Writes the project to state_path: the binary, the user facts, the suppressions, the disabled
+// sources, and the device, the overrides and the options in effect. A core that only an ELF names is
+// a result and is not saved. If the file has all that already, nothing is written. Whoever gets the
+// file gets the binary as well.
 //
 // The file must still be the one that this session has read or saved last (.State_Changed), so nobody
 // loses the changes of others. `overwrite` saves anyway, over any project that can be read; what others
-// have put into it is lost then, except for files in it that are not holodec's. If the file is gone,
-// `overwrite` makes it again.
+// have put into it is lost then, also their device, overrides and options, except for files in it that
+// are not holodec's. If the file is gone, `overwrite` makes it again.
 //
 // On an error the file is unchanged, or as somebody else has made it, and the session can go on: the
 // next save compares again.
@@ -298,6 +298,7 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 
 	first := !s.seen.exists
 	c := project.Contents{revision = s.revision, binary_name = s.binary_name, binary = s.binary_data, decisions = decisions}
+	put_options(s, &c)
 	if write_err := project.write(s.state_path, &c, &s.seen, s.allocator, overwrite, s.lock_wait); write_err.kind != .None {
 		return container_error(s.state_path, write_err, saving = true)
 	}
@@ -349,9 +350,14 @@ open_into :: proc(s: ^Session, o: Open_Options) -> Error {
 	// would convert silently to Maybe(u32), and a zero would warn on every HEX file.)
 	elf_flags: Maybe(u32)
 	if s.bin.format == .Elf do elf_flags = s.bin.elf.flags
-	cfg, note, cfg_ok := avr.resolve_config(s.device, elf_flags, s.overrides)
+	source := s.state_device ? "project file device" : "-device"
+	cfg, note, cfg_ok := avr.resolve_config(s.device, elf_flags, s.overrides, source)
 	if !cfg_ok do return make_error(.Device, "%s", note)
 	s.cfg = cfg
+	if s.device != "" { // it may be written in another case
+		delete(s.device)
+		s.device = strings.clone(cfg.profile.name)
+	}
 	s.device_note = strings.clone(note)
 
 	s.fe = avr.make_frontend(&s.cfg, &s.bin.memory)

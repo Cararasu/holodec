@@ -41,7 +41,7 @@ from the project file):
                   makes ADDR an entry, unless -noentry says otherwise
   -no-heuristic   ignore both kinds of guessed entries: from the vector table and from
                   tail calls
-  -no-guess       ignore only the entries guessed from tail calls (not saved by -save)
+  -no-guess       ignore only the entries guessed from tail calls
   -no-proven      ignore what the analysis has proven, namely that functions never return.
                   More code is reached then, so entries may be guessed differently
   -facts          print every fact with its source and state after the blocks
@@ -49,13 +49,15 @@ from the project file):
                   exists). If FILE ends in .holodec and is missing, but there is an old
                   FILE.json, that one is read. One of them must exist, unless -save makes
                   FILE. Without <file>, FILE must exist, and the image in it is used
-  -save           write the project file: the image, the user facts, suppressions and
-                  disabled sources; nothing is written without it. Whoever gets the project
-                  gets the firmware, too. -no-heuristic and -no-proven are disabled
-                  sources. -no-guess, -no-default-entry, -device and the overrides are not
-                  saved: give them again. To undo a saved decision, edit decisions.json in
-                  the project, a zip file, or delete the project. An old <file>.holodec.json
-                  stays as it is and is not used any more
+  -save           write the project file: the image, the user facts, suppressions, disabled
+                  sources (-no-heuristic, -no-proven), and -device, -no-isa-check, -pc3,
+                  -rampz, -eind, -no-default-entry and -no-guess; nothing is written without
+                  it. Whoever gets the project gets the firmware, too. Later runs use all
+                  that and add their own options, but -device replaces the saved device
+                  together with the saved -no-isa-check, -pc3, -rampz and -eind. To undo
+                  anything else, edit project.json (device and options) or decisions.json
+                  (facts and sources) in the project, a zip file, or delete the project. An
+                  old <file>.holodec.json stays as it is and is not used any more
   -replace-binary  use <file> although the project has another image, with all saved facts
                   (their addresses may be wrong now). With -save it goes into the project
                   and the old image is gone: copy the project first

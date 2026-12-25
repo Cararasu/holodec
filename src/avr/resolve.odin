@@ -3,7 +3,7 @@ package avr
 import "core:fmt"
 import "core:strings"
 
-// Command-line switches applied on top of the chosen profile.
+// Corrections applied on top of the chosen profile. All fields are bools, see override_names.
 Overrides :: struct {
 	pc3:          bool, // 3-byte return addresses
 	rampz:        bool, // add RAMPZ (I/O 0x3B) if the profile lacks it
@@ -11,16 +11,57 @@ Overrides :: struct {
 	no_isa_check: bool, // lift instructions the core lacks
 }
 
-// Picks the profile: `device` (a -device name, "" if none) wins over the core in the ELF
+OVERRIDE_COUNT :: size_of(Overrides)
+
+Override_Name :: struct {
+	name: string, // in project files, so it must stay as it is
+	flag: string, // on the command line
+}
+
+// In the order of the fields of Overrides.
+@(rodata)
+override_names := [OVERRIDE_COUNT]Override_Name{
+	{"pc3",          "-pc3"},
+	{"rampz",        "-rampz"},
+	{"eind",         "-eind"},
+	{"no_isa_check", "-no-isa-check"},
+}
+
+// Which of override_names are set.
+overrides_set :: proc(o: Overrides) -> [OVERRIDE_COUNT]bool {
+	return transmute([OVERRIDE_COUNT]bool)o
+}
+
+// The one override that a project file calls `name`.
+override_from_name :: proc(name: string) -> (o: Overrides, ok: bool) {
+	for row, i in override_names {
+		if row.name != name do continue
+		set: [OVERRIDE_COUNT]bool
+		set[i] = true
+		return transmute(Overrides)set, true
+	}
+	return {}, false
+}
+
+// All that are set in `a` or `b`.
+overrides_union :: proc(a, b: Overrides) -> Overrides {
+	set, more := overrides_set(a), overrides_set(b)
+	for on, i in more do set[i] ||= on
+	return transmute(Overrides)set
+}
+
+// Picks the profile: `device` (the name of a device or core, "" if none) wins over the core in the ELF
 // `elf_flags` (raw e_flags, nil without an ELF), and with neither the config has no device
 // data. Then the overrides apply. The core check is on only when a device or an ELF core
 // is known, unless no_isa_check.
 //
+// `device_source` is what the notes call the place that `device` comes from.
+//
 // `note` is for the user (warnings, or the reason when ok is false) and is allocated with
 // context.temp_allocator; "" when there is nothing to say. ok is false for an unknown
-// device name, for an avrtiny ELF (even with -device), and when the embedded device table
+// device name, for an avrtiny ELF (even with a device), and when the embedded device table
 // failed to parse.
-resolve_config :: proc(device: string, elf_flags: Maybe(u32), o: Overrides) -> (cfg: Config, note: string, ok: bool) {
+resolve_config :: proc(device: string, elf_flags: Maybe(u32), o: Overrides, device_source := "-device") -> (cfg: Config, note: string, ok: bool) {
 	sb := strings.builder_make(context.temp_allocator)
 	cfg = DEFAULT_CONFIG
 
@@ -29,10 +70,10 @@ resolve_config :: proc(device: string, elf_flags: Maybe(u32), o: Overrides) -> (
 		return cfg, strings.clone(table_err, context.temp_allocator), false
 	}
 	// The classic decoder misreads avrtiny code (its 16-bit lds/sts share encodings with
-	// ldd/std), and -device does not change the code in the file.
+	// ldd/std), and a device does not change the code in the file.
 	if have_elf && elf_mach_name(flags) == "avrtiny" {
 		strings.write_string(&sb, "avrtiny (reduced core) is not supported")
-		if device != "" do strings.write_string(&sb, "; -device does not change the code in the file")
+		if device != "" do fmt.sbprintf(&sb, "; %s does not change the code in the file", device_source)
 		return cfg, strings.to_string(sb), false
 	}
 
@@ -52,10 +93,10 @@ resolve_config :: proc(device: string, elf_flags: Maybe(u32), o: Overrides) -> (
 		cfg = config_for(p, true)
 		switch {
 		case elf_known && elf_profile.core != p.core:
-			fmt.sbprintf(&sb, "-device %s (%s) overrides the ELF core %s", p.name, core_name(p.core), core_name(elf_profile.core))
+			fmt.sbprintf(&sb, "%s %s (%s) overrides the ELF core %s", device_source, p.name, core_name(p.core), core_name(elf_profile.core))
 		case have_elf && !elf_known:
 			// xmega1 or a number binutils does not define: the user's device wins.
-			fmt.sbprintf(&sb, "-device %s (%s) overrides the ELF e_flags 0x%X (%s)", p.name, core_name(p.core), flags, elf_mach_label(flags))
+			fmt.sbprintf(&sb, "%s %s (%s) overrides the ELF e_flags 0x%X (%s)", device_source, p.name, core_name(p.core), flags, elf_mach_label(flags))
 		}
 	} else if elf_known {
 		cfg = config_for(elf_profile, true)
