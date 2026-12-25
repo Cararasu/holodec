@@ -40,6 +40,23 @@ build/holodec.exe workingdir/fibrec.hex -ir
 build/holodec.exe workingdir/fibrec.elf -functions
 ```
 
+## Website
+
+`holodec-web` is a second program that shows the results in the browser. The page itself is still a
+placeholder.
+
+```
+odin build holodec-web -out:build/holodec-web.exe -vet -strict-style
+build/holodec-web.exe fw.hex                     # or a project: fw.hex.holodec
+```
+
+It prints the address to open, usually http://127.0.0.1:8017/, and runs until Ctrl-C. If port 8017 is taken
+it picks a free one; `-port=N` picks one yourself. The options about the device, the entries and the facts
+are those of `holodec`. It changes no file: corrections are saved with `holodec`.
+
+It can be reached only from the same computer, and refuses requests that come from other websites. **Other
+users and programs on this computer can open it, too,** and see the firmware as long as it runs.
+
 ## JSON
 
 `-json=FILE` also writes the results as JSON, for other programs: functions, blocks, calls, instructions,
@@ -122,7 +139,7 @@ Device and options are not in the JSON: compare the output of `-decisions` for t
 All the work is done by a library that other Odin programs can use: package `session` in
 [`src/session/`](src/session/) opens a binary or a project, changes facts, updates the results and
 saves. It returns its errors, never prints and never ends the process. `holodec.exe` is a thin program on
-top of it, and the planned website will be another. An example and the rules are in
+top of it, and `holodec-web.exe` is another. An example and the rules are in
 [`src/README.md`](src/README.md#session-library).
 
 ## License

@@ -30,6 +30,7 @@ jobs:
         run: |
           mkdir -p build
           odin build src -out:build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -vet -strict-style
+          odin build holodec-web -out:build/holodec-web${{ runner.os == 'Windows' && '.exe' || '' }} -vet -strict-style
 
       - name: Test
         run: odin test tests -vet -strict-style
@@ -134,6 +135,15 @@ jobs:
           grep -q "from a tail call" build/guess.txt
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/media_unit_fw.hex -no-guess > build/no_guess.txt
           if grep "from a tail call" build/no_guess.txt; then exit 1; fi
+
+      # Each step in the script has its own time limit, this one is for a script that hangs itself.
+      - name: Website smoke run
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf -json=- > build/smoke_web.json
+          PY=$(command -v python3 || command -v python)
+          "$PY" tools/web/smoke.py build/holodec-web${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf build/smoke_web.json
 
   # Roadmap 1.5 budget: lift+discover of media_unit_fw.hex in an -o:speed build stays under
   # 50 ms (fastest of 5 runs). The number also goes to the run's summary page.

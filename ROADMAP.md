@@ -560,6 +560,9 @@ Steps 1 to 5 are done, and of step 6 the session library (2.3). Next is 2.4.
   that a file only declares is analysed: an ELF of 265 bytes with 8 MiB (`p_memsz`) of flash is lifted as
   4 million `nop`s, in 20 s and 1 GB. Accepted, as users open only files of their own choice. A server
   that opens files of strangers needs limits for memory and time.
+- **Other users of the same computer** can open the website while `holodec-web` runs, and so can their
+  programs: the checks keep out only other websites. They see the firmware but can change nothing. The fix would
+  be a secret in the address, which breaks bookmarks. Accepted, as only one user logs in for now.
 - **Converted line ends:** git with `core.autocrlf` changes the bytes of a `.hex`, so the same firmware
   is refused as another build. The project opens without the file, and `-replace-binary` helps, too. If
   that becomes a nuisance, compare the loaded segments as well.

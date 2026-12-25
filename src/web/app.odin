@@ -1,5 +1,5 @@
-// Package web answers the requests of the website, as plain data in and out: no socket, no thread, no
-// printing. A program receives a request, fills a Request, and sends what respond gives:
+// Package web is the website. respond answers its requests, as plain data in and out: no socket, no
+// thread, no printing. serve.odin is the server around it, which fills a Request and sends what respond gives:
 //
 //	app := web.App{session = s, state = 1, port = 8017}     // after session.update(s)
 //	answer := web.respond(&app, request, request_allocator)

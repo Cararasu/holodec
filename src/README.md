@@ -19,12 +19,14 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
     session  the library for programs built on holodec: open, change facts,
              update, save
     export   what a session has found as JSON; only reads a session
-    web      the requests and answers of the website, without a server
+    web      the website: requests and answers as plain data, and the server that
+             carries them
 L2+          signatures, SSA, AST: not written yet
 ```
 
 `src/main.odin` is `holodec.exe`, the command line tool on top of `session`. It parses the
-arguments, prints and picks the exit code. The packages in the folders below it are the library:
+arguments, prints and picks the exit code. `holodec-web/main.odin` is `holodec-web.exe`, the same for the
+website; it is not below `src`, as the packages in the folders there are the library:
 they never print and never end the process (`library_does_not_print_or_exit` in
 `tests/session_test.odin`). The one exception is a failed `assert`, which is a bug in holodec.
 
@@ -32,6 +34,7 @@ they never print and never end the process (`library_does_not_print_or_exit` in
 
 ```
 odin build src -out:build/holodec.exe -vet -strict-style
+odin build holodec-web -out:build/holodec-web.exe -vet -strict-style
 odin test tests -vet -strict-style
 
 build/holodec.exe workingdir/fibrec.hex -ir
@@ -713,9 +716,9 @@ and leaves out the listing; notes go to stderr. Without entry points (exit code 
 
 ## Website
 
-Package `web` answers the requests of the website from a session (`web.App`), in the JSON of the export. It
-knows no sockets: `web.respond` gets a `Request` and gives a `Response`, both plain data, so the tests
-need no server. There is no program that uses it yet.
+Package `web` answers the requests of the website from a session (`web.App`), in the JSON of the export.
+`web.respond` gets a `Request` and gives a `Response`, both plain data, so most tests need no server. Only
+`serve.odin` knows sockets, see "The server" below.
 
 | path | answer |
 |---|---|
@@ -745,6 +748,37 @@ need no server. There is no program that uses it yet.
 * **Text from binaries is hostile.** The server puts it only into JSON. The page may only use `textContent` and
   `createElement` for it; `web_page_has_nothing_forbidden` searches the files for anything else, for scripts inside
   the page, and for addresses of other websites.
+
+### The server
+
+`src/web/serve.odin` is the only file that uses `core:http/server`: `web.listen`, `serve`, `shutdown` and
+`destroy`. The program is `holodec-web/main.odin`; `tools/web/smoke.py` runs it in CI.
+
+* **One thread:** `listen`, `serve` and `destroy` are called on the thread of the session, and requests are
+  answered there one after the other. Only `shutdown` may come from elsewhere, also from a signal handler.
+* **Always 127.0.0.1,** there is no option for another address. `listen` puts the port that the system really
+  gave into `App.port`; before that every request is refused.
+* **All values of a header** go to the checks, not only the first one. Without the memory for all of them, or
+  for all headers of the answer, the connection is closed without an answer.
+* **Not from `respond`,** so without its headers, are the answers that `core:http/server` gives itself, all
+  without a body: 400 for a malformed request, for HTTP/1.1 without `Host` or for two of them, 408, 414 and 431
+  for one that is too slow or too long, 501 and 505 for an unknown method or version, 500 if there is no memory
+  to read it, and 200 for `OPTIONS *`.
+* **Bodies are not read.** After a request with one the connection is closed.
+* **The end:** Ctrl-C (on Linux also SIGTERM and SIGHUP) ends `holodec-web` with code 0 when the requests
+  that have begun are answered. A client that is stuck delays that by `STUCK_LIMIT`, 5 s; one that sends or
+  reads slowly can delay it longer. A second Ctrl-C ends it at once. A shell that starts a program in the
+  background may have it ignore SIGINT.
+* **A long pause loses requests on Linux:** if one answer keeps the thread busy for more than `STUCK_LIMIT`,
+  other connections count as stuck, even if their next request has arrived meanwhile, and are closed. Only
+  extreme files take that long ("Hostile binaries" in the roadmap); loading a project again takes milliseconds.
+* **Port:** 8017, or a free one if that cannot be used. With `-port=N` that is an error (code 1),
+  as it is if the address cannot be printed.
+* **Output:** only the address goes to stdout, in one line, once the server listens. Requests are not
+  logged, as they can have hostile text in them.
+* **Arguments:** `session.parse_open_flag` and `facts.fact_from_flag` take what both programs know. Flags of
+  `holodec` that write or print are refused with a text that says so. Without entry points it starts all the same,
+  and the page can show why.
 
 ## Project container
 
