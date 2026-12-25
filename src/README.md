@@ -87,7 +87,7 @@ prints the options (see below).
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-returns=ADDR`, `-no-heuristic`,
 `-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`, `-replace-binary`, and for saved decisions
-`-decisions`, `-forget=WHAT`, `-import=FILE` and `-export=FILE`. User facts are read
+`-decisions`, `-forget=WHAT`, `-import=FILE` and `-export=FILE`, and `-json=FILE` for the results. User facts are read
 from the project `<file>.holodec` if it exists and written there (or to `-project=FILE`) only with
 `-save`, together with the device, its overrides, `-no-default-entry` and `-no-guess`. The input can
 be a project itself, see "Session library".
@@ -95,7 +95,8 @@ be a project itself, see "Session library".
 name exits 2 and lists the known ones.
 The inputs are checked in the order project file, input file, device, and only the first error is
 printed. The exit code is 2 for a bad option, no input file given, two input files, `-project=`, `-import=`
-or `-export=` given twice, two projects (one as the input and
+`-export=` or `-json=` given twice, the same file for the last two, `-json=-` with `-functions` or `-facts`,
+two projects (one as the input and
 one with `-project`), `-replace-binary` without a binary, an unknown name in `-forget=`, another option
 beside `-decisions`, an unknown `-device`, an ELF for a
 core that is not supported (avrtiny, where no other argument helps) and no entry points, and 1 for
@@ -304,7 +305,7 @@ times their size in memory; saving and exporting refuse them, too. An empty `[]`
 (`session.add_seeds`; `-no-default-entry` leaves out `.Default_Entry`); `src/main.odin` then
 imports and applies the command-line flags. So saved suppressions apply to the recomputed facts, and
 flags replace saved user facts on the same key. The order is always `-forget`, `-import`, the fact flags,
-`session.update`, which adds the facts of the analysis, `-save`, `-export`, wherever the flags stand on the
+`session.update`, which adds the facts of the analysis, `-save`, `-json`, `-export`, wherever the flags stand on the
 command line.
 `-save` writes only after that has found at least one entry, so a run that exits with "no entry
 points" changes no file. Facts of the analysis are never saved.
@@ -321,7 +322,7 @@ tail calls. It is no source but an option of the session
 `-facts` prints every key with its winner and the other facts, except those that an analysis
 added and took back itself (`facts.is_discarded`);
 `-project=FILE` names the project file (it must exist unless `-save` is given with a binary); `-save`
-writes it. Without `-save` nothing is written but the file of `-export`: writing next to someone's binary
+writes it. Without `-save` nothing is written but the files of `-export` and `-json`: writing next to someone's binary
 by surprise is worse than retyping a flag. `-forget=WHAT` undoes any saved decision, and `-decisions`
 lists them with the `-forget` flag for each, see "Session library"; the opposite flag (`-entry` for
 `-noentry`, `-returns` for `-noreturn`) only replaces a fact.
@@ -591,7 +592,8 @@ save_err := session.save(s)  // to fw.hex.holodec
   would take for the project is also an error: `state_path`, `<binary>.holodec`, or one of these with
   `.json` behind it. So is a name that a save uses (`-temp`, `-journal` or `-lock` behind the project's),
   as the next save would remove the file, and on Windows a stream (`a:b`), as that makes an empty `a`.
-  `check_export` finds such errors before a save that comes with an export.
+  `check_export` finds such errors before a save that comes with an export, and `check_export_name` only those
+  about the name, for other files that a program writes.
   `import_decisions` and `import_file` (`-import=`) replace all of them by those of a document, an old
   project file, or a project with the same binary (another one is `.Binary_Changed`; JSON does not say
   what it was made for). More than 16 MiB of JSON are refused, by an export, too. Device, overrides and
@@ -680,6 +682,16 @@ write_err := export.write(&sb, part)                      // a part, or a struct
   warning, after `.Not_Converged`. "No entry points" is only a warning here. The structs of a document or a part hold texts of the session and many
   small allocations: give them an arena, and write them before the session changes. The written JSON is
   independent of the session.
+
+**In a file.** `export.write_file` (`-json=FILE`) writes the document to a new file `holodec-<number>.tmp` in the
+same folder and renames it, so there is never a part of one, and after an error the old file is as before; a
+killed process can leave the `.tmp` file. The results can be made again, so an existing file is replaced, but only a
+regular file that starts with `{"holodec_export":` and may be written to. Links are not followed. The
+binary and the names that `check_export_name` refuses are errors, too. `check_file` finds all this
+without writing; the command line asks it before `-save`, so a refused name saves nothing. It writes the JSON after the
+save and before `-export`, whose new file would be in the way of a second try. `-json=-` writes the same bytes to stdout
+and leaves out the listing; notes go to stderr. Without entry points (exit code 2) there is no JSON, and
+`.Not_Converged` is only a warning.
 
 ## Project container
 

@@ -37,6 +37,7 @@ jobs:
       - name: Smoke run
         shell: bash
         run: |
+          # One check per line: bash -e ignores a failure before the last && of a line.
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex > build/fibrec.txt
           head -1 build/fibrec.txt
           # The ELF e_flags pick the core when no -device is given.
@@ -45,7 +46,8 @@ jobs:
           # A run refused with "no entry points" must not write the project file.
           status=0
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -no-default-entry -no-heuristic -save -project=build/refused.holodec || status=$?
-          test "$status" = 2 && test ! -e build/refused.holodec
+          test "$status" = 2
+          test ! -e build/refused.holodec
           # A saved project is enough on its own, and gives the same listing.
           cp workingdir/fibrec.hex build/smoke.hex
           rm -f build/smoke.holodec
@@ -62,32 +64,67 @@ jobs:
           sed '1s/^:10/:0F/' workingdir/fibrec.hex > build/smoke.hex
           status=0
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.hex -save -project=build/smoke.holodec > build/smoke_changed.txt 2> build/smoke_error.txt || status=$?
-          test "$status" = 1 && grep -q "is not the binary in build/smoke.holodec" build/smoke_error.txt
+          test "$status" = 1
+          grep -q "is not the binary in build/smoke.holodec" build/smoke_error.txt
           cmp build/smoke.holodec build/smoke_before.holodec
           # Of two input files none may be ignored.
           status=0
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.hex build/smoke.holodec > build/smoke_changed.txt 2> build/smoke_error.txt || status=$?
-          test "$status" = 2 && grep -q "two input files, build/smoke.hex and build/smoke.holodec" build/smoke_error.txt
+          test "$status" = 2
+          grep -q "two input files, build/smoke.hex and build/smoke.holodec" build/smoke_error.txt
           # The saved decisions, each with the flag that removes it.
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -decisions build/smoke.holodec > build/smoke_decisions.txt
           test "$(tr -d '\r' < build/smoke_decisions.txt)" = "Function_Entry 0x0004: not an entry (command line)  -forget=0x0004"
           rm -f build/smoke_export.json
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -export=build/smoke_export.json > build/smoke_alone.txt
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -forget=0x0004 -save > build/smoke_forgot.txt
-          test -z "$(./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -decisions build/smoke.holodec)"
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -decisions build/smoke.holodec > build/smoke_none.txt
+          test ! -s build/smoke_none.txt
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -import=build/smoke_export.json -save > build/smoke_forgot.txt
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} -decisions build/smoke.holodec | diff build/smoke_decisions.txt -
           # If the export is refused, nothing is saved, and if the save is refused, nothing is exported.
           cp build/smoke.holodec build/smoke_before.holodec
           status=0
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -forget=0x0004 -save -export=build/smoke_export.json > build/smoke_forgot.txt 2> build/smoke_error.txt || status=$?
-          test "$status" = 1 && grep -q "file exists already" build/smoke_error.txt
+          test "$status" = 1
+          grep -q "file exists already" build/smoke_error.txt
           cmp build/smoke.holodec build/smoke_before.holodec
           rm -f build/smoke_export2.json
           status=0
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -project=build/smoke_export.json -save -export=build/smoke_export2.json > build/smoke_forgot.txt 2> build/smoke_error.txt || status=$?
-          test "$status" = 1 && grep -q "is only read, never changed" build/smoke_error.txt
+          test "$status" = 1
+          grep -q "is only read, never changed" build/smoke_error.txt
           test ! -e build/smoke_export2.json
+          # The JSON export: next to the listing, which stays the same, and instead of it.
+          rm -f build/smoke_json.json
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf -json=build/smoke_json.json > build/smoke_listing.txt
+          cmp build/fibrec_elf.txt build/smoke_listing.txt
+          PY=$(command -v python3 || command -v python)
+          "$PY" -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d["holodec_export"] == 1 and len(d["functions"]) == 12 and "ir" not in d["instructions"][0]' build/smoke_json.json
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf -json=- > build/smoke_stdout.json
+          cmp build/smoke_json.json build/smoke_stdout.json
+          # An older export is replaced.
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.elf -ir -json=build/smoke_json.json > build/smoke_listing.txt
+          "$PY" -c 'import json, sys; assert json.load(open(sys.argv[1], encoding="utf-8"))["instructions"][0]["ir"]' build/smoke_json.json
+          # Any other file is not, and then nothing is saved either.
+          cp build/smoke_export.json build/smoke_other.json
+          cp build/smoke.holodec build/smoke_before.holodec
+          status=0
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -forget=0x0004 -save -json=build/smoke_other.json > build/smoke_listing.txt 2> build/smoke_error.txt || status=$?
+          test "$status" = 1
+          test ! -s build/smoke_listing.txt
+          grep -q "is no JSON export" build/smoke_error.txt
+          cmp build/smoke_export.json build/smoke_other.json
+          cmp build/smoke.holodec build/smoke_before.holodec
+          # Without entry points there is no JSON.
+          rm -f build/smoke_none.json
+          for json in build/smoke_none.json -; do
+            status=0
+            ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -no-default-entry -no-heuristic -json=$json > build/smoke_listing.txt 2> build/smoke_error.txt || status=$?
+            test "$status" = 2
+            test ! -s build/smoke_listing.txt
+            test ! -e build/smoke_none.json
+          done
           # A saved device is used without naming it again.
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -device=atmega328p -save > build/smoke_forgot.txt
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec > build/smoke_alone.txt

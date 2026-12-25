@@ -3,8 +3,10 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "export"
 import "facts"
 import "functions"
+import "project"
 import "session"
 
 // The command line tool: it parses arguments, calls the session library, prints and picks the exit
@@ -28,6 +30,11 @@ options:
   -rampz        override: device has RAMPZ (I/O 0x3B)
   -eind         override: device has EIND (I/O 0x3C)
   -no-default-entry  do not assume an entry at 0 when the file gives none
+
+  -json=FILE    also write the results as JSON (functions, blocks, calls, instructions, facts,
+                symbols), with -ir the lifted IR, too. If FILE exists, it is replaced only if it
+                is such an export. -json=- prints the JSON instead of the listing, and cannot be
+                combined with -functions or -facts. It has nothing to do with -export
 
 facts (ADDR is a byte address, hex with 0x or decimal; repeatable: the last of
 -entry/-noentry on an address wins, likewise -noreturn/-returns, and replaces a fact
@@ -93,7 +100,7 @@ main :: proc() {
 	defer delete(flags)
 	forget: [dynamic]session.Forget
 	defer delete(forget)
-	import_path, export_path: string
+	import_path, export_path, json_path: string
 	show_ir, show_functions, show_facts, show_decisions, save: bool
 
 	for arg in os.args[1:] {
@@ -119,6 +126,7 @@ main :: proc() {
 		case strings.has_prefix(arg, "-project="): set_file_name(&input.state_path, arg, "-project=")
 		case strings.has_prefix(arg, "-import="):  set_file_name(&import_path, arg, "-import=")
 		case strings.has_prefix(arg, "-export="):  set_file_name(&export_path, arg, "-export=")
+		case strings.has_prefix(arg, "-json="):    set_file_name(&json_path, arg, "-json=")
 		case strings.has_prefix(arg, "-forget="):
 			what, known := session.forget_from_word(arg[len("-forget="):])
 			if !known {
@@ -154,6 +162,15 @@ main :: proc() {
 	if show_decisions do for arg in os.args[1:] {
 		if arg == "-decisions" || strings.has_prefix(arg, "-project=") || !strings.has_prefix(arg, "-") do continue
 		fmt.eprintfln("-decisions only shows what is saved, so %s cannot be used with it", arg)
+		os.exit(2)
+	}
+	json_to_stdout := json_path == "-"
+	if json_to_stdout && (show_functions || show_facts) {
+		fmt.eprintfln("%s adds to the listing, but -json=- prints only the JSON, which has that already", show_functions ? "-functions" : "-facts")
+		os.exit(2)
+	}
+	if json_path != "" && !json_to_stdout && export_path != "" && project.same_path(json_path, export_path) {
+		fmt.eprintfln("-json=%s and -export=%s name the same file", json_path, export_path)
 		os.exit(2)
 	}
 	input.forget = forget[:]
@@ -209,10 +226,21 @@ main :: proc() {
 	if export_path != "" {
 		if err := session.check_export(s, export_path); err.kind != .None do exit_with(err)
 	}
+	if json_path != "" && !json_to_stdout {
+		if err := export.check_file(s, json_path); err.kind != .None do exit_with(err)
+	}
 	// Saved before anything is printed: a run that cannot save prints only the error.
 	if save {
 		if err := session.save(s); err.kind != .None do exit_with(err)
 		if s.state_note != "" do fmt.eprintln(s.state_note)
+	}
+	SAVED_WITHOUT_JSON :: "%s was saved, only the JSON was not written: try again without -save and -forget"
+	// Before -export, whose file would be in the way of a second try. This one is replaced.
+	if json_path != "" && !json_to_stdout {
+		if err := export.write_file(s, json_path, {ir = show_ir}); err.kind != .None {
+			if save do fmt.eprintfln(SAVED_WITHOUT_JSON, s.state_path)
+			exit_with(err)
+		}
 	}
 	// After the save: if that is refused, there must be no file yet, or it would be in the way next time.
 	if export_path != "" {
@@ -222,6 +250,24 @@ main :: proc() {
 		}
 	}
 
+	if json_to_stdout {
+		// The file of -export is there by now, and would be in the way of a second try.
+		saved := export_path == "" ? SAVED_WITHOUT_JSON : SAVED_WITHOUT_JSON + ", and without -export, whose file is written"
+		data, json_err := export.to_json(s, {ir = show_ir})
+		defer delete(data)
+		if json_err != nil {
+			if save do fmt.eprintfln(saved, s.state_path)
+			fmt.eprintfln("cannot write the JSON: %v", json_err)
+			os.exit(1)
+		}
+		// Half a document must not look like a success.
+		if _, err := os.write(os.stdout, data); err != nil {
+			if save do fmt.eprintfln(saved, s.state_path)
+			fmt.eprintfln("cannot write the JSON to stdout: %v", err)
+			os.exit(1)
+		}
+		return
+	}
 	session.write_listing(&out, s, show_ir)
 	if show_functions {
 		strings.write_byte(&out, '\n')

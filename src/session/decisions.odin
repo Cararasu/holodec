@@ -140,6 +140,21 @@ check_export :: proc(s: ^Session, path: string) -> Error {
 	context = enter(s.allocator, &scratch)
 
 	// First, so that nobody is told to remove the project.
+	if err := check_export_name(s, path); err.kind != .None do return err
+	full := project.full_path(path)
+	if os.exists(full) do return export_exists_error(path, .Exist)
+	folder := os.dir(full)
+	if !os.is_dir(folder != "" ? folder : ".") do return export_write_error(path, .Not_Exist)
+	return {}
+}
+
+// The part of check_export that is about the name alone, for any other file that a program wants to write
+// for this session. It does not look at what is there.
+check_export_name :: proc(s: ^Session, path: string) -> Error {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context = enter(s.allocator, &scratch)
+
 	projects := [?]string{s.state_path, s.binary_path != "" ? default_project(s.binary_path) : ""}
 	for name in projects {
 		if name == "" do continue
@@ -152,12 +167,10 @@ check_export :: proc(s: ^Session, path: string) -> Error {
 			return make_error(.Export, "%s: saving the project uses and removes a file of this name; give another name", path)
 		}
 	}
-	full := project.full_path(path)
 	// Making a stream also makes the file it belongs to, which may be the project.
-	if names_stream(full) do return make_error(.Export, "%s: a file name cannot have a colon in it; give another name", path)
-	if os.exists(full) do return export_exists_error(path, .Exist)
-	folder := os.dir(full)
-	if !os.is_dir(folder != "" ? folder : ".") do return export_write_error(path, .Not_Exist)
+	if names_stream(project.full_path(path)) {
+		return make_error(.Export, "%s: a file name cannot have a colon in it; give another name", path)
+	}
 	return {}
 }
 

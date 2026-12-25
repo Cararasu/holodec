@@ -8,6 +8,7 @@ import "core:os"
 import "core:reflect"
 import "core:slice"
 import "core:strings"
+import win32 "core:sys/windows"
 import "core:testing"
 import "../src/arch"
 import "../src/avr"
@@ -18,6 +19,8 @@ import "../src/functions"
 import "../src/loader"
 import "../src/project"
 import "../src/session"
+
+_ :: win32 // used on Windows only
 
 @(private = "file")
 rcall :: proc(at, to: u64) -> u16 { return 0xD000 | u16((i64(to) - i64(at) - 2) / 2) & 0xFFF }
@@ -1061,4 +1064,135 @@ export_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(data), want)
 	for ptr in given.allocation_map do free(ptr, context.allocator)
 	clear(&given.allocation_map)
+}
+
+@(private = "file")
+expect_file_error :: proc(t: ^testing.T, err: session.Error, text: string, loc := #caller_location) {
+	e := err
+	defer session.error_destroy(&e)
+	testing.expectf(t, e.kind == (text == "" ? .None : .Export) && e.text == text, "got  %v: %s\nwant %s", e.kind, e.text, text, loc = loc)
+}
+
+@(private = "file")
+file_content :: proc(t: ^testing.T, path: string, loc := #caller_location) -> string {
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	testing.expectf(t, err == nil, "cannot read %s: %v", path, err, loc = loc)
+	return string(data)
+}
+
+// The names in a folder, sorted.
+@(private = "file")
+expect_files :: proc(t: ^testing.T, folder: string, want: ..string, loc := #caller_location) {
+	infos, err := os.read_all_directory_by_path(folder, context.temp_allocator)
+	testing.expectf(t, err == nil, "cannot read %s: %v", folder, err, loc = loc)
+	names := make([dynamic]string, context.temp_allocator)
+	for info in infos do append(&names, info.name)
+	slice.sort(names[:])
+	testing.expectf(t, slice.equal(names[:], want), "got %v, want %v", names[:], want, loc = loc)
+}
+
+// A new file and an old export both become exactly what to_json gives, and nothing else is left.
+@(test)
+export_file :: proc(t: ^testing.T) {
+	FOLDER :: "build/export_file"
+	FILE :: FOLDER + "/a.json"
+	os.remove(FILE)
+	os.make_directory(FOLDER)
+	defer os.remove(FOLDER)
+	defer os.remove(FILE)
+	s := open_updated(t, {binary = small_elf()})
+	if s == nil do return
+	defer session.close(s)
+	_, plain := exported(t, s)
+	_, with_ir := exported(t, s, {ir = true})
+	testing.expect(t, len(with_ir) > len(plain))
+
+	expect_file_error(t, export.check_file(s, FILE), "")
+	expect_files(t, FOLDER) // only the check
+	expect_file_error(t, export.write_file(s, FILE, {ir = true}), "")
+	expect_same_line(t, file_content(t, FILE), with_ir, "the new file")
+	when ODIN_OS != .Windows do testing.expect_value(t, os.chmod(FILE, {.Read_User, .Write_User}), nil)
+	expect_file_error(t, export.check_file(s, FILE), "")
+	expect_same_line(t, file_content(t, FILE), with_ir, "the file after a check")
+	expect_file_error(t, export.write_file(s, FILE, {}), "")
+	expect_same_line(t, file_content(t, FILE), plain, "the replaced file") // shorter than the old one
+	expect_files(t, FOLDER, "a.json")
+	when ODIN_OS != .Windows {
+		info, err := os.stat(FILE, context.temp_allocator)
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, info.mode & os.Permissions_All, os.Permissions{.Read_User, .Write_User})
+	}
+}
+
+// What may not be written to stays as it is, with the same error from the check.
+@(test)
+export_file_refused :: proc(t: ^testing.T) {
+	FOLDER :: "build/export_file_refused"
+	BIN :: FOLDER + "/fw.hex"
+	PROJECT :: BIN + ".holodec"
+	FILE :: FOLDER + "/a.json"
+	LINK :: FOLDER + "/link.json"
+	clean :: proc() {
+		for path in ([?]string{BIN, FILE, LINK, FOLDER}) do os.remove(path)
+	}
+	clean()
+	defer clean()
+	os.make_directory(FOLDER)
+	testing.expect_value(t, os.write_entire_file(BIN, make_hex({RET})), nil)
+	s := open_updated(t, {binary_path = BIN, lock_wait = 0})
+	if s == nil do return
+	defer session.close(s)
+
+	refused :: proc(t: ^testing.T, s: ^session.Session, path, text: string, loc := #caller_location) {
+		want := strings.contains(text, "%s") ? fmt.tprintf(text, path) : text
+		expect_file_error(t, export.check_file(s, path), want, loc)
+		expect_file_error(t, export.write_file(s, path, {}), want, loc)
+	}
+	OTHER_FILE :: "%s: file exists already and is no JSON export, so it is not replaced; remove it or give another name"
+	TAKEN :: "%s: a later run would use a file of this name as the project; give another name"
+	SAVING :: "%s: saving the project uses and removes a file of this name; give another name"
+
+	for content in ([?]string{"", "{", `{"holodec_export"`, `{"holodec_project": 1}`, ` {"holodec_export":1}`, "PK\x03\x04", "\xff\xfe{\x00"}) {
+		testing.expect_value(t, os.write_entire_file(FILE, content), nil)
+		refused(t, s, FILE, OTHER_FILE)
+		testing.expect_value(t, file_content(t, FILE), content)
+	}
+	os.remove(FILE)
+
+	for path in ([?]string{PROJECT, PROJECT + ".json", FOLDER + "/../export_file_refused/fw.hex.holodec"}) do refused(t, s, path, TAKEN)
+	for suffix in ([?]string{"-temp", "-journal", "-lock"}) do refused(t, s, fmt.tprintf("%s%s", PROJECT, suffix), SAVING)
+	refused(t, s, "", "cannot write the JSON export: no file name")
+	refused(t, s, BIN, "%s: this is the input file; give another name")
+	refused(t, s, FOLDER, "%s: is a folder, not a file")
+	refused(t, s, FOLDER + "/no_such_folder/a.json", "cannot write %s: Not_Exist")
+	refused(t, s, FOLDER + "/a.json/", "cannot write %s: Not_Exist")
+	expect_files(t, FOLDER, "fw.hex")
+
+	// The input file also if it has gone since, and an old export there.
+	content := file_content(t, BIN)
+	os.remove(BIN)
+	refused(t, s, BIN, "%s: this is the input file; give another name")
+	testing.expect_value(t, os.write_entire_file(BIN, content), nil)
+
+	// A link to an export is not replaced, and neither is the export. Making one needs a right on Windows.
+	expect_file_error(t, export.write_file(s, FILE, {}), "")
+	before := file_content(t, FILE)
+	if os.symlink("a.json", LINK) == nil {
+		refused(t, s, LINK, "%s: is a link, which is not followed; name the file itself")
+		os.remove(LINK)
+	}
+	when ODIN_OS == .Windows {
+		refused(t, s, FILE + ":x", "%s: a file name cannot have a colon in it; give another name")
+		testing.expect_value(t, os.chmod(FILE, {.Read_User}), nil)
+		refused(t, s, FILE, "cannot write %s: Permission_Denied")
+		testing.expect(t, bool(win32.SetFileAttributesW(FILE, win32.FILE_ATTRIBUTE_NORMAL))) // os.chmod cannot undo it
+		// A program that only forbids to replace it is not noticed before the rename.
+		h := win32.CreateFileW(FILE, win32.GENERIC_READ, win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE, nil, win32.OPEN_EXISTING, 0, nil)
+		testing.expect(t, h != win32.INVALID_HANDLE_VALUE)
+		expect_file_error(t, export.check_file(s, FILE), "")
+		expect_file_error(t, export.write_file(s, FILE, {ir = true}), "cannot write " + FILE + ": Permission_Denied")
+		win32.CloseHandle(h)
+	}
+	testing.expect_value(t, file_content(t, FILE), before)
+	expect_files(t, FOLDER, "a.json", "fw.hex")
 }

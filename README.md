@@ -40,6 +40,20 @@ build/holodec.exe workingdir/fibrec.hex -ir
 build/holodec.exe workingdir/fibrec.elf -functions
 ```
 
+## JSON
+
+`-json=FILE` also writes the results as JSON, for other programs: functions, blocks, calls, instructions,
+facts and symbols, with `-ir` the lifted IR, too. `-json=-` prints it instead of the listing.
+
+```
+build/holodec.exe workingdir/fibrec.elf -json=fibrec.json
+```
+
+If the file exists, it is replaced only if it is such an export. In Windows PowerShell use the file and not
+`-json=-` with `>`, which would write UTF-16. The fields are described in
+[`src/README.md`](src/README.md#json-export); they may still change, and `holodec_export` is the version of the
+format. The JSON of `-export` is something else: the saved decisions.
+
 ## Projects
 
 `-save` keeps your corrections in one project file, `<file>.holodec`:
