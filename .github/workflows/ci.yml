@@ -44,8 +44,26 @@ jobs:
           test "$(sed -n 2p build/fibrec_elf.txt | tr -d '\r')" = "; device avr2 (avr2, from ELF)"
           # A run refused with "no entry points" must not write the project file.
           status=0
-          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -no-default-entry -no-heuristic -save -project=build/refused.json || status=$?
-          test "$status" = 2 && test ! -e build/refused.json
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -no-default-entry -no-heuristic -save -project=build/refused.holodec || status=$?
+          test "$status" = 2 && test ! -e build/refused.holodec
+          # A saved project is enough on its own, and gives the same listing.
+          cp workingdir/fibrec.hex build/smoke.hex
+          rm -f build/smoke.holodec
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.hex -noentry=0x4 -save -project=build/smoke.holodec > build/smoke_saved.txt
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.hex -project=build/smoke.holodec > build/smoke_both.txt
+          rm build/smoke.hex
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec > build/smoke_alone.txt
+          grep -q "; project: build/smoke.holodec (1 user fact)" build/smoke_alone.txt
+          diff build/smoke_both.txt build/smoke_alone.txt
+          # Before the save there was no project to name, and the fact came from the command line.
+          diff build/smoke_saved.txt <(grep -v "^; project: " build/smoke_alone.txt)
+          # Another binary is refused, and the project stays as it is.
+          cp build/smoke.holodec build/smoke_before.holodec
+          sed '1s/^:10/:0F/' workingdir/fibrec.hex > build/smoke.hex
+          status=0
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.hex -save -project=build/smoke.holodec > build/smoke_changed.txt 2> build/smoke_error.txt || status=$?
+          test "$status" = 1 && grep -q "is not the binary in build/smoke.holodec" build/smoke_error.txt
+          cmp build/smoke.holodec build/smoke_before.holodec
           # -no-guess hides the one entry that is guessed from a tail call.
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/media_unit_fw.hex > build/guess.txt
           grep -q "from a tail call" build/guess.txt

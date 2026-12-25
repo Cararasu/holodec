@@ -1,6 +1,7 @@
-// The project file: the user's facts, suppressions and disabled sources as JSON, next to the
-// binary. Everything else (heuristics, binary metadata, proven facts) is recomputed on every
-// run, so it is not saved.
+// The decisions as JSON: the user's facts, suppressions and disabled sources. In a project this is
+// the member decisions.json (package project); before there were projects it was a file of its own
+// next to the binary, which can still be read. Everything else (heuristics, binary metadata, proven
+// facts) is recomputed on every run, so it is not saved.
 //
 // Format (version 1), one flat object per fact:
 //

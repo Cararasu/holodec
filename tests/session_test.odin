@@ -2,6 +2,7 @@
 package tests
 
 import "base:runtime"
+import "core:archive/zip"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
@@ -10,11 +11,13 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "../src/avr"
 import "../src/blocks"
 import "../src/facts"
 import "../src/functions"
 import "../src/loader"
+import "../src/project"
 import "../src/session"
 
 @(private = "file")
@@ -196,7 +199,7 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 		}, 1},
 	}
 	for c in cases {
-		state := strings.concatenate({c.path, facts.PROJECT_SUFFIX}, context.temp_allocator)
+		state := strings.concatenate({c.path, session.PROJECT_SUFFIX}, context.temp_allocator)
 		os.remove(state) // from a run that was killed
 		testing.expect_value(t, os.write_entire_file(c.path, c.data), nil)
 		defer os.remove(c.path)
@@ -205,7 +208,7 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 		s := open_ok(t, {binary_path = c.path})
 		if s == nil do return
 		testing.expect_value(t, s.state_path, state)
-		testing.expect(t, !s.state_loaded, "there is no state file yet")
+		testing.expect_value(t, s.state_from, "") // there is no state file yet
 		testing.expect_value(t, len(s.analysis.fns.list), 0) // open does not analyse
 		update_ok(t, s)
 		before := results_text(s)
@@ -216,11 +219,12 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 		testing.expect(t, !os.exists(state), "only save may write the state file")
 		no_error(t, session.save(s))
 		session.close(s)
+		testing.expect_value(t, os.remove(c.path), nil) // the project has it
 
-		s = open_ok(t, {binary_path = c.path, state_must_exist = true})
+		s = open_ok(t, {binary_path = state, state_must_exist = true})
 		if s == nil do return
 		defer session.close(s)
-		testing.expect(t, s.state_loaded, "the state file was not read")
+		testing.expect_value(t, s.state_from, state)
 		testing.expect_value(t, s.state_facts, c.n_user)
 		update_ok(t, s)
 		expect_same_text(t, results_text(s), results, "results")
@@ -386,7 +390,7 @@ session_open_options :: proc(t: ^testing.T) {
 		slice.fill(transmute([]u8)name, 'x')
 		slice.fill(transmute([]u8)device, 'x')
 		testing.expect_value(t, s.binary_path, "firmware.elf")
-		testing.expect_value(t, s.state_path, "firmware.elf.holodec.json")
+		testing.expect_value(t, s.state_path, "") // no file is looked for by the name of an upload
 		testing.expect_value(t, s.device, "ATmega328P")
 		testing.expect_value(t, s.overrides, avr.Overrides{pc3 = true})
 		testing.expect_value(t, s.device_note, "-device atmega328p (avr5) overrides the ELF core avr2")
@@ -419,7 +423,7 @@ session_open_options :: proc(t: ^testing.T) {
 		err := session.save(by_bytes)
 		defer session.error_destroy(&err)
 		testing.expect_value(t, err.kind, session.Error_Kind.No_State_File)
-		testing.expect_value(t, err.text, "no state file: neither its name nor the name of the binary is given")
+		testing.expect_value(t, err.text, "no state file: its name is not given")
 	}
 	// Without the reset vector and the guessed vector table this file has no entries. That is
 	// no error, and the decisions can be saved.
@@ -450,6 +454,15 @@ session_open_errors :: proc(t: ^testing.T) {
 	defer os.remove(bad_state)
 	testing.expect_value(t, os.write_entire_file(not_json, "facts"), nil)
 	defer os.remove(not_json)
+	no_project := "build/session_open_errors.elf"
+	os.remove("build/session_open_errors.elf.holodec")
+	testing.expect_value(t, os.write_entire_file(no_project, FIBREC_ELF), nil)
+	defer os.remove(no_project)
+	truncated, empty := "build/session_open_errors2.json", "build/session_open_errors.empty"
+	testing.expect_value(t, os.write_entire_file(truncated, `{"holodec_project": 1, "fac`), nil)
+	defer os.remove(truncated)
+	testing.expect_value(t, os.write_entire_file(empty, ""), nil)
+	defer os.remove(empty)
 	bad_segment := slice.clone(FIBREC_ELF, context.temp_allocator)
 	endian.put_u32(bad_segment[52 + 16:], .Little, 0x7fffffff) // more file bytes than memory in the first program header
 	avrtiny := slice.clone(FIBREC_ELF, context.temp_allocator)
@@ -460,13 +473,13 @@ session_open_errors :: proc(t: ^testing.T) {
 	Case :: struct {
 		o:    session.Open_Options,
 		kind: session.Error_Kind,
-		text: string, // "": depends on the system
+		text: string,
 	}
 	cases := [?]Case{
 		{{}, .No_Input, "no binary given"},
 		{{state_path = "build/session_no_such_file.json"}, .No_Input, "no binary given"},
 		{{binary_path = "build/no_such_file.hex"}, .Binary_Unread, "cannot read build/no_such_file.hex: Not_Exist"},
-		{{binary_path = "build"}, .Binary_Unread, ""},
+		{{binary_path = "build"}, .Binary_Unread, "build: is a folder, not a file"},
 
 		{{binary_path = UNKNOWN_FORMAT_PATH}, .Binary_Invalid, "workingdir/media: unknown format (neither Intel HEX nor ELF)"},
 		{{binary_path = I386_PATH}, .Binary_Invalid, "workingdir/fibrec: ELF: Wrong_Machine (e_machine 3)"},
@@ -485,16 +498,20 @@ session_open_errors :: proc(t: ^testing.T) {
 			`generic cores: avr1, avr2, avr25, avr3, avr31, avr35, avr4, avr5, avr51, avr6, xmega2, xmega3, xmega4, xmega5, xmega6, xmega7`},
 		{{binary = avrtiny}, .Device, "avrtiny (reduced core) is not supported"},
 
-		{{binary_path = FIBREC_ELF_PATH, state_path = not_json}, .State, "build/session_open_errors.txt: not valid JSON"},
+		{{binary_path = FIBREC_ELF_PATH, state_path = not_json}, .State, "build/session_open_errors.txt: not a holodec project, or damaged"},
+		{{binary_path = FIBREC_ELF_PATH, state_path = truncated}, .State, "build/session_open_errors2.json: not valid JSON"},
+		{{binary_path = FIBREC_ELF_PATH, state_path = empty}, .State, "build/session_open_errors.empty: not a holodec project, or damaged"},
+		{{binary_path = empty}, .Binary_Invalid, "build/session_open_errors.empty: unknown format (neither Intel HEX nor ELF)"},
 		{{binary_path = FIBREC_ELF_PATH, state_path = bad_state}, .State, `build/session_open_errors.json: facts[0]: unknown field "colour"`},
 		{{binary_path = FIBREC_ELF_PATH, state_path = "build/session_no_such_file.json", state_must_exist = true}, .State,
 			"build/session_no_such_file.json: file not found: Not_Exist"},
-		{{binary = FIBREC_ELF, binary_path = "build/none.elf", state_must_exist = true}, .State,
-			"build/none.elf.holodec.json: file not found: Not_Exist"},
-		{{binary_path = FIBREC_ELF_PATH, state_path = "build"}, .State, ""},
-		{{binary = FIBREC_ELF, state_must_exist = true}, .No_State_File, "no state file: neither its name nor the name of the binary is given"},
+		// The name of bytes says nothing about files.
+		{{binary = FIBREC_ELF, binary_path = "build/none.elf", state_must_exist = true}, .No_State_File, "no state file: its name is not given"},
+		{{binary_path = no_project, state_must_exist = true}, .State, "build/session_open_errors.elf.holodec: file not found: Not_Exist"},
+		{{binary_path = FIBREC_ELF_PATH, state_path = "build"}, .State, "build: is a folder, not a file"},
+		{{binary = FIBREC_ELF, state_must_exist = true}, .No_State_File, "no state file: its name is not given"},
 		// The state file comes first.
-		{{binary_path = "build/no_such_file.hex", state_path = not_json, device = "nope"}, .State, "build/session_open_errors.txt: not valid JSON"},
+		{{binary_path = "build/no_such_file.hex", state_path = not_json, device = "nope"}, .State, "build/session_open_errors.txt: not a holodec project, or damaged"},
 	}
 	for c, i in cases {
 		// All memory comes from the allocator given to open, and the error is all that is left.
@@ -505,12 +522,13 @@ session_open_errors :: proc(t: ^testing.T) {
 		s, err := session.open(c.o, mem.tracking_allocator(&track))
 		testing.expectf(t, s == nil, "case %d: a session with an error", i)
 		testing.expectf(t, err.kind == c.kind, "case %d: %v, want %v", i, err.kind, c.kind)
-		testing.expectf(t, err.text != "" && (c.text == "" || err.text == c.text), "case %d: text\n  %s\nwant\n  %s", i, err.text, c.text)
+		testing.expectf(t, err.text == c.text, "case %d: text\n  %s\nwant\n  %s", i, err.text, c.text)
 		testing.expectf(t, len(track.allocation_map) == 1, "case %d: %d allocations left, want only the text", i, len(track.allocation_map))
 		// The error of the layer below, for exactly its kind.
 		testing.expectf(t, (err.os_err != nil) == (c.kind == .Binary_Unread), "case %d: os_err %v", i, err.os_err)
 		testing.expectf(t, (err.load != nil) == (c.kind == .Binary_Invalid), "case %d: load %v", i, err.load)
-		testing.expectf(t, (err.project.kind != .None) == (c.kind == .State), "case %d: project %v", i, err.project.kind)
+		below := int(err.project.kind != .None) + int(err.container.kind != .None)
+		testing.expectf(t, below == int(c.kind == .State || c.o.binary_path == "build"), "case %d: project %v, container %v", i, err.project.kind, err.container.kind)
 		testing.expectf(t, err.fact == .None, "case %d: fact %v", i, err.fact)
 
 		session.error_destroy(&err)
@@ -533,7 +551,7 @@ session_save_errors :: proc(t: ^testing.T) {
 	defer session.close(s)
 	err := session.save(s)
 	testing.expect_value(t, err.kind, session.Error_Kind.State)
-	testing.expect_value(t, err.project.kind, facts.Project_Error_Kind.Write_Failed)
+	testing.expect_value(t, err.container.kind, project.Error_Kind.Write_Failed)
 	testing.expect_value(t, err.text, "build/session_no_such_folder/state.json: cannot write file: Not_Exist")
 	session.error_destroy(&err)
 
@@ -597,9 +615,8 @@ session_long_contradiction_stays_small :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		state := "build/session_long_contradiction.json"
-		os.remove(state)
 		defer os.remove(state)
-		s := open_ok(t, {binary = c.binary, state_path = state})
+		s := open_ok(t, {binary = c.binary})
 		if s == nil do return
 		defer session.close(s)
 		s.growth_limit = c.growth_limit
@@ -609,7 +626,10 @@ session_long_contradiction_stays_small :: proc(t: ^testing.T) {
 		rebuilds, most := 0, 0
 		for i in 0 ..< c.edits {
 			testing.expectf(t, c.edit(s, i) == .None, "%s: edit %d is refused", c.name, i)
-			no_error(t, session.save(s)) // before update, which could lose a decision
+			// Before update, which could lose a decision. A save would take most of the time here, so
+			// the decisions go through an old JSON file.
+			decisions, json_err := facts.project_to_json(&s.fs, s.fe.arch, context.temp_allocator)
+			testing.expect_value(t, json_err.kind, facts.Project_Error_Kind.None)
 			before := len(s.fs.facts)
 			err := session.update(s)
 			rebuilt := len(s.fs.facts) < before
@@ -625,6 +645,7 @@ session_long_contradiction_stays_small :: proc(t: ^testing.T) {
 			testing.expect(t, raw_data(s.analysis.discovery.blocks) == blocks_before, "an update without a change has made new results")
 
 			if i % 20 != 19 && !rebuilt do continue
+			testing.expect_value(t, os.write_entire_file(state, decisions), nil)
 			fresh := open_ok(t, {binary = c.binary, state_path = state, state_must_exist = true})
 			if fresh == nil do return
 			defer session.close(fresh)
@@ -885,7 +906,7 @@ session_single_update_never_rebuilds :: proc(t: ^testing.T) {
 // what is kept must not depend on the caller's context.
 @(test)
 session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
-	bin_path, state := "build/session_temp.hex", "build/session_temp.hex.holodec.json"
+	bin_path, state := "build/session_temp.hex", "build/session_temp.hex.holodec"
 	os.remove(state)
 	testing.expect_value(t, os.write_entire_file(bin_path, INETSEC), nil)
 	defer os.remove(bin_path)
@@ -941,6 +962,8 @@ session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 			{binary_path = I386_PATH},
 			{binary_path = bin_path, device = "nope"},
 			{binary_path = bin_path, state_path = bin_path},
+			{binary_path = FIBREC_ELF_PATH, state_path = state}, // another binary
+			{binary_path = state, state_path = state},
 		}) {
 			s, err := session.open(o, allocator)
 			check(&failed, s == nil && err.kind != .None)
@@ -952,6 +975,626 @@ session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, normal.uses, 0)
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// --- project files ----------------------------------------------------------------------
+
+// The files of one test, under build/ and removed at its start and end.
+@(private = "file")
+remove_files :: proc(paths: ..string) {
+	for path in paths do os.remove(path)
+}
+
+@(private = "file")
+file_text :: proc(t: ^testing.T, path: string, loc := #caller_location) -> string {
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	testing.expectf(t, err == nil, "cannot read %s: %v", path, err, loc = loc)
+	return string(data)
+}
+
+@(private = "file")
+expect_error :: proc(t: ^testing.T, err: session.Error, kind: session.Error_Kind, text: string, loc := #caller_location) {
+	e := err
+	defer session.error_destroy(&e)
+	testing.expectf(t, e.kind == kind && e.text == text, "got  %v: %s\nwant %v: %s", e.kind, e.text, kind, text, loc = loc)
+}
+
+// Opening `o` fails.
+@(private = "file")
+open_fails :: proc(t: ^testing.T, o: session.Open_Options, kind: session.Error_Kind, text: string, loc := #caller_location) {
+	s, err := session.open(o)
+	testing.expect(t, s == nil, "it opens", loc = loc)
+	session.close(s)
+	expect_error(t, err, kind, text, loc)
+}
+
+// As holodec writes it, or a save would find a change.
+@(private = "file")
+NO_DECISIONS :: `{
+	"holodec_project": 1,
+	"facts": [],
+	"suppressed": [],
+	"disabled_sources": []
+}
+`
+
+@(private = "file")
+fibrec_project :: proc() -> project.Contents {
+	return {binary_name = "fibrec.elf", binary = FIBREC_ELF, decisions = transmute([]u8)string(NO_DECISIONS)}
+}
+
+// The project is enough: the same result after the binary was deleted, by either way to name it.
+@(test)
+session_project_opens_without_the_binary :: proc(t: ^testing.T) {
+	BIN :: "build/session_alone.elf"
+	PROJECT :: BIN + ".holodec"
+	remove_files(BIN, PROJECT)
+	defer remove_files(BIN, PROJECT)
+	testing.expect_value(t, os.write_entire_file(BIN, FIBREC_ELF), nil)
+	results: string
+	{
+		s := open_ok(t, {binary_path = BIN})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, session.set_fact(s, no_return_key(0x28), NO_RETURN, "it loops"), facts.Error.None)
+		update_ok(t, s)
+		results = results_text(s)
+		no_error(t, session.save(s))
+		testing.expect_value(t, s.revision, 1)
+		testing.expect_value(t, s.state_note, "") // nothing was moved
+		testing.expect_value(t, s.state_from, "") // what open has read
+	}
+	testing.expect_value(t, os.remove(BIN), nil)
+	for o in ([?]session.Open_Options{{binary_path = PROJECT}, {state_path = PROJECT, state_must_exist = true}}) {
+		s := open_ok(t, o)
+		if s == nil do return
+		defer session.close(s)
+		testing.expect(t, string(s.binary_data) == string(FIBREC_ELF), "other bytes")
+		testing.expect_value(t, s.binary_path, "")
+		testing.expect_value(t, s.binary_name, "session_alone.elf")
+		testing.expect_value(t, s.state_path, PROJECT)
+		testing.expect_value(t, s.state_from, PROJECT)
+		testing.expect_value(t, s.state_facts, 1)
+		update_ok(t, s)
+		expect_same_text(t, results_text(s), results, "results")
+	}
+}
+
+@(test)
+session_refuses_a_changed_binary :: proc(t: ^testing.T) {
+	OLD :: "build/session_changed.elf"
+	NEW :: "build/session_changed2.elf"
+	PROJECT :: OLD + ".holodec"
+	remove_files(OLD, NEW, PROJECT)
+	defer remove_files(OLD, NEW, PROJECT)
+	make_project(t, PROJECT, fibrec_project())
+	before := file_text(t, PROJECT)
+	changed := slice.clone(FIBREC_ELF, context.temp_allocator)
+	code, _ := endian.get_u32(changed[52 + 4:], .Little) // where the first program header has its bytes
+	changed[code + 0x20] ~= 1
+	testing.expect_value(t, os.write_entire_file(OLD, changed), nil)
+	testing.expect_value(t, os.write_entire_file(NEW, changed), nil)
+
+	TEXT :: " is not the binary in " + PROJECT + ", so the saved addresses may be wrong for it: use holodec " + PROJECT +
+		" for the one in the project, or -replace-binary for this one"
+	open_fails(t, {binary_path = OLD}, .Binary_Changed, OLD + TEXT)
+	open_fails(t, {binary = changed, state_path = PROJECT}, .Binary_Changed, "the binary" + TEXT)
+	{
+		// Only a look.
+		s := open_ok(t, {binary_path = OLD, replace_binary = true})
+		session.close(s)
+		testing.expect(t, file_text(t, PROJECT) == before, "opening has changed the project")
+	}
+	{
+		s := open_ok(t, {binary_path = NEW, state_path = PROJECT, replace_binary = true})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect(t, string(s.binary_data) == string(changed), "not the given binary")
+		no_error(t, session.save(s))
+	}
+	s := open_ok(t, {binary_path = NEW, state_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.binary_name, "session_changed2.elf")
+	testing.expect_value(t, s.revision, 2)
+	open_fails(t, {binary = FIBREC_ELF, state_path = PROJECT}, .Binary_Changed, "the binary" + TEXT)
+
+	SPACED :: "build/session changed.holodec"
+	defer os.remove(SPACED)
+	make_project(t, SPACED, fibrec_project())
+	open_fails(t, {binary = changed, state_path = SPACED}, .Binary_Changed, "the binary is not the binary in " + SPACED +
+		`, so the saved addresses may be wrong for it: use holodec "` + SPACED + `" for the one in the project, or -replace-binary for this one`)
+}
+
+// Another file name is no other binary, and no change to save. Also with replace_binary.
+@(test)
+session_same_binary_under_another_name :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_same_binary.holodec"
+	defer os.remove(PROJECT)
+	make_project(t, PROJECT, fibrec_project())
+	before := file_text(t, PROJECT)
+	for replace in ([?]bool{false, true}) {
+		s := open_ok(t, {binary = FIBREC_ELF, binary_path = "other.elf", state_path = PROJECT, replace_binary = replace})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.binary_name, "fibrec.elf")
+		no_error(t, session.save(s))
+		testing.expect_value(t, s.revision, 1)
+		testing.expect(t, file_text(t, PROJECT) == before, "the project was written")
+	}
+}
+
+// The name in the project comes from the path, and is one that every system allows.
+@(test)
+session_binary_names :: proc(t: ^testing.T) {
+	Case :: struct { path, name: string }
+	cases := [?]Case{
+		{"fw.hex", "fw.hex"},
+		{"a/b.x/fw v1.hex", "fw v1.hex"},
+		{"", "firmware"},
+		{"a/con", "firmware"},
+		{"a/fw?.hex", "firmware"},
+		{"a/\xff.hex", "firmware"},
+		{`a\b/c\fw.hex`, ODIN_OS == .Windows ? "fw.hex" : "firmware"}, // there `\` is part of the name
+	}
+	for c in cases {
+		s := open_ok(t, {binary = FIBREC_ELF, binary_path = c.path})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.binary_name, c.name)
+	}
+}
+
+// An upload called fw.elf must not pick up what lies around under that name.
+@(test)
+session_bytes_find_no_project_by_name :: proc(t: ^testing.T) {
+	NAME :: "build/session_upload.elf"
+	remove_files(NAME + ".holodec", NAME + ".holodec.json")
+	defer remove_files(NAME + ".holodec", NAME + ".holodec.json")
+	for suffix in ([?]string{".holodec", ".holodec.json"}) {
+		testing.expect_value(t, os.write_entire_file(strings.concatenate({NAME, suffix}, context.temp_allocator), "not looked at"), nil)
+	}
+	s := open_ok(t, {binary = FIBREC_ELF, binary_path = NAME})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect(t, s.state_path == "" && s.state_from == "" && s.state_note == "", "a file was found")
+	expect_error(t, session.save(s), .No_State_File, "no state file: its name is not given")
+}
+
+@(private = "file")
+OLD_DOCUMENT :: `{
+	"holodec_project": 1,
+	"facts": [
+		{"kind": "Function_Entry", "subject": "code", "addr": "0x0028", "entry": true, "name": "fib", "size": "0x20"},
+		{"kind": "No_Return", "subject": "function", "addr": "0x0106", "no_return": true, "disabled": true},
+		{"kind": "Jump_Targets", "subject": "code", "addr": "0x0200", "targets": ["0x0210"], "complete": false},
+		{"kind": "Call_Target", "subject": "call_site", "addr": "0x0204", "targets": ["0x0028"], "complete": true},
+		{"kind": "Location_Value", "subject": "global", "reg": "r1", "value": "0x0", "note": "avr-gcc ABI"},
+		{"kind": "Location_Value", "subject": "code", "addr": "0x0040", "space": "dmem", "loc_addr": "0x0060", "loc_size": 2, "value": "0x1234"},
+		{"kind": "Stack_Delta", "subject": "call_site", "addr": "0x0100", "delta": 0}
+	],
+	"suppressed": [{"kind": "Function_Entry", "subject": "code", "addr": "0x0068", "source": "Binary_Metadata"}],
+	"disabled_sources": ["Heuristic"]
+}
+`
+
+@(test)
+session_reads_an_old_project_and_saves_a_new_one :: proc(t: ^testing.T) {
+	BIN :: "build/session_old.elf"
+	OLD :: BIN + ".holodec.json"
+	NEW :: BIN + ".holodec"
+	remove_files(BIN, OLD, NEW)
+	defer remove_files(BIN, OLD, NEW)
+	testing.expect_value(t, os.write_entire_file(BIN, FIBREC_ELF), nil)
+	testing.expect_value(t, os.write_entire_file(OLD, OLD_DOCUMENT), nil)
+	evidence: string
+	{
+		s := open_ok(t, {binary_path = BIN})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.state_from, OLD)
+		testing.expect_value(t, s.state_path, NEW)
+		testing.expect_value(t, s.state_facts, 7)
+		testing.expect_value(t, s.state_note, "")
+		evidence = facts_text(s)
+		no_error(t, session.save(s))
+		testing.expect_value(t, s.state_note, "wrote " + NEW + " with the decisions of " + OLD + ", which is no longer used")
+		testing.expect_value(t, s.state_from, OLD)
+		no_error(t, session.save(s))
+		testing.expect_value(t, s.state_note, "") // it is news only once
+	}
+	testing.expect_value(t, file_text(t, OLD), OLD_DOCUMENT)
+	// From now on the new one counts, whatever the old one says.
+	testing.expect_value(t, os.write_entire_file(OLD, "{"), nil)
+	s := open_ok(t, {binary_path = BIN})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.state_from, NEW)
+	testing.expect_value(t, s.state_note, OLD + " is no longer used, " + NEW + " is")
+	expect_same_text(t, facts_text(s), evidence, "facts")
+}
+
+// A project that is named but missing: its old JSON file is used, as with the default name.
+@(test)
+session_named_project_takes_over_the_old_one :: proc(t: ^testing.T) {
+	NEW :: "build/session_named_new.holodec"
+	OLD :: NEW + ".json"
+	remove_files(NEW, OLD)
+	defer remove_files(NEW, OLD)
+	{
+		s := open_ok(t, {binary = FIBREC_ELF, state_path = NEW})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect(t, s.state_from == "" && s.state_note == "", "there is nothing to read yet")
+	}
+	testing.expect_value(t, os.write_entire_file(OLD, OLD_DOCUMENT), nil)
+	open_fails(t, {state_path = NEW, state_must_exist = true}, .State, NEW + ": file not found: Not_Exist") // no binary
+	{
+		s := open_ok(t, {binary = FIBREC_ELF, state_path = NEW, state_must_exist = true})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.state_from, OLD)
+		testing.expect_value(t, s.state_path, NEW)
+		testing.expect_value(t, s.state_facts, 7)
+		testing.expect_value(t, s.state_note, "") // it is in use
+		no_error(t, session.save(s))
+		testing.expect_value(t, s.state_note, "wrote " + NEW + " with the decisions of " + OLD + ", which is no longer used")
+	}
+	testing.expect_value(t, file_text(t, OLD), OLD_DOCUMENT)
+	{
+		s := open_ok(t, {binary = FIBREC_ELF, state_path = NEW})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.state_facts, 7)
+		testing.expect_value(t, s.state_note, OLD + " is no longer used, " + NEW + " is")
+	}
+	// Two old files: neither has replaced the other.
+	testing.expect_value(t, os.write_entire_file(NEW, OLD_DOCUMENT), nil)
+	s := open_ok(t, {binary = FIBREC_ELF, state_path = NEW})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.state_from, NEW)
+	testing.expect_value(t, s.state_note, "")
+}
+
+// `-project=fw` has nothing to do with a fw.json, whatever is in it.
+@(test)
+session_old_project_needs_the_ending :: proc(t: ^testing.T) {
+	NAME :: "build/session_unrelated"
+	JSON :: NAME + ".json"
+	remove_files(NAME, JSON)
+	defer remove_files(NAME, JSON)
+	for text in ([?]string{OLD_DOCUMENT, `{"name": "fw"}`}) {
+		testing.expect_value(t, os.write_entire_file(JSON, text), nil)
+		open_fails(t, {binary = FIBREC_ELF, state_path = NAME, state_must_exist = true}, .State, NAME + ": file not found: Not_Exist")
+		s := open_ok(t, {binary = FIBREC_ELF, state_path = NAME})
+		if s == nil do return
+		defer session.close(s)
+		testing.expect(t, s.state_from == "" && s.state_facts == 0, "an unrelated file was read")
+		testing.expect_value(t, s.state_path, NAME)
+	}
+}
+
+// On Windows the binary, the project or the old JSON file, or all of them, have paths of more than 259
+// characters here. The user names them by relative paths, and sees those.
+@(test)
+session_long_relative_paths :: proc(t: ^testing.T) {
+	FOLDER :: "build/session_long_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	os.remove_all(project.full_path(FOLDER))
+	testing.expect_value(t, os.make_directory(FOLDER), nil)
+	defer os.remove_all(project.full_path(FOLDER))
+	for length in ([?]int{248, 253, 265}) { // only the JSON file is too long, the project as well, all
+		bin := long_path(FOLDER, length, ".elf")
+		new := fmt.tprintf("%s.holodec", bin)
+		old := fmt.tprintf("%s.json", new)
+		testing.expect_value(t, os.write_entire_file(project.full_path(bin), FIBREC_ELF), nil)
+		testing.expect_value(t, os.write_entire_file(project.full_path(old), OLD_DOCUMENT), nil)
+		if length == 253 {
+			s := open_ok(t, {binary_path = bin, state_path = old})
+			if s == nil do return
+			defer session.close(s)
+			expect_error(t, session.save(s), .State_Old, fmt.tprintf("%s: an old project file (JSON) is only read, never changed; name %s as the project file instead, then saving makes it with these decisions", old, new))
+		}
+		// Each run adds a fact to those of the run before, like the command line with -save.
+		for addr, run in ([?]u64{0x20, 0x24}) {
+			s := open_ok(t, {binary_path = bin})
+			if s == nil do return
+			defer session.close(s)
+			testing.expect_value(t, s.state_from, run == 0 ? old : new)
+			testing.expect_value(t, s.state_path, new)
+			testing.expect_value(t, s.state_facts, 7 + run)
+			testing.expect_value(t, s.state_note, run == 0 ? "" : fmt.tprintf("%s is no longer used, %s is", old, new))
+			testing.expect_value(t, session.set_fact(s, entry_key(addr), ENTRY), facts.Error.None)
+			no_error(t, session.save(s))
+			testing.expect_value(t, s.revision, i64(run + 1))
+		}
+		if length == 253 { // that name is taken now
+			s := open_ok(t, {binary_path = bin, state_path = old})
+			if s == nil do return
+			defer session.close(s)
+			err := session.save(s)
+			defer session.error_destroy(&err)
+			testing.expectf(t, strings.contains(err.text, "copy it to NEW.holodec.json"), "%s", err.text)
+		}
+		s := open_ok(t, {binary_path = new}) // as a project
+		if s == nil do return
+		defer session.close(s)
+		testing.expect_value(t, s.state_facts, 9)
+	}
+}
+
+// A project under the name of the old JSON file stays there.
+@(test)
+session_project_under_the_old_name :: proc(t: ^testing.T) {
+	BIN :: "build/session_old_name.elf"
+	PROJECT :: BIN + ".holodec.json"
+	remove_files(BIN + ".holodec")
+	defer remove_files(BIN, PROJECT, BIN + ".holodec")
+	testing.expect_value(t, os.write_entire_file(BIN, FIBREC_ELF), nil)
+	make_project(t, PROJECT, fibrec_project())
+	s := open_ok(t, {binary_path = BIN})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.state_path, PROJECT)
+	testing.expect_value(t, s.state_from, PROJECT)
+	testing.expect_value(t, s.state_note, "")
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY), facts.Error.None)
+	no_error(t, session.save(s))
+	testing.expect_value(t, s.revision, 2)
+	testing.expect_value(t, s.state_note, "")
+	testing.expect(t, !os.exists(BIN + ".holodec"), "a second project was made")
+}
+
+@(test)
+session_never_writes_over_an_old_project :: proc(t: ^testing.T) {
+	NAME :: "build/session_named_old.holodec"
+	OLD :: NAME + ".json"
+	OTHER :: "build/session_named_old.json" // without .holodec there is no project that belongs to it
+	remove_files(NAME)
+	defer remove_files(OLD, OTHER, NAME)
+	testing.expect_value(t, os.write_entire_file(OLD, OLD_DOCUMENT), nil)
+	testing.expect_value(t, os.write_entire_file(OTHER, OLD_DOCUMENT), nil)
+	TEXT :: ": an old project file (JSON) is only read, never changed; "
+	COPY :: "copy it to NEW.holodec.json (any NEW without a file NEW.holodec beside it) and name NEW.holodec as the project file, then saving makes it with these decisions"
+	{
+		s := open_ok(t, {binary = FIBREC_ELF, state_path = OLD})
+		if s == nil do return
+		defer session.close(s)
+		for overwrite in ([?]bool{false, true}) {
+			expect_error(t, session.save(s, overwrite), .State_Old, OLD + TEXT +
+				"name " + NAME + " as the project file instead, then saving makes it with these decisions")
+		}
+		// That name is taken.
+		testing.expect_value(t, os.write_entire_file(NAME, "mine"), nil)
+		expect_error(t, session.save(s), .State_Old, OLD + TEXT + COPY)
+		testing.expect_value(t, os.remove(NAME), nil)
+
+		other := open_ok(t, {binary = FIBREC_ELF, state_path = OTHER})
+		if other == nil do return
+		defer session.close(other)
+		expect_error(t, session.save(other), .State_Old, OTHER + TEXT + COPY)
+	}
+	testing.expect_value(t, file_text(t, OLD), OLD_DOCUMENT)
+	// The text is right.
+	s := open_ok(t, {binary = FIBREC_ELF, state_path = NAME})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, s.state_facts, 7)
+	no_error(t, session.save(s))
+	testing.expect(t, os.exists(NAME), "nothing was made")
+	testing.expect_value(t, file_text(t, OLD), OLD_DOCUMENT)
+}
+
+// Two sessions on one file. Whoever saves second is refused and can go on.
+@(test)
+session_refuses_to_save_over_a_newer_revision :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_two.holodec"
+	os.remove(PROJECT)
+	defer os.remove(PROJECT)
+	NOW :: "; nothing was saved, open the file again to see what it has now"
+	CHANGED :: PROJECT + ": changed by another program since it was last read or saved here "
+
+	a := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT})
+	b := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT})
+	if a == nil || b == nil do return
+	defer session.close(a)
+	defer session.close(b)
+	testing.expect_value(t, session.set_fact(a, entry_key(0x20), ENTRY, "a"), facts.Error.None)
+	testing.expect_value(t, session.set_fact(b, entry_key(0x22), ENTRY, "b"), facts.Error.None)
+	no_error(t, session.save(a))
+	saved := file_text(t, PROJECT)
+	expect_error(t, session.save(b), .State_Changed, PROJECT + ": file exists already" + NOW)
+
+	c := open_ok(t, {state_path = PROJECT})
+	if c == nil do return
+	defer session.close(c)
+	testing.expect_value(t, c.revision, 1)
+	testing.expect_value(t, session.set_fact(a, entry_key(0x24), ENTRY, "a"), facts.Error.None)
+	no_error(t, session.save(a)) // its own save is no change by others
+	testing.expect_value(t, a.revision, 2)
+	testing.expect(t, file_text(t, PROJECT) != saved, "nothing was saved")
+	saved = file_text(t, PROJECT)
+	testing.expect_value(t, session.set_fact(c, entry_key(0x26), ENTRY, "c"), facts.Error.None)
+	for _ in 0 ..< 2 { // it compares again
+		expect_error(t, session.save(c), .State_Changed, CHANGED + "(revision 2 now, 1 before)" + NOW)
+	}
+	testing.expect_value(t, c.revision, 1)
+	testing.expect(t, file_text(t, PROJECT) == saved, "a refused save has changed the file")
+	update_ok(t, c)
+	testing.expect(t, is_function(c, 0x26), "the change is lost")
+
+	no_error(t, session.save(c, overwrite = true))
+	testing.expect_value(t, c.revision, 3)
+	again := open_ok(t, {binary_path = PROJECT})
+	if again == nil do return
+	defer session.close(again)
+	testing.expect_value(t, again.state_facts, 2) // 0x20 and 0x26
+
+	testing.expect_value(t, os.remove(PROJECT), nil)
+	testing.expect_value(t, session.set_fact(c, entry_key(0x26), NOT_AN_ENTRY), facts.Error.None)
+	expect_error(t, session.save(c), .State_Changed, PROJECT + ": the file is gone since it was last read or saved here; " +
+		"nothing was saved, put it back or overwrite, which makes it again")
+	testing.expect(t, !os.exists(PROJECT), "made again without overwrite")
+	no_error(t, session.save(c, overwrite = true))
+	testing.expect_value(t, c.revision, 4)
+	anew := open_ok(t, {binary_path = PROJECT})
+	if anew == nil do return
+	defer session.close(anew)
+	testing.expect_value(t, anew.revision, 4)
+	testing.expect_value(t, anew.state_facts, 2)
+}
+
+@(test)
+session_save_keeps_unknown_files :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_unknown_files.holodec"
+	defer os.remove(PROJECT)
+	make_project(t, PROJECT, fibrec_project())
+	{
+		context.allocator = context.temp_allocator
+		zw: zip.Writer
+		testing.expect_value(t, zip.update(&zw, PROJECT), nil)
+		defer zip.close(&zw)
+		testing.expect_value(t, zip.write_entry(&zw, "notes/todo.txt", transmute([]u8)string("look at 0x28")), nil)
+		testing.expect_value(t, zip.commit(&zw), nil)
+	}
+	s := open_ok(t, {binary_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY), facts.Error.None)
+	no_error(t, session.save(s))
+	testing.expect_value(t, s.revision, 2)
+
+	context.allocator = context.temp_allocator
+	r: zip.Reader
+	testing.expect_value(t, zip.open(&r, PROJECT), nil)
+	defer zip.close(&r)
+	fi, find_err := zip.find(&r, "notes/todo.txt")
+	testing.expect_value(t, find_err, nil)
+	sb := strings.builder_make()
+	testing.expect_value(t, zip.extract(&r, fi.handle, strings.to_writer(&sb)), nil)
+	testing.expect_value(t, strings.to_string(sb), "look at 0x28")
+}
+
+// Another program holds the file: a clear error after the waiting time, and it works afterwards.
+@(test)
+session_waits_for_a_held_project :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_held.holodec"
+	WAIT :: 30 * time.Millisecond
+	BUSY :: PROJECT + ": another program is using the file: Busy"
+	defer os.remove(PROJECT)
+	make_project(t, PROJECT, fibrec_project())
+	context.allocator = context.temp_allocator // zip.update leaves some of its memory to this one
+	{
+		writer: zip.Writer
+		testing.expect_value(t, zip.update(&writer, PROJECT), nil)
+		defer zip.close(&writer)
+		for o in ([?]session.Open_Options{
+			{binary_path = PROJECT, lock_wait = WAIT},
+			{binary_path = PROJECT, state_must_exist = true, lock_wait = WAIT}, // not about PROJECT.holodec
+			{state_path = PROJECT, lock_wait = WAIT},
+		}) {
+			start := time.tick_now()
+			open_fails(t, o, .State_Locked, BUSY + "; try again")
+			testing.expect(t, time.tick_since(start) >= WAIT, "it has not waited")
+		}
+	}
+	s := open_ok(t, {binary_path = PROJECT, lock_wait = WAIT})
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY), facts.Error.None)
+	{
+		reader: zip.Reader
+		testing.expect_value(t, zip.open(&reader, PROJECT), nil)
+		defer zip.close(&reader)
+		expect_error(t, session.save(s), .State_Locked, BUSY + "; nothing was saved, try again")
+	}
+	no_error(t, session.save(s))
+	testing.expect_value(t, s.revision, 2)
+}
+
+// What a file is, its first bytes say.
+// A file of `size` bytes that starts with `start`, the rest are zeros. They are not written.
+@(private = "file")
+make_large_file :: proc(t: ^testing.T, path, start: string, size: i64, loc := #caller_location) {
+	f, err := os.create(path)
+	testing.expect_value(t, err, nil, loc = loc)
+	defer os.close(f)
+	_, err = os.write_string(f, start)
+	testing.expect_value(t, err, nil, loc = loc)
+	testing.expect_value(t, os.truncate(f, size), nil, loc = loc)
+}
+
+// What is too large for a project is refused, at the limit it is still read.
+@(test)
+session_refuses_files_too_large_for_a_project :: proc(t: ^testing.T) {
+	BIN :: "build/session_large.hex"
+	OLD :: "build/session_large.json"
+	defer remove_files(BIN, OLD)
+
+	make_large_file(t, BIN, "", project.BINARY_MAX)
+	open_fails(t, {binary_path = BIN}, .Binary_Invalid, BIN + ": unknown format (neither Intel HEX nor ELF)")
+	make_large_file(t, BIN, "", project.BINARY_MAX + 1)
+	TOO_LARGE :: ": too large (more than 67108864 bytes)"
+	open_fails(t, {binary_path = BIN}, .Binary_Unread, BIN + TOO_LARGE)
+	open_fails(t, {binary_path = FIBREC_ELF_PATH, state_path = BIN}, .State, BIN + ": not a holodec project, or damaged")
+	bytes := make([]u8, project.BINARY_MAX + 1)
+	defer delete(bytes)
+	open_fails(t, {binary = bytes}, .Binary_Unread, "the binary" + TOO_LARGE)
+	open_fails(t, {binary = bytes, binary_path = "fw.hex"}, .Binary_Unread, "fw.hex" + TOO_LARGE)
+
+	spaces := strings.repeat(" ", 5000, context.temp_allocator) // more than is read to see what the file is
+	for start in ([?]string{"{", strings.concatenate({spaces, "{"}, context.temp_allocator)}) {
+		make_large_file(t, OLD, start, project.DECISIONS_MAX)
+		open_fails(t, {binary = FIBREC_ELF, state_path = OLD}, .State, OLD + ": not valid JSON")
+		make_large_file(t, OLD, start, project.DECISIONS_MAX + 1)
+		open_fails(t, {binary = FIBREC_ELF, state_path = OLD}, .State, OLD + ": too large (more than 16777216 bytes)")
+	}
+	when ODIN_OS == .Linux {
+		// No size is known, and it never ends.
+		open_fails(t, {binary_path = "/dev/zero"}, .Binary_Unread, "/dev/zero" + TOO_LARGE)
+	}
+}
+
+@(test)
+session_error_texts_for_projects :: proc(t: ^testing.T) {
+	A :: "build/session_texts.elf" // a project, whatever it is called
+	B :: "build/session_texts2.holodec"
+	OLD :: "build/session_texts.hex" // JSON
+	defer remove_files(A, B, OLD)
+	make_project(t, A, fibrec_project())
+	testing.expect_value(t, os.write_entire_file(OLD, " \n" + OLD_DOCUMENT), nil)
+	testing.expect_value(t, os.write_entire_file(B, "PK\x03\x04 and no more"), nil)
+
+	open_fails(t, {binary_path = A, state_path = B}, .Two_Projects, A + " is a project already, so " + B + " cannot be used as well")
+	open_fails(t, {binary_path = A, replace_binary = true}, .No_Input, "no binary given to replace the one in the project")
+	OLD_ALONE :: OLD + ": an old project file (JSON) has no binary in it; give the binary as well"
+	open_fails(t, {binary_path = OLD}, .No_Input, OLD_ALONE)
+	open_fails(t, {state_path = OLD}, .No_Input, OLD_ALONE)
+	open_fails(t, {state_path = FIBREC_ELF_PATH}, .State, "workingdir/fibrec.elf: not a holodec project, or damaged")
+	open_fails(t, {state_path = "build/session_no_such_file", state_must_exist = true}, .State, "build/session_no_such_file: file not found: Not_Exist")
+	open_fails(t, {binary_path = B}, .State, B + ": not a holodec project, or damaged: End_Not_Found")
+	{
+		s := open_ok(t, {binary = FIBREC_ELF, state_path = OLD}) // JSON after white space, as before
+		session.close(s)
+	}
+
+	NEWER :: ": project.json: has a device, overrides or options, which this version of holodec cannot use; a newer one can"
+	bad := [?]struct { change: proc(c: ^project.Contents), kind: session.Error_Kind, text: string }{
+		{proc(c: ^project.Contents) { c.decisions = transmute([]u8)string(`{"holodec_project": 1, "facts": [{"kind": "Nope"}]}`) },
+			.State, B + ": decisions.json: facts[0]: unknown fact kind (field kind)"},
+		{proc(c: ^project.Contents) { c.binary = MEDIA_RAW; c.binary_name = "media" },
+			.Binary_Invalid, B + ": binary/media: unknown format (neither Intel HEX nor ELF)"},
+		// Not dropped and not ignored, until they can be used.
+		{proc(c: ^project.Contents) { c.device = "atmega8" }, .State, B + NEWER},
+		{proc(c: ^project.Contents) { c.overrides = strings.split("pc3", ",", context.temp_allocator) }, .State, B + NEWER},
+		{proc(c: ^project.Contents) { c.options = strings.split("no_guess", ",", context.temp_allocator) }, .State, B + NEWER},
+	}
+	for b in bad {
+		c := fibrec_project()
+		b.change(&c)
+		make_project(t, B, c)
+		open_fails(t, {binary_path = B}, b.kind, b.text)
+	}
 }
 
 // Prints, ends the process or gives up: what only the CLI may do. Works on tokens, so comments and

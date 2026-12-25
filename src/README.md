@@ -15,7 +15,7 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              tail calls, shared code, call graph, proven no-return functions,
              entries guessed from tail calls
     project  the project file: one zip with the binary, the decisions and a
-             manifest; imports no other package of holodec, not used yet
+             manifest; imports no other package of holodec
     session  the library for programs built on holodec: open, change facts,
              update, save
 L2+          signatures, SSA, AST: not written yet
@@ -85,12 +85,14 @@ prints the options (see below).
 `holodec.exe` with no arguments prints the options: `-ir`, `-functions`, `-device=NAME`, `-no-isa-check`,
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-returns=ADDR`, `-no-heuristic`,
-`-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`. User facts are read from
-`<file>.holodec.json` if it exists and written there (or to `-project=FILE`) only with `-save`.
+`-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`, `-replace-binary`. User facts are read
+from the project `<file>.holodec` if it exists and written there (or to `-project=FILE`) only with
+`-save`. The input can be a project itself, see "Session library".
 `-device` takes a device (`atmega328p`) or a generic core (`avr5`), case-insensitive; an unknown
 name exits 2 and lists the known ones.
 The inputs are checked in the order project file, input file, device, and only the first error is
-printed. The exit code is 2 for a bad option, no input file given, an unknown device, an ELF for a
+printed. The exit code is 2 for a bad option, no input file given, two projects (one as the input and
+one with `-project`), `-replace-binary` without a binary, an unknown device, an ELF for a
 core that is not supported (avrtiny, where no other argument helps) and no entry points, and 1 for
 any other error.
 `-pc3`, `-rampz` and `-eind` override the chosen profile. When a device is known, the second
@@ -271,7 +273,8 @@ Address lists from a frontend become facts through `add_entries`, with the sourc
 gives: the vector table is `Binary_Metadata` when the device profile gives its slot count, and
 `Heuristic` when it is guessed.
 
-**Project file.** `<file.hex>.holodec.json`, or `-project=FILE`, holds the user facts
+**Decisions as JSON.** `decisions.json` in a project (see "Session library"), or an old
+`<file.hex>.holodec.json`, holds the user facts
 (disabled ones marked `"disabled": true`), the suppressions and the disabled sources.
 Everything else is recomputed from the binary. It is JSON with a version
 (`"holodec_project": 1`) and one flat object per fact (`kind`, `subject`, `addr`, the value's
@@ -282,8 +285,8 @@ read as hex or decimal as on the command line, so other JSON tools cannot round 
 is sorted by key: saving twice gives the same bytes. Loading is strict: an unknown name or
 field, a missing field, a duplicate key, an integer out of range or a bad escape is an
 error, naming the entry where there is one, and the store stays unchanged,
-because a silent default would quietly change the analysis. `project_save` writes
-`<path>.tmp` and renames it over the file, so a failed write keeps the old file.
+because a silent default would quietly change the analysis. holodec no longer writes such a file by
+itself, so `project_save` has no caller but the tests.
 
 **Command line.** `session.open` fills the store with the project file, then the entry seeds
 (`session.add_seeds`; `-no-default-entry` leaves out `.Default_Entry`); `src/main.odin` then
@@ -304,10 +307,10 @@ tail calls. It is no source but an option of the session
 that reads the project file has to be given it again.
 `-facts` prints every key with its winner and the other facts, except those that an analysis
 added and took back itself (`facts.is_discarded`);
-`-project=FILE` names the project file (it must exist unless `-save` is given); `-save`
+`-project=FILE` names the project file (it must exist unless `-save` is given with a binary); `-save`
 writes it. Nothing is written without `-save`: writing next to someone's binary by surprise
 is worse than retyping a flag. A saved disabled source (`-no-heuristic`, `-no-proven`) is undone only
-by editing or deleting the file, and so is a saved fact; the opposite flag (`-entry` for `-noentry`,
+by editing `decisions.json` in the project or deleting the project, and so is a saved fact; the opposite flag (`-entry` for `-noentry`,
 `-returns` for `-noreturn`) can only replace it.
 
 ## Functions
@@ -511,21 +514,50 @@ if err.kind != .None {
 defer session.close(s)
 session.set_fact(s, facts.make_key(.No_Return, facts.function(0x106)), facts.No_Return_Info{no_return = true})
 session.update(s)            // s.analysis, s.code and s.fs are up to date now
-save_err := session.save(s)  // to fw.hex.holodec.json
+save_err := session.save(s)  // to fw.hex.holodec
 ```
 
 * `open` reads the state file (the project file) first, then the binary from its path or from bytes
   in memory (also empty ones: only `binary = nil` reads the path), then picks the device and adds
-  the entry seeds. It does not analyse; before the first `update` the results are empty. A session
-  opened from bytes without any name has no state file.
+  the entry seeds. It does not analyse; before the first `update` the results are empty.
+* **What a file is, its first bytes say,** not its name (`src/session/files.odin`): `PK\x03\x04` is a
+  project, `{` (white space may come first) an old JSON file. Anything else can only be a binary.
+
+  | given | state file |
+  |---|---|
+  | `fw.hex` | `fw.hex.holodec`, else the old `fw.hex.holodec.json`, else none |
+  | a project P, as the binary or alone as `state_path` | P, with the binary in it |
+  | a binary and `state_path` P | P, a project or an old JSON file; else, if P ends in `.holodec`, the old `P.json`; else none |
+  | a project and `state_path` | error `.Two_Projects` |
+  | bytes, with or without a name | only `state_path`: an upload must not pick up a file by its name |
+
+* **What a project could not hold is not read either:** a binary over 64 MiB, also as bytes, is
+  `.Binary_Unread`, and an old JSON file over 16 MiB is `.State`. A file with a known size is refused
+  before it is read, a pipe as soon as it has given too much. An AVR image cannot get that large (8 MiB of
+  flash are 23 MiB of Intel HEX), only the debug info of an ELF could: `avr-strip -g` removes it.
+* **The binary must be the one in the project,** else the error is `.Binary_Changed`: saved facts are
+  addresses. The bytes count, not the file name, so converted line ends in a `.hex` make another binary.
+  `replace_binary` uses the given one with all decisions, and the next save puts it into the project,
+  where the old one is gone. An old JSON file does not know its binary, so nothing is checked.
+* **Old JSON files are only read.** If the project P is missing and there is an old `P.json`, its
+  decisions are used, and the first save writes P. While both exist only P counts. `state_note` says
+  both, for the user. All this only if P ends in `.holodec`: `fw.json` may have nothing to do with
+  `fw`. Saving to an old file that was named by `state_path` is the error `.State_Old`.
+* A project that has a device, overrides or options is refused for now (`.State`): they can be neither
+  used nor saved yet, and must not get lost.
 * Facts are changed with `set_fact`, `remove_fact`, `set_fact_enabled`, `set_source_enabled` and
   `apply_flag` (a parsed command-line flag). They name a fact by key and source: ids last only
   until the next change or update. The packages below may read a session, never change it.
 * Errors are values: `kind` for decisions, `text` for the user, plus the error of the layer below.
   "No entry points" is no error here; the caller decides what to do about it (the command line
   refuses the run before it saves).
-* `save` writes the decisions whatever the results look like, to the file `open` was given or found.
-  Device, overrides and options are not saved.
+* `save` writes binary and decisions to the project, whatever the results look like. Device, overrides
+  and options are not saved. If somebody else has changed the file since this session read or saved it,
+  the error is `.State_Changed` and nothing is written; the session can go on, and the next save
+  compares again. `overwrite` saves anyway, also if the file is gone (not offered by the command line,
+  which says to run the command again). While another program uses the file, `open` and `save` wait for
+  up to `lock_wait` (1 s), then the error is `.State_Locked`. On Windows a file that may not be read
+  also takes that long to be reported.
 * `Open_Options.options` holds the decisions that are no facts, for as long as the session is open:
   `No_Default_Entry` (`-no-default-entry`) and `No_Guesses` (`-no-guess`).
 * `write_listing` and `write_facts` append what the command line prints (the listing, and `-facts` with
@@ -551,8 +583,8 @@ save_err := session.save(s)  // to fw.hex.holodec.json
 
 ## Project container
 
-Package `project` reads and saves the file that will replace `<binary>.holodec.json`: one zip file
-with the binary and all decisions. **Nothing uses it yet;** `-save` still writes the JSON file.
+Package `project` reads and saves the project file: one zip file with the binary and all decisions.
+Package `session` decides which file that is.
 
 | member | content |
 |---|---|
@@ -604,8 +636,8 @@ with the binary and all decisions. **Nothing uses it yet;** `-save` still writes
 * **`<path>-temp`, `<path>-journal` and on Windows `<path>-lock` belong to holodec.** They exist during
   a save, and the first two can stay after a killed one. Never put a file of your own there, and keep a
   `-journal` with its project: it is needed to read the state before the killed save.
-* A failed `write` leaves no `<path>-temp`. One thing can stay on Windows: a path like `a:b` names a
-  stream of the file `a`, so the refused save leaves an empty `a` if there was none.
+* A failed `write` leaves no `<path>-temp`. One thing can stay on Windows: a path like `ab:c` names a
+  stream of the file `ab`, so the refused save leaves an empty `ab` if there was none.
 * Ownership: `read` and `write` allocate what they return with the allocator they are given; free it
   with `contents_destroy` and `seen_destroy` and the same allocator. An `Error` owns nothing, and
   after an error there is nothing new to free.

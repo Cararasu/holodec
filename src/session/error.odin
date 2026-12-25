@@ -6,15 +6,21 @@ import "core:os"
 import "core:strings"
 import "../facts"
 import "../loader"
+import "../project"
 
 // For decisions: an exit code, an HTTP status, what to offer the user. The text says the rest.
 Error_Kind :: enum u8 {
 	None,
-	No_Input,       // open: no binary given
-	Binary_Unread,  // open: see os_err
+	No_Input,       // open: no binary given, neither by itself nor in a project
+	Two_Projects,   // open: binary_path is a project file, and state_path names another one
+	Binary_Unread,  // open: see os_err, or container if it is too large (also as bytes) or a folder
 	Binary_Invalid, // open: see load
 	Device,         // open: the device is unknown, or the core of the binary is not supported
-	State,          // the state file cannot be read or written, or is invalid; see project
+	Binary_Changed, // open: the binary is not the one in the project
+	State,          // the state file cannot be read or written, or is invalid; see container, project
+	State_Changed,  // save: another program has changed, made or removed the file; nothing was saved
+	State_Locked,   // another program is using the file; a save has done nothing. See container
+	State_Old,      // save: the state file is an old JSON file, which is never written
 	No_State_File,  // a state file is needed, but no name for one is known
 	Fact,           // open: a bug in holodec, the store refused an entry of the file; see fact
 }
@@ -26,7 +32,8 @@ Error :: struct {
 	text:      string, // one line for the user, without a newline at the end
 	os_err:    os.Error,            // Binary_Unread
 	load:      loader.Load_Error,   // Binary_Invalid
-	project:   facts.Project_Error, // State; has an os_err of its own
+	container: project.Error,       // State_Changed, _Locked; State: this one or `project`
+	project:   facts.Project_Error, // State: the decisions, or an old JSON file; has an os_err of its own
 	fact:      facts.Error,         // Fact
 	allocator: mem.Allocator,       // of text: the one given to open
 }
@@ -67,16 +74,42 @@ load_error :: proc(name: string, load_err: loader.Load_Error, bin: ^loader.Binar
 	return
 }
 
+// `member` is DECISIONS_PATH for the decisions in a project, "" for a file that holds nothing else.
 @(private)
-state_error :: proc(path: string, project_err: facts.Project_Error) -> Error {
+state_error :: proc(path: string, project_err: facts.Project_Error, member := "") -> Error {
 	sb := strings.builder_make(context.temp_allocator)
+	if member != "" do fmt.sbprintf(&sb, "%s: ", member)
 	facts.write_project_error(&sb, project_err)
 	err := make_error(.State, "%s: %s", path, strings.to_string(sb))
 	err.project = project_err
 	return err
 }
 
+// The text ends with what to do about the kinds that are no fault of the file.
+@(private)
+container_error :: proc(path: string, container_err: project.Error, saving := false) -> Error {
+	kind := Error_Kind.State
+	way_out := ""
+	#partial switch container_err.kind {
+	case .Exists, .Changed_On_Disk:
+		kind, way_out = .State_Changed, "; nothing was saved, open the file again to see what it has now"
+		if is_gone(container_err) do way_out = "; nothing was saved, put it back or overwrite, which makes it again"
+	case .Locked:
+		kind, way_out = .State_Locked, saving ? "; nothing was saved, try again" : "; try again"
+	}
+	sb := strings.builder_make(context.temp_allocator)
+	project.write_error(&sb, container_err)
+	err := make_error(kind, "%s: %s%s", path, strings.to_string(sb), way_out)
+	err.container = container_err
+	return err
+}
+
+// Whether a save was refused because the file is not there any more.
+is_gone :: proc(container_err: project.Error) -> bool {
+	return container_err.kind == .Changed_On_Disk && container_err.revision == 0
+}
+
 @(private)
 no_state_file_error :: proc() -> Error {
-	return make_error(.No_State_File, "no state file: neither its name nor the name of the binary is given")
+	return make_error(.No_State_File, "no state file: its name is not given")
 }

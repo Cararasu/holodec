@@ -24,16 +24,17 @@
 package session
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
-import "core:os"
-import "core:slice"
 import "core:strings"
+import "core:time"
 import "../avr"
 import "../blocks"
 import "../facts"
 import "../functions"
 import "../loader"
+import "../project"
 
 // Decisions of the user that are no facts. They are not saved yet, see save.
 Option :: enum u8 {
@@ -46,21 +47,42 @@ Options :: bit_set[Option; u8]
 // The default of Session.growth_limit. A program that is analysed once never gets there.
 GROWTH_LIMIT :: 4096
 
-// What to open. Only a binary is needed, as a path or as bytes. The caller keeps all of it;
-// the session has its own copies.
+// The project of fw.hex is fw.hex.holodec.
+PROJECT_SUFFIX :: ".holodec"
+
+// The old JSON file of a project P is P.json, if P ends in PROJECT_SUFFIX.
+@(private)
+OLD_SUFFIX :: ".json"
+
+// What to open: a binary, a project file (which has the binary in it), or both. The caller keeps all
+// of it; the session has its own copies.
 Open_Options :: struct {
+	// The binary, or a project file: what a file is, its first bytes say and not its name. "": the
+	// binary is in the project at state_path.
 	binary_path:      string,
 	// The bytes of the binary; nil: read binary_path. Any slice counts as given, also an empty one
-	// (an empty upload is not a valid binary, and must not make open read a file). With bytes,
-	// binary_path is only a name, for error texts and for the default state path, and may be "".
+	// (an empty upload is not a valid binary, and must not make open read a file). Bytes are always a
+	// binary, never a project. With bytes, binary_path is only a name, for error texts and for the
+	// project, and may be "". No file is looked for by that name: an upload called fw.hex must not pick
+	// up a fw.hex.holodec that lies in the current folder. So without state_path there is no state
+	// file then. More than project.BINARY_MAX bytes are refused, here and in a file, as no project could
+	// hold them.
 	binary:           Maybe([]u8),
-	// The file with the saved decisions, today a project file (facts/project.odin).
-	// "": <binary_path>.holodec.json, or no state file if binary_path is "" too.
+	// The file with the saved decisions: a project (package project), or an old JSON file
+	// (facts/project.odin), which can only be read. Not allowed if binary_path is a project.
+	// "": binary_path if that is a project, else <binary_path>.holodec. If there is no such file, but
+	// an old one with .json behind the name, that one is read, and save makes the project. The same
+	// goes for a name given here, but only if it ends in .holodec.
 	state_path:       string,
 	state_must_exist: bool, // otherwise a missing state file is the same as an empty one
+	// Use the given binary although the project has another one, with all saved decisions. The next save
+	// puts it into the project, and the old one is gone.
+	replace_binary:   bool,
 	device:           string, // see avr.resolve_config; "": the core an ELF names, if any
 	overrides:        avr.Overrides,
 	options:          Options,
+	// How long open and save wait for a program that uses the file; nil: project.WAIT_MAX.
+	lock_wait:        Maybe(time.Duration),
 }
 
 // An open binary with its facts and results. It is all there to be read between calls, with the
@@ -85,11 +107,17 @@ Session :: struct {
 	analysis:     functions.Analysis, // the results; empty before the first update
 	names:        map[u64]string,  // symbol names in program memory, see loader.symbol_names
 
-	binary_path:  string,          // as given, may be ""
+	binary_path:  string,          // as given; "" for bytes without a name, and if the project has the binary
+	binary_name:  string,          // what the binary is called in a project, see project.safe_binary_name
 	binary_data:  []u8,            // the binary, byte for byte
-	state_path:   string,          // "" if there is no state file
-	state_loaded: bool,            // open has read a state file
+	state_path:   string,          // the file save writes, "" if there is none
+	state_from:   string,          // the file open has read, "" if there was none
 	state_facts:  int,             // how many user facts it had
+	state_note:   string,          // what the user should know about these files, "" if nothing; see save
+	state_is_old: bool,            // state_path is an old JSON file, so save refuses
+	revision:     i64,             // of the project as last read or saved, 0 before there is one
+	seen:         project.Seen,    // the same: what a save compares the file with
+	lock_wait:    time.Duration,   // may be changed at any time
 	device:       string,          // these three as given to open, fixed until close
 	overrides:    avr.Overrides,
 	options:      Options,
@@ -102,13 +130,18 @@ Session :: struct {
 	allocator:    mem.Allocator,
 }
 
-// Reads the state file and the binary, and collects the facts in this order: the saved decisions,
-// then the entries of the file and the device (add_seeds). So saved suppressions and disabled
-// sources apply to the entries. Nothing is analysed yet, as the caller may want to change facts
-// first: the results are empty until update.
+// Reads the state file and the binary, which may both be in one project, and collects the facts in
+// this order: the saved decisions, then the entries of the file and the device (add_seeds). So saved
+// suppressions and disabled sources apply to the entries. Nothing is analysed yet, as the caller may
+// want to change facts first: the results are empty until update.
 //
 // On an error the session is nil and all that is left to free is the error, with error_destroy.
-// If several inputs are bad, the state file is reported first, then the binary, then the device.
+// If several inputs are bad, the state file is reported first, then the binary, then the device. But a
+// binary that another program is using comes before the state file, as it may be a project itself.
+//
+// If the project was made with another binary than the given one, the error is .Binary_Changed, unless
+// replace_binary is set: saved facts are addresses, and in another build they can point at other code.
+// An old JSON file does not know its binary, so it is not checked.
 open :: proc(o: Open_Options, allocator := context.allocator) -> (^Session, Error) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
@@ -135,8 +168,12 @@ close :: proc(s: ^Session) {
 	delete(s.names) // its strings belong to bin
 	loader.binary_destroy(&s.bin)
 	delete(s.binary_path)
+	delete(s.binary_name)
 	delete(s.binary_data)
 	delete(s.state_path)
+	delete(s.state_from)
+	delete(s.state_note)
+	project.seen_destroy(&s.seen)
 	delete(s.device)
 	delete(s.device_note)
 	free(s)
@@ -232,19 +269,43 @@ update :: proc(s: ^Session) -> functions.Update_Error {
 	return err
 }
 
-// Writes the decisions to the state file, whatever it holds: the user facts, the suppressions and
-// the disabled sources. The device, the overrides and the options are not saved yet. On an error
-// an existing file is unchanged.
+// Writes the project to state_path: the binary, the user facts, the suppressions and the disabled
+// sources. The device, the overrides and the options are not saved yet. If the file has all that
+// already, nothing is written. Whoever gets the file gets the binary as well.
+//
+// The file must still be the one that this session has read or saved last (.State_Changed), so nobody
+// loses the changes of others. `overwrite` saves anyway, over any project that can be read; what others
+// have put into it is lost then, except for files in it that are not holodec's. If the file is gone,
+// `overwrite` makes it again.
+//
+// On an error the file is unchanged, or as somebody else has made it, and the session can go on: the
+// next save compares again.
+//
+// An old JSON file is never written: it stays beside the project that the first save makes, which
+// state_note then says, or if it was named by state_path the error is .State_Old. Every other save
+// clears state_note.
 //
 // It does not look at the results. A program that wants to refuse decisions that leave no entry
 // checks that itself, after update.
-save :: proc(s: ^Session) -> Error {
+save :: proc(s: ^Session, overwrite := false) -> Error {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
 	context = enter(s.allocator, &scratch)
 	if s.state_path == "" do return no_state_file_error()
-	if err := facts.project_save(&s.fs, s.state_path, s.fe.arch); err.kind != .None {
-		return state_error(s.state_path, err)
+	if s.state_is_old do return old_state_error(s)
+	decisions, err := facts.project_to_json(&s.fs, s.fe.arch, context.temp_allocator)
+	if err.kind != .None do return state_error(s.state_path, err)
+
+	first := !s.seen.exists
+	c := project.Contents{revision = s.revision, binary_name = s.binary_name, binary = s.binary_data, decisions = decisions}
+	if write_err := project.write(s.state_path, &c, &s.seen, s.allocator, overwrite, s.lock_wait); write_err.kind != .None {
+		return container_error(s.state_path, write_err, saving = true)
+	}
+	s.revision = c.revision
+	delete(s.state_note)
+	s.state_note = ""
+	if first && s.state_from != "" { // only an old JSON file is read without being the one to save to
+		s.state_note = fmt.aprintf("wrote %s with the decisions of %s, which is no longer used", s.state_path, s.state_from)
 	}
 	return {}
 }
@@ -265,18 +326,20 @@ enter :: proc(allocator: mem.Allocator, scratch: ^virtual.Arena) -> runtime.Cont
 // Fills the zero session `s`. On an error `s` is left as far as it got, for close.
 @(private = "file")
 open_into :: proc(s: ^Session, o: Open_Options) -> Error {
-	s.binary_path = strings.clone(o.binary_path)
-	s.state_path = state_path_for(o)
 	s.device = strings.clone(o.device)
 	s.overrides = o.overrides
 	s.options = o.options
 	s.growth_limit = GROWTH_LIMIT
+	s.lock_wait = o.lock_wait.? or_else project.WAIT_MAX
 	facts.store_init(&s.fs)
 
-	if err := load_state(s, o.state_must_exist); err.kind != .None do return err
-	if err := get_binary(s, o.binary); err.kind != .None do return err
+	if err := load_files(s, o); err.kind != .None do return err
 
-	name := s.binary_path != "" ? s.binary_path : "binary"
+	name := s.binary_path
+	if name == "" {
+		name = "binary"
+		if o.binary == nil do name = fmt.tprintf("%s: %s%s", s.state_path, project.BINARY_DIR, s.binary_name)
+	}
 	load_err: loader.Load_Error
 	s.bin, load_err = loader.load(s.binary_data, avr.PMEM, {.Read, .Exec}, avr.elf_config())
 	if load_err != nil do return load_error(name, load_err, &s.bin)
@@ -354,46 +417,6 @@ rebuild_facts :: proc(s: ^Session, from: ^facts.Store) -> facts.Error {
 	s.fs = fs // may be moved: nothing points into a store but its readers
 	start_analysis(s)
 	return .None
-}
-
-// The name of the state file, "" for none. The only place that knows the default.
-@(private = "file")
-state_path_for :: proc(o: Open_Options) -> string {
-	if o.state_path != "" do return strings.clone(o.state_path)
-	if o.binary_path != "" do return facts.project_path(o.binary_path)
-	return ""
-}
-
-// Reads the decisions into the still empty fact store.
-@(private = "file")
-load_state :: proc(s: ^Session, must_exist: bool) -> Error {
-	if s.state_path == "" do return must_exist ? no_state_file_error() : {}
-	err := facts.project_load(&s.fs, s.state_path, avr.architecture())
-	if err.kind == .Not_Found && !must_exist do return {}
-	if err.kind != .None do return state_error(s.state_path, err)
-	s.state_loaded = true
-	s.state_facts = len(facts.user_facts(&s.fs, context.temp_allocator))
-	return {}
-}
-
-// Puts the bytes of the binary into the session. The only place that knows where they can come
-// from: the caller, then the file at the path.
-@(private = "file")
-get_binary :: proc(s: ^Session, given: Maybe([]u8)) -> Error {
-	if data, ok := given.?; ok { // not data != nil: an empty slice can be nil
-		s.binary_data = slice.clone(data)
-		return {}
-	}
-	if s.binary_path == "" do return make_error(.No_Input, "no binary given")
-	data, read_err := os.read_entire_file(s.binary_path, context.allocator)
-	if read_err != nil {
-		delete(data)
-		err := make_error(.Binary_Unread, "cannot read %s: %v", s.binary_path, read_err)
-		err.os_err = read_err
-		return err
-	}
-	s.binary_data = data
-	return {}
 }
 
 // The user fact on `key` that is not retracted; there is at most one.

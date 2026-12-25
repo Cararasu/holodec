@@ -35,8 +35,8 @@ write_listing :: proc(sb: ^strings.Builder, s: ^Session, show_ir := false) {
 	for addr in d.failed {
 		fmt.sbprintfln(sb, "; could not lift 0x%04x: %s", addr, blocks.instr(&s.code, s.code.by_addr[addr]).text)
 	}
-	if s.state_loaded {
-		fmt.sbprintfln(sb, "; project: %s (%d user fact%s)", s.state_path, s.state_facts, s.state_facts == 1 ? "" : "s")
+	if s.state_from != "" {
+		fmt.sbprintfln(sb, "; project: %s (%d user fact%s)", s.state_from, s.state_facts, s.state_facts == 1 ? "" : "s")
 	}
 	if s.bin.format == .Elf do write_elf_lines(sb, &s.bin)
 	if len(s.bin.symbols) > 0 {

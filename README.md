@@ -40,6 +40,21 @@ build/holodec.exe workingdir/fibrec.hex -ir
 build/holodec.exe workingdir/fibrec.elf -functions
 ```
 
+## Projects
+
+`-save` keeps your corrections in one project file, `<file>.holodec`:
+
+```
+build/holodec.exe fw.hex -noreturn=0x106 -save   # writes fw.hex.holodec
+build/holodec.exe fw.hex                         # reads it
+build/holodec.exe fw.hex.holodec                 # the same, without fw.hex
+```
+
+It is a zip file with the binary in it, so **whoever gets the project gets the firmware**. Saved facts
+are addresses, so another build of the binary is refused; `-replace-binary` uses it anyway, and with
+`-save` puts it in the place of the old one. The older `<file>.holodec.json` is still read. The first
+`-save` makes a project from it and leaves it as it is.
+
 ## License
 
 See [LICENSE](LICENSE).

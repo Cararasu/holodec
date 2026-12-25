@@ -11,9 +11,11 @@ import "session"
 // code. Everything else belongs in the library, where other programs can use it too.
 
 USAGE :: `usage: holodec <file> [options]
+       holodec <project> [options]
 
 Decodes an AVR image (Intel HEX or AVR ELF, detected by content), lifts every reachable
-instruction and prints basic blocks, with the functions they belong to.
+instruction and prints basic blocks, with the functions they belong to. A project is a file
+written by -save: it has the image in it, so it is enough on its own.
 
 options:
   -ir           print the lifted IR under each instruction
@@ -43,13 +45,20 @@ from the project file):
   -no-proven      ignore what the analysis has proven, namely that functions never return.
                   More code is reached then, so entries may be guessed differently
   -facts          print every fact with its source and state after the blocks
-  -project=FILE   project file with saved facts (default: <file>.holodec.json,
-                  read if it exists)
-  -save           write the user facts, suppressions and disabled sources to the project
-                  file; nothing is written without it. -no-heuristic and -no-proven are
-                  disabled sources. -no-guess, -no-default-entry, -device and the overrides
-                  are not saved: give them again. To undo a saved decision, edit or delete
-                  the file.
+  -project=FILE   project file with saved facts (default: <file>.holodec, read if it
+                  exists). If FILE ends in .holodec and is missing, but there is an old
+                  FILE.json, that one is read. One of them must exist, unless -save makes
+                  FILE. Without <file>, FILE must exist, and the image in it is used
+  -save           write the project file: the image, the user facts, suppressions and
+                  disabled sources; nothing is written without it. Whoever gets the project
+                  gets the firmware, too. -no-heuristic and -no-proven are disabled
+                  sources. -no-guess, -no-default-entry, -device and the overrides are not
+                  saved: give them again. To undo a saved decision, edit decisions.json in
+                  the project, a zip file, or delete the project. An old <file>.holodec.json
+                  stays as it is and is not used any more
+  -replace-binary  use <file> although the project has another image, with all saved facts
+                  (their addresses may be wrong now). With -save it goes into the project
+                  and the old image is gone: copy the project first
 `
 
 main :: proc() {
@@ -75,6 +84,7 @@ main :: proc() {
 		case arg == "-no-isa-check":     input.overrides.no_isa_check = true
 		case arg == "-no-default-entry": input.options += {.No_Default_Entry}
 		case arg == "-no-guess":         input.options += {.No_Guesses}
+		case arg == "-replace-binary":   input.replace_binary = true
 		case strings.has_prefix(arg, "-device="):
 			input.device = arg[len("-device="):]
 			if input.device == "" {
@@ -105,13 +115,14 @@ main :: proc() {
 		}
 	}
 	// The default project file is optional; one named with -project must exist, unless -save is
-	// about to create it.
-	input.state_must_exist = input.state_path != "" && !save
+	// about to create it, for which it needs a binary.
+	input.state_must_exist = input.state_path != "" && (!save || input.binary_path == "")
 
 	s, open_err := session.open(input)
 	if open_err.kind != .None do exit_with(open_err)
 	defer session.close(s)
 	if s.device_note != "" do fmt.eprintln(s.device_note)
+	if s.state_note != "" do fmt.eprintln(s.state_note)
 
 	for flag in flags {
 		if err := session.apply_flag(s, flag); err != .None {
@@ -144,6 +155,7 @@ main :: proc() {
 	// Saved before anything is printed: a run that cannot save prints only the error.
 	if save {
 		if err := session.save(s); err.kind != .None do exit_with(err)
+		if s.state_note != "" do fmt.eprintln(s.state_note)
 	}
 
 	session.write_listing(&out, s, show_ir)
@@ -158,15 +170,21 @@ main :: proc() {
 // Ends the process, which also frees everything that main holds.
 exit_with :: proc(err: session.Error) -> ! {
 	fmt.eprintln(err.text)
+	if session.is_gone(err.container) {
+		fmt.eprintln("the command line cannot overwrite: put the file back and run the same command again")
+	} else if err.kind == .State_Changed {
+		// For a person at the command line that is all it takes to "open the file again".
+		fmt.eprintln("run the same command again: it reads the file as it is now and applies the options to it")
+	}
 	os.exit(exit_code(err.kind))
 }
 
-// 2 when no input file is given or the device cannot be used, like the usage errors above; 1 for
-// everything else. Not every 2 can be mended with other arguments: an ELF for avrtiny gives
-// .Device whatever -device says.
+// 2 when no input file or one project too many is given, or the device cannot be used, like the usage
+// errors above; 1 for everything else. Not every 2 can be mended with other arguments: an ELF for
+// avrtiny gives .Device whatever -device says.
 exit_code :: proc(kind: session.Error_Kind) -> int {
 	#partial switch kind {
-	case .No_Input, .Device:
+	case .No_Input, .Two_Projects, .Device:
 		return 2
 	}
 	return 1
