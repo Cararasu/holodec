@@ -42,8 +42,9 @@ build/holodec.exe workingdir/fibrec.elf -functions
 
 ## Website
 
-`holodec-web` is a second program that shows the results in the browser. The page itself is still a
-placeholder.
+`holodec-web` is a second program that shows the results in the browser: the functions with a search, the
+instructions of one of them or of the whole program, with links to where each block goes, and beside them who
+calls it, what it calls, and the facts with their source.
 
 ```
 odin build holodec-web -out:build/holodec-web.exe -vet -strict-style
@@ -54,6 +55,12 @@ It prints the address to open, usually http://127.0.0.1:8017/, and runs until Ct
 it picks a free one; `-port=N` picks one yourself. The options about the device, the entries and the facts
 are those of `holodec`. It changes no file: corrections are saved with `holodec`, also while it runs, as it loads
 a project again that has changed. After a new build of the firmware itself start it again.
+
+In the page the arrow keys move through the list of functions and through the instructions. "IR" shows what each
+instruction does. The address of the page always says where you are, so bookmarks and going back work. "Whole
+program" is the listing that `holodec` prints, with the data about the device, the memory and the warnings. Its
+blocks are also split where other functions jump in, so a function can have more of them there. The graph of a
+function is not there yet.
 
 It can be reached only from the same computer, and refuses requests that come from other websites. **Other
 users and programs on this computer can open it, too,** and see the firmware as long as it runs.

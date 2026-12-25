@@ -4,11 +4,43 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>holodec</title>
+<link rel="icon" href="/icon.png">
 <link rel="stylesheet" href="/app.css">
-<script src="/app.js" defer></script>
+<script src="/app.js" type="module"></script>
 </head>
 <body>
+<header>
 <h1>holodec</h1>
-<p id="status">Loading</p>
+<span id="file" class="cut"></span>
+<span id="device"></span>
+<div class="messages">
+<a id="warnings" hidden></a>
+<span id="message" role="status">Loading</span>
+</div>
+</header>
+<nav aria-label="Functions">
+<div class="search"><input id="search" type="search" placeholder="Name or address" aria-label="Search functions" autocomplete="off" spellcheck="false"></div>
+<div id="functions"></div>
+<p id="no-match" hidden>No function matches.</p>
+</nav>
+<main>
+<div class="bar">
+<h2 id="title" class="cut"></h2>
+<span id="summary"></span>
+<div id="pages"></div>
+<div class="switches">
+<div class="switch"><button id="ir" type="button" aria-pressed="false" title="Show what each instruction does, in the intermediate language of holodec">IR</button></div>
+<div id="views" class="switch" role="group" aria-label="View" hidden>
+<button id="view-listing" type="button" aria-pressed="true">Listing</button>
+<button id="view-graph" type="button" aria-pressed="false" disabled title="Not available yet">Graph</button>
+</div>
+</div>
+</div>
+<div id="code"></div>
+</main>
+<aside aria-label="Details">
+<div id="selected" aria-live="polite"></div>
+<div id="about"></div>
+</aside>
 </body>
 </html>

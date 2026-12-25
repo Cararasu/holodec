@@ -743,7 +743,7 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 
 | path | answer |
 |---|---|
-| `/`, `/app.css`, `/app.js` | the files in `src/web/static`, which are built into the program (`STATIC_FILES`) |
+| `/`, `/app.css`, `/app.js` and others | the files in `src/web/static`, which are built into the program (`STATIC_FILES`) |
 | `/api/state` | `binary`, `project` (the file the decisions were read from, or null), its `revision`, `reload_error` or null |
 | `/api/program` | `program`, `warnings`, `symbols`, `call_graph`, and `functions` without their blocks |
 | `/api/function?entry=0x0610[&ir=1]` | `function` with its own blocks, and its `instructions` |
@@ -785,6 +785,29 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 * **Text from binaries is hostile.** The server puts it only into JSON. The page may only use `textContent` and
   `createElement` for it; `web_page_has_nothing_forbidden` searches the files for anything else, for scripts inside
   the page, and for addresses of other websites.
+
+### The page
+
+Plain JavaScript modules without a build step. `app.js` draws what the address says and notices keys, clicks and
+new states; `place.js` has the address and all links, `data.js` what the server has said, `code.js` the blocks,
+`details.js` the right side, `dom.js` making elements.
+
+* **All state is in the address:** `#f=ENTRY&i=INSTRUCTION` or `#l=ADDRESS`, `&ir=1`, `&view=graph`. Addresses are parsed as
+  numbers before they are used. Selecting an instruction replaces the entry in the history, links add one. How far the
+  code was scrolled is kept in the entry, too.
+* **Text from the server** becomes a text node in `el`, or goes through `show`: control characters and those that
+  change the direction are shown as `\x01` and `\u202e`, and the backslash is doubled, as in `write_decision`; so are characters that cannot be
+  seen. A function whose name starts with a digit or is 4 or more hexadecimal digits is `0x010c (at 0x0104)`, and its name never
+  replaces the address in an instruction. So it is with names that look like what the page writes itself: `fn_0104` for a function
+  without a name, and `(at 0x0104)` at the end.
+* **One state at a time:** everything but the functions' own blocks and the IR is loaded at the start, and all of it
+  again when `/api/state` differs or the server was gone for a while. An answer with another `state` is not shown.
+  If only a function or its IR cannot be loaded, just that is asked for again, with the next `/api/state`.
+  The listing is needed as a whole because only its blocks say which functions share an instruction.
+* **The function view shows `functions[].blocks`, the whole program `listing.blocks`,** so one block of a function
+  can be several there. "partly shared" is a block that others have only a part of.
+* **Another view of a function** is an entry in `views` (`app.js`) that makes elements from its blocks. With rows from
+  `instructionRow` selecting, arrow keys and scrolling to the instruction work in it. Its button is in `index.html`.
 
 ### The server
 

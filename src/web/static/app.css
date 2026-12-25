@@ -1,4 +1,186 @@
+/* The colours. Dark ones follow below. */
 :root {
 	color-scheme: light dark;
-	font-family: system-ui, sans-serif;
+	--page: #fff;
+	--side: #e4efe9;
+	--text: #12211b;
+	--dim: #4d6359;
+	--line: #bccfc5;
+	--main: #0c5b41;    /* header, selected function, pressed switch */
+	--on-main: #fff;
+	--edge: #0c5b41;    /* the frame of the switches */
+	--hit: #fff0b8;     /* selected instruction */
+	--link: #0b57c2;
+	--warn: #a33a00;
+	--mono: Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--page: #101614;
+		--side: #18221e;
+		--text: #dfebe5;
+		--dim: #9db1a8;
+		--line: #31423a;
+		--main: #0f6448;
+		--edge: #3d8a6c;
+		--hit: #4a3f12;
+		--link: #8dbbff;
+		--warn: #ffab7a;
+	}
+}
+
+* { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+	margin: 0;
+	background: var(--page);
+	color: var(--text);
+	font: 15px/1.5 system-ui, "Segoe UI", sans-serif;
+	display: grid;
+	/* In a window that is too low for these rows the page itself scrolls */
+	grid-template: auto minmax(300px, 1fr) / 260px minmax(0, 1fr) 300px;
+	grid-template-areas: "top top top" "functions main details";
+}
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; }
+a { color: var(--link); text-underline-offset: 3px; }
+code, h2, .ins, .name, .fn b { font-family: var(--mono); }
+small { color: var(--dim); font-size: 13px; }
+p { margin: 2px 0; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
+.cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.warn { color: var(--warn); }
+.empty { padding-top: 14px; }
+
+/* Header */
+header {
+	grid-area: top;
+	background: var(--main);
+	color: var(--on-main);
+	padding: 10px 16px;
+	display: flex;
+	gap: 4px 20px;
+	align-items: baseline;
+	font-size: 14px;
+}
+h1 { font-size: 19px; line-height: 1.5; margin: 0; }
+h1, #device { flex: none; }
+#file { max-width: 40%; }
+.messages { flex: 1 1 40%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 20px; }
+.messages a { color: inherit; }
+#message { max-height: 6em; overflow: auto; overflow-wrap: anywhere; }
+header :focus-visible { outline-color: var(--on-main); }
+
+/* Functions */
+nav { grid-area: functions; background: var(--side); overflow: auto; padding: 0 12px 12px; }
+.search { position: sticky; top: 0; z-index: 1; background: var(--side); padding: 12px 0 4px; }
+input {
+	width: 100%;
+	font: inherit;
+	font-size: 16px;
+	padding: 7px 10px;
+	border: 1px solid var(--line);
+	border-radius: 4px;
+	background: var(--page);
+	color: inherit;
+}
+input::placeholder { color: var(--dim); opacity: 1; }
+.fn {
+	display: grid;
+	grid-template-columns: 1fr auto;
+	gap: 0 8px;
+	margin-top: 3px;
+	padding: 7px 9px;
+	border-radius: 4px;
+	color: inherit;
+	text-decoration: none;
+	scroll-margin: 60px 0 12px;
+}
+.fn b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fn.whole b { font-family: inherit; }
+.fn:hover { background: var(--page); }
+.fn[aria-current] { background: var(--main); color: var(--on-main); }
+.fn[aria-current] small { color: inherit; }
+
+/* The middle: only the code moves, the bar stays */
+main { grid-area: main; display: grid; grid-template-rows: auto minmax(0, 1fr); padding-left: 20px; }
+.bar {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 16px;
+	align-items: center;
+	margin-right: 20px;
+	padding: 12px 0;
+	min-height: 62px;
+	border-bottom: 1px solid var(--line);
+}
+h2 { font-size: 21px; font-weight: 600; line-height: 1.4; margin: 0; }
+.pages { display: flex; gap: 12px; }
+.switches { margin-left: auto; display: flex; gap: 10px; }
+.switch { display: flex; border: 1px solid var(--edge); border-radius: 4px; }
+.switch button { padding: 6px 14px; border-radius: 2px; }
+.switch button[aria-pressed=true] { background: var(--main); color: var(--on-main); }
+.switch button:disabled { color: var(--dim); cursor: default; }
+#code { overflow: auto; padding: 2px 20px 40px 0; }
+
+.block { padding: 12px 0 2px; }
+.block h3 { font: 600 14px/1.5 var(--mono); margin: 0 0 2px; color: var(--dim); }
+.block .entry { font-size: 16px; }
+.ins {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	gap: 0 18px;
+	padding: 2px 8px;
+	border-radius: 3px;
+	font-size: 14px;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	cursor: default;
+	scroll-margin: 24px;
+}
+.ins button { color: var(--dim); }
+.ins:hover { background: var(--side); }
+.ins[aria-current] { background: var(--hit); }
+.ins[aria-current] button { color: inherit; }
+.ins button:focus-visible { outline: 0; }
+.ins:has(button:focus-visible) { outline: 2px solid var(--link); }
+.ir { grid-column: 2; color: var(--dim); font-size: 13px; padding: 0 0 4px 18px; }
+.next { font-size: 13px; color: var(--dim); padding: 0 8px; overflow-wrap: anywhere; }
+
+.long-name {
+	display: inline-block;
+	max-width: min(30em, 100% - 2em);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	vertical-align: bottom;
+}
+
+/* Details */
+aside { grid-area: details; background: var(--side); overflow: auto; padding: 14px 16px; }
+aside h3 { font-size: 14px; margin: 18px 0 4px; color: var(--dim); }
+#selected h3:first-child { margin-top: 0; }
+aside p { overflow-wrap: anywhere; }
+.fact { border-top: 1px solid var(--line); padding: 7px 0; }
+.fact small { display: block; }
+.lost { color: var(--dim); }
+.long { max-height: 9em; overflow: auto; overflow-wrap: anywhere; }
+summary { cursor: pointer; color: var(--link); }
+dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 12px; margin: 0; }
+dt { color: var(--dim); }
+dd { margin: 0; overflow-wrap: anywhere; }
+dd code { font-size: 13px; }
+
+@media (max-width: 900px) {
+	body {
+		grid-template: auto minmax(300px, 1fr) max(38vh, 200px) / 200px minmax(0, 1fr);
+		grid-template-areas: "top top" "functions main" "details details";
+	}
+}
+@media (max-width: 600px) {
+	header { flex-wrap: wrap; }
+	body {
+		grid-template: auto max(24vh, 160px) minmax(300px, 1fr) max(28vh, 200px) / minmax(0, 1fr);
+		grid-template-areas: "top" "functions" "main" "details";
+	}
 }

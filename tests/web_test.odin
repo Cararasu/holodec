@@ -561,6 +561,46 @@ web_out_of_memory :: proc(t: ^testing.T) {
 
 // --- the files of the page --------------------------------------------------------------
 
+@(private = "file")
+is_name :: proc(c: u8) -> bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$'
+}
+
+@(private = "file")
+is_quote :: proc(c: u8) -> bool { return c == '"' || c == '\'' || c == '`' }
+
+@(private = "file")
+skip_space :: proc(text: string, at: int) -> int {
+	i := at
+	for i < len(text) && strings.is_ascii_space(rune(text[i])) do i += 1
+	return i
+}
+
+// The files that a script imports: from "x", import "x", import("x"). "" for import(x), which nobody can check.
+@(private = "file")
+imports_of :: proc(text: string) -> (found: [dynamic]string) {
+	found.allocator = context.temp_allocator
+	for i := 0; i < len(text); {
+		if !is_name(text[i]) {
+			i += 1
+			continue
+		}
+		start := i
+		for i < len(text) && is_name(text[i]) do i += 1
+		word, next := text[start:i], skip_space(text, i)
+		if word != "from" && word != "import" do continue
+		call := word == "import" && next < len(text) && text[next] == '('
+		if call do next = skip_space(text, next + 1)
+		if next < len(text) && is_quote(text[next]) {
+			end := strings.index_byte(text[next + 1:], text[next])
+			append(&found, end < 0 ? "" : text[next + 1:][:end])
+		} else if call {
+			append(&found, "")
+		}
+	}
+	return
+}
+
 // What could turn text from a binary into markup or code, or ask another website. Text of the page
 // itself must do without these words, too. Comments count: this is no parser.
 @(private = "file")
@@ -570,20 +610,11 @@ forbidden_in_page :: proc(text: string) -> (found: [dynamic]string) {
 	lower := strings.to_lower(text)
 	for word in ([?]string{
 		"innerhtml", "outerhtml", "insertadjacenthtml", "sethtml", "parsehtml", "document.write", "createcontextualfragment", "domparser", "srcdoc",
-		"http", "://", "\"ws:", "'ws:", "`ws:", "\"wss:", "'wss:", "`wss:", "javascript:", "data:", "@import", "\"//", "'//", "`//", "url(//", "=//", "<style", "<base",
+		"http", "://", "\"ws:", "'ws:", "`ws:", "\"wss:", "'wss:", "`wss:", "javascript:", "@import", "\"//", "'//", "`//", "url(//", "=//", "<style", "<base",
 	}) {
 		if strings.contains(lower, word) do append(&found, word)
 	}
 
-	is_name :: proc(c: u8) -> bool {
-		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$'
-	}
-	is_quote :: proc(c: u8) -> bool { return c == '"' || c == '\'' || c == '`' }
-	skip_space :: proc(text: string, at: int) -> int {
-		i := at
-		for i < len(text) && strings.is_ascii_space(rune(text[i])) do i += 1
-		return i
-	}
 	// Whole words, as "retrieval" and "isFunction(" are harmless, and so is `const on = 1`.
 	for i := 0; i < len(text); {
 		if !is_name(text[i]) {
@@ -602,6 +633,8 @@ forbidden_in_page :: proc(text: string) -> (found: [dynamic]string) {
 		}
 		switch {
 		case word == "eval":                     append(&found, "eval")
+		case strings.equal_fold(word, "data") && i < len(text) && text[i] == ':':
+			append(&found, "data:") // not Binary_Metadata:
 		case word == "Function" && follows == '(': append(&found, "Function(")
 		case (word == "setTimeout" || word == "setInterval") && argument != "":
 			append(&found, "a string as code")
@@ -636,23 +669,34 @@ web_page_has_nothing_forbidden :: proc(t: ^testing.T) {
 		"<script>f()</script>", "<script src=\"/a.js\">f()</script>", "<SCRIPT >\n</SCRIPT>",
 		"fetch(\"https://marker.example\")", "<img src=\"//marker.example\">", "<img src=//marker.example>", "<a href=\"javascript:f()\">",
 		"Document.parseHTMLUnsafe(x)", "x.setHTMLUnsafe(y)", "new WebSocket(\"ws:marker.example\")", "open('ftp://marker.example')", "x[\"onclick\"] = f",
-		"x['onclick'] = f", "x.setAttribute(\"onclick\", y)", "x.setAttribute( 'ONCLICK', y)", "setTimeout(\"f()\", 1)", "window.setInterval( `f()`, 1)",
+		"x['onclick'] = f", "x.setAttribute(\"onclick\", y)", "x.setAttribute( 'ONCLICK', y)", "<img src=data:x>", "'DATA:text/html,x'", "setTimeout(\"f()\", 1)", "window.setInterval( `f()`, 1)",
 	}) {
 		testing.expectf(t, len(forbidden_in_page(bad)) > 0, "not found: %s", bad)
 	}
 	for good in ([?]string{
 		"x.textContent = name", "retrieval(x)", "isFunction(x)", "function(x) {}", "const on = 1, x = on", "<p class=\"on\">",
 		"<script src=\"/a.js\" defer></script>", "x.addEventListener(\"click\", f) // go on", "json = f()",
-		"setTimeout(f, 1)", "setTimeout(() => f(\"x\"), 1)", "x.setAttribute(\"class\", \"on\")", "x = {rows: 1}", "x[\"one\", 2]",
+		"setTimeout(f, 1)", "setTimeout(() => f(\"x\"), 1)", "x.setAttribute(\"class\", \"on\")", "x = {rows: 1}", "x[\"one\", 2]", "x = {Binary_Metadata: 1}",
 	}) {
 		found := forbidden_in_page(good)
 		testing.expectf(t, len(found) == 0, "found %v, but allowed: %s", found, good)
 	}
 
+	imports := imports_of("import {a} from \"./a.js\"; import './b.js'; import(`./c.js`); import ( x ); f(from, important(\"./d.js\"), import.meta)")
+	testing.expect(t, slice.equal(imports[:], []string{"./a.js", "./b.js", "./c.js", ""}))
+
 	for file in web.STATIC_FILES {
 		text := string(file.body)
 		found := forbidden_in_page(text)
 		testing.expectf(t, len(found) == 0, "%s has %v", file.path, found)
+		// A script that asks for one that is not there does not run at all, and the page stays empty.
+		if strings.has_prefix(file.content_type, "text/javascript") {
+			for target in imports_of(text) {
+				known := false
+				for other in web.STATIC_FILES do known ||= strings.has_prefix(target, "./") && other.path == target[1:]
+				testing.expectf(t, known, "%s imports \"%s\", which is not there", file.path, target)
+			}
+		}
 		if !strings.has_prefix(file.content_type, "text/html") do continue
 		// What the page asks for is there. style="..." would not work with our headers.
 		testing.expect(t, !strings.contains(text, " style="), "a style in the page")
@@ -669,7 +713,7 @@ web_page_has_nothing_forbidden :: proc(t: ^testing.T) {
 				n += 1
 			}
 		}
-		testing.expect(t, n >= 2, "the page has no script or no style")
+		testing.expect(t, n >= 3, "the page has no script, no style or no icon")
 	}
 
 	// Every file in the folder is served, so all of them were looked at.
