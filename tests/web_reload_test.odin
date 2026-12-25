@@ -538,12 +538,12 @@ web_reload_over_a_socket :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, err, nil) do return ""
 		defer net.close(socket)
 		testing.expect_value(t, net.set_option(socket, .Receive_Timeout, WAIT), nil)
-		_, send_err := net.send_tcp(socket, transmute([]u8)fmt.tprintf("GET /api/state HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", host, port))
+		send_err := send_all(socket, transmute([]u8)fmt.tprintf("GET /api/state HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", host, port))
 		testing.expect_value(t, send_err, nil)
 		text := strings.builder_make(context.temp_allocator)
 		buf: [4096]u8
 		for {
-			n, receive_err := net.recv_tcp(socket, buf[:])
+			n, receive_err := receive_some(socket, buf[:])
 			if receive_err != nil || n == 0 do return strings.to_string(text)
 			strings.write_bytes(&text, buf[:n])
 		}

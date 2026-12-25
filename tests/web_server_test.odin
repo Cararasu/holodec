@@ -68,8 +68,27 @@ connect :: proc(t: ^testing.T, r: ^Running, loc := #caller_location) -> (socket:
 
 @(private = "file")
 send :: proc(t: ^testing.T, socket: net.TCP_Socket, text: string, loc := #caller_location) {
-	_, err := net.send_tcp(socket, transmute([]u8)text)
+	err := send_all(socket, transmute([]u8)text)
 	testing.expectf(t, err == nil, "cannot send: %v", err, loc = loc)
+}
+
+// On Linux the system may interrupt a wait on a socket that has a time limit, with no fault of either side.
+// Then one has to try again, which core:net leaves to its caller.
+send_all :: proc(socket: net.TCP_Socket, data: []u8) -> net.TCP_Send_Error {
+	rest := data
+	for {
+		n, err := net.send_tcp(socket, rest)
+		rest = rest[n:]
+		if err != .Interrupted do return err
+	}
+}
+
+// Like net.recv_tcp, but goes on after an interruption, as send_all does.
+receive_some :: proc(socket: net.TCP_Socket, buf: []u8) -> (n: int, err: net.TCP_Recv_Error) {
+	for {
+		n, err = net.recv_tcp(socket, buf)
+		if err != .Interrupted do return
+	}
 }
 
 @(private = "file")
@@ -87,7 +106,7 @@ receive :: proc(t: ^testing.T, socket: net.TCP_Socket, has_body := true, loc := 
 	head_len, want := -1, 0
 	buf: [4096]u8
 	for head_len < 0 || strings.builder_len(text) < want {
-		n, err := net.recv_tcp(socket, buf[:])
+		n, err := receive_some(socket, buf[:])
 		if !testing.expectf(t, err == nil && n > 0, "the answer ends too early: %v after %q", err, strings.to_string(text), loc = loc) do return
 		strings.write_bytes(&text, buf[:n])
 		if head_len >= 0 do continue
