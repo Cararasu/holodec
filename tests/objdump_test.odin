@@ -90,8 +90,7 @@ Objdump_Expected_Mismatch :: struct {
 }
 
 // Empty: the relative-jump wrap at the end of flash, its only entries so far, is
-// fixed (avr.code_wrap). A slice, because the Odin linker rejects a reference to an
-// empty global array (its section is removed).
+// fixed (avr.code_wrap).
 objdump_expected_mismatches: []Objdump_Expected_Mismatch
 
 @(private = "file")

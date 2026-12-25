@@ -20,7 +20,7 @@ jobs:
       - uses: laytan/setup-odin@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          release: dev-2026-10
+          release: dev-2026-12a
 
       - name: Odin version
         run: odin version
@@ -64,7 +64,7 @@ jobs:
       - uses: laytan/setup-odin@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          release: dev-2026-10
+          release: dev-2026-12a
 
       - name: Odin version
         run: odin version
@@ -106,7 +106,7 @@ jobs:
       - uses: laytan/setup-odin@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          release: dev-2026-10
+          release: dev-2026-12a
 
       - name: Build the simavr harness
         run: make -C tools/oracle

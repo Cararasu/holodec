@@ -193,7 +193,7 @@ project_to_json :: proc(fs: ^Store, a: ^arch.Architecture, allocator := context.
 
 	b := strings.builder_make(allocator)
 	opt := json.Marshal_Options{spec = .JSON, pretty = true}
-	if json.marshal_to_builder(&b, file, &opt) != nil {
+	if json.marshal_to_builder(&b, file, opt) != nil {
 		strings.builder_destroy(&b)
 		return nil, {kind = .Encode_Failed}
 	}

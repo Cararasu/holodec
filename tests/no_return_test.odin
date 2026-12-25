@@ -1322,7 +1322,9 @@ random_prog_init :: proc(t: ^testing.T, x: ^Claim_Prog, p: ^Random_Prog, seeds: 
 	for fn in seeds do seed(t, x, fn, true)
 	for op, i in p {
 		if op.kind != .Call_Any do continue
-		targets := facts.Targets{addrs = {entry_of(op.a), entry_of(op.b)}, complete = true}
+		addrs := make([]u64, 2, context.temp_allocator)
+		addrs[0], addrs[1] = entry_of(op.a), entry_of(op.b)
+		targets := facts.Targets{addrs = addrs, complete = true}
 		_, err := facts.set_user(&x.fs, facts.make_key(.Call_Target, facts.call_site(addr_of(i))), targets)
 		testing.expect_value(t, err, facts.Error.None)
 	}

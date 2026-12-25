@@ -31,7 +31,7 @@ functions; `-functions` adds one line per function, `-facts` every fact with its
 
 ## Build
 
-Requires Odin `dev-2026-10` or a compatible nightly.
+Requires Odin `dev-2026-12a`. Older releases do not compile it.
 
 ```
 odin build src -out:build/holodec.exe -vet -strict-style

@@ -179,8 +179,7 @@ Oracle_Call_Allow_Entry :: struct {
 }
 
 // Empty: the relative-jump wrap at the end of flash, its only entries so far, is
-// fixed (avr.code_wrap). A slice, because the Odin linker rejects a reference to an
-// empty global array (its section is removed).
+// fixed (avr.code_wrap).
 oracle_call_allow_list: []Oracle_Call_Allow_Entry
 
 // How often a call-mode entry applied to a call, and how many failed calls it

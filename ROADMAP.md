@@ -43,7 +43,7 @@ These apply to every phase. A feature that breaks one of them is not done.
 - [x] Replace the old `README.md` with a short description of the new design; link
       `src/README.md` and this roadmap.
 - [x] CI: GitHub Actions running `odin build src -vet -strict-style` and `odin test tests` on
-      Windows and Linux. Pin the Odin nightly version used. (Pinned to release `dev-2026-10`; was `dev-2026-03` until 2026-12-24.)
+      Windows and Linux. Pin the Odin nightly version used. (Pinned to release `dev-2026-12a`; was `dev-2026-10` until 2026-12-25.)
 - [x] `ols.json` for the Odin language server in VS Code.
 
 **Exit:** CI is green on a clean checkout. (Done: first run green on ubuntu-latest and
@@ -462,10 +462,9 @@ Start only after phase 6 works for AVR.
   single-stepped, and `lds`/`sts` never use them. Pointer and stack accesses to them are
   refused by the harness and never single-stepped either. The lifter treats them as plain
   memory. Revisit when profiles mark volatile regions (1.3, phase 5).
-- **Odin version:** the code is developed on `dev-2026-10-nightly`, while CI pins release
-  `dev-2026-10`. The oracle client uses `core:os`
-  process and pipe calls, which may differ between releases; CI on the pinned release is the
-  check.
+- **Odin version:** the code is developed on release `dev-2026-12a`, which CI pins too. The
+  oracle client uses `core:os` process and pipe calls, which may differ between releases; CI is
+  the check.
 - **XMEGA-only `des`:** decoded, but not lifted and not single-stepped, and its operand is
   spelled differently from objdump (src/README.md "Known bugs").
 - **Scope creep:** types, a GUI and the second architecture are the usual time sinks. Each
@@ -535,8 +534,7 @@ Start only after phase 6 works for AVR.
   drop in entry precision from 97.4% to 90.5%, and in boundary F1 from 96.0% to 92.4%. A device
   profile avoids them; a fix would go into `src/avr/frontend.odin`.
 - **Odin `core:encoding/json` quirks:** the project parser works around an unchecked integer
-  parse (wraps on overflow), the missing nesting depth limit and lax `\u` escape handling.
-  Recheck these workarounds whenever the Odin version changes.
-- **Odin empty global arrays:** a global `[?]T{}` with no elements fails to link once code
-  refers to it ("relocating against symbol that is in a removed section"), so the empty
-  allow-lists in `tests/` are nil slices. Recheck when the Odin version changes.
+  parse (wraps on overflow) and `\u` escapes of a lone surrogate, which become U+FFFD. Rechecked
+  with `dev-2026-12a`: both are still there. That release limits the nesting depth and refuses
+  malformed `\u` escapes by itself; the parser's own checks for them stay. Recheck when the Odin
+  version changes.
