@@ -680,8 +680,11 @@ Package `session` decides which file that is.
   and the caller's path for texts.
 * **Links are not followed by a save.** A project that is reached through a symlink becomes a regular
   file in the place of the link on the first save; the target keeps the old state.
-* **Not covered:** a program that ignores the lock (on Linux all but holodec) and changes or creates
-  the file between the comparison and the rename loses its change.
+* **Not covered:** the change of a program that ignores our locks, which is every one but holodec, can
+  be lost. On Linux that is any change between the comparison and the rename. On Windows nobody else
+  can open the project during the comparison, so only the short gap between giving up the locks of the
+  package and the rename is left. A project that such a program creates just before our first save to
+  that path is replaced, on both. Network drives may not honour any of the locks.
 * **`<path>-temp`, `<path>-journal` and on Windows `<path>-lock` belong to holodec.** They exist during
   a save, and the first two can stay after a killed one. Never put a file of your own there, and keep a
   `-journal` with its project: it is needed to read the state before the killed save.

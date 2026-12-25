@@ -103,6 +103,14 @@ git add fw.hex.holodec
 
 Device and options are not in the JSON: compare the output of `-decisions` for these.
 
+## Library
+
+All the work is done by a library that other Odin programs can use: package `session` in
+[`src/session/`](src/session/) opens a binary or a project, changes facts, updates the results and
+saves. It returns its errors, never prints and never ends the process. `holodec.exe` is a thin program on
+top of it, and the planned website will be another. An example and the rules are in
+[`src/README.md`](src/README.md#session-library).
+
 ## License
 
 See [LICENSE](LICENSE).

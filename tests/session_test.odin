@@ -173,11 +173,12 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 	Case :: struct {
 		path:   string,
 		data:   []u8,
+		given:  session.Open_Options, // the device and the options, which the project has to bring back
 		change: proc(t: ^testing.T, s: ^session.Session),
 		n_user: int, // user facts it leaves
 	}
 	cases := [?]Case{
-		{"build/session_reopen.elf", FIBREC_ELF, proc(t: ^testing.T, s: ^session.Session) {
+		{"build/session_reopen.elf", FIBREC_ELF, {device = "atmega328p", overrides = {no_isa_check = true}, options = {.No_Default_Entry, .No_Guesses}}, proc(t: ^testing.T, s: ^session.Session) {
 			// fibonacci does not return, so the code after its calls is gone.
 			testing.expect_value(t, session.set_fact(s, no_return_key(0x28), NO_RETURN, "it loops"), facts.Error.None)
 			testing.expect_value(t, session.set_fact(s, entry_key(0x20), facts.Entry_Info{is_entry = true, name = "helper", size = 2}, "by hand"), facts.Error.None)
@@ -189,7 +190,7 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 			testing.expect(t, facts.winner(&s.fs, entry_key(0x4ce)) == 0, "fputc is still an entry")
 		}, 3},
 		// Without a device its vector table is a guess, and most functions do not return.
-		{"build/session_reopen.hex", INETSEC, proc(t: ^testing.T, s: ^session.Session) {
+		{"build/session_reopen.hex", INETSEC, {}, proc(t: ^testing.T, s: ^session.Session) {
 			f, _ := facts.peek(&s.fs, entry_key(0x54))
 			testing.expect_value(t, f.source, facts.Source.Heuristic)
 			testing.expect_value(t, session.set_fact_enabled(s, entry_key(0x54), .Heuristic, false), facts.Error.None)
@@ -205,7 +206,9 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 		defer os.remove(c.path)
 		defer os.remove(state)
 
-		s := open_ok(t, {binary_path = c.path})
+		given := c.given
+		given.binary_path = c.path
+		s := open_ok(t, given)
 		if s == nil do return
 		testing.expect_value(t, s.state_path, state)
 		testing.expect_value(t, s.state_from, "") // there is no state file yet
@@ -218,6 +221,7 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 		testing.expectf(t, results != before, "%s: the changes change nothing", c.path)
 		testing.expect(t, !os.exists(state), "only save may write the state file")
 		no_error(t, session.save(s))
+		cfg := s.cfg
 		session.close(s)
 		testing.expect_value(t, os.remove(c.path), nil) // the project has it
 
@@ -226,6 +230,10 @@ session_change_update_save_reopen :: proc(t: ^testing.T) {
 		defer session.close(s)
 		testing.expect_value(t, s.state_from, state)
 		testing.expect_value(t, s.state_facts, c.n_user)
+		testing.expect_value(t, s.device, c.given.device)
+		testing.expect_value(t, s.overrides, c.given.overrides)
+		testing.expect_value(t, s.options, c.given.options)
+		testing.expect(t, s.cfg == cfg, "another configuration")
 		update_ok(t, s)
 		expect_same_text(t, results_text(s), results, "results")
 		evidence_again := facts_text(s)

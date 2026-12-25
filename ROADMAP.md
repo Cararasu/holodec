@@ -4,9 +4,9 @@ Working plan for the Odin rewrite. It builds on what the thesis taught: accuracy
 assumptions must be explicit and revocable, and later layers must be able to feed facts back to
 earlier ones.
 
-Status as of 2026-12-24: phases 0 and 1 (except the optional DWARF item of 1.4), most of 2.1
-(fact store) and 2.2 (function composition) done; layers 0 to 2 work for classic AVR (`src/`,
-342 tests passing).
+Status as of 2026-12-25: phases 0 and 1 (except the optional DWARF item of 1.4), most of 2.1
+(fact store), 2.2 (function composition) and 2.3 (session library and project file) done; layers
+0 to 2 work for classic AVR (`src/`, 436 tests passing). Next: 2.4.
 
 ---
 
@@ -187,22 +187,33 @@ other 55 are libgcc routines; `src/README.md` has the table of causes, and none 
 analysis. Rebuilding: `no_return_change_rebuilds_only_affected_functions` in
 `tests/rebuild_test.odin`.)
 
-### 2.3 Session library and state file
+### 2.3 Session library and project file
 Comes right after 2.2, so that every later phase builds on it.
-- [ ] Move `src/session.odin` out of the CLI into its own package: open a binary, query,
-      change a fact, update, save. Today it prints its errors and ends the process.
-- [ ] The CLI only parses arguments, calls the session and prints.
-- [ ] Extend the project file into the state file. New: the binary's path and hash, the
-      device and its overrides. Command-line flags win over the file; a binary with another
-      hash is reported, not silently accepted. Version 1 files still load.
-- [ ] The file holds decisions, never results: results are recomputed. If later phases get
-      too slow for that, add a separate cache file that is safe to delete.
-- [ ] A revision number in the file, checked before writing, so that the CLI and a running
-      server cannot overwrite each other's changes unnoticed.
+- [x] Move `src/session.odin` out of the CLI into its own package: open a binary, query,
+      change a fact, update, save. (`src/session/`; it returns its errors.)
+- [x] The CLI only parses arguments, calls the session and prints.
+- [x] One project file with the binary in it: a zip (`<file>.holodec`) with the binary, its
+      hash, the device and its overrides, the options and the user's facts. It is enough on its
+      own, so no path is stored. Command-line flags win over the file; a binary with another
+      hash is an error, unless `-replace-binary` is given. The old JSON files (version 1) still
+      load.
+- [x] The file holds decisions, never results: results are recomputed. If later phases get
+      too slow for that, they can keep results under `cache/` in the zip, which every changing
+      save drops, or in a separate file that is safe to delete.
+- [x] A save compares the file with what the session last read or wrote, by content and under a
+      lock, so that the CLI and a running server cannot overwrite each other's changes
+      unnoticed (on a local disk and by the same path, see "Open questions and risks"). The
+      revision number in the file is for the messages; alone it is not enough, as a zip tool or
+      `git checkout` can bring other content with the same one.
 
 **Exit (2.3):** a test opens a binary, changes a fact, updates, saves and reopens through the
 library alone, with the same result; no `os.exit` and no printing outside the CLI; a save on
 top of a newer revision is refused (test).
+(Met, by these tests in `tests/session_test.odin` and `tests/project_file_test.odin`:
+`session_change_update_save_reopen`, which reopens the project without the binary beside it;
+`library_does_not_print_or_exit`; `session_refuses_to_save_over_a_newer_revision` and
+`project_file_concurrent_saves_lose_nothing`. Also `session_refuses_a_changed_binary` for another
+build of the binary, and `session_save_keeps_unknown_files` for files of others in the project.)
 
 ### 2.4 JSON export and read-only website
 - [ ] JSON export of blocks, functions and the call graph. Later layers are added in their
@@ -376,12 +387,14 @@ Start only after phase 6 works for AVR.
 
 ## Order of the next concrete steps
 
+Steps 1 to 5 are done, and of step 6 the session library (2.3). Next is 2.4.
+
 1. Phase 0 completely (commit, legacy move, CI).
 2. 1.1 toolchain and a first corpus of ~10 programs.
 3. 1.4 ELF loader (gives ground truth early).
 4. 1.2 simavr harness: the biggest increase in confidence per effort.
 5. 2.1 fact store, then 2.2 function composition with the `No_Return` feedback loop.
-6. 2.3 session library and state file, then 2.4 JSON export and the read-only website.
+6. 2.3 session library and project file, then 2.4 JSON export and the read-only website.
 7. Phase 3, with the SSA interpreter written alongside the SSA builder, not after it.
    Editing in the website grows along with the phases; the C interface comes last (phase 7).
 
@@ -478,11 +491,12 @@ Start only after phase 6 works for AVR.
   10.5-12 s, a pairwise overlap check ran into the 60 s timeout). The margin is only ~3-6x
   each way: a runner more than ~4x slower than the development machine would fail it, and a
   quadratic term that costs less than ~4x at 69020 instructions passes. A 60 s runner timeout
-  fails the five perf tests on a hang (forced thread kill, which in rare cases, e.g. while a
-  lock is held, may still not let the runner finish). Other tests have no timeout; the CI job
-  timeouts (20 min on `build-and-test`, 15 min on `lift-budget`) are the real backstop. The
-  `lift-budget` job checks the 50 ms `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms
-  locally), so a much slower shared runner could fail it.
+  fails the six perf tests on a hang (forced thread kill, which in rare cases, e.g. while a
+  lock is held, may still not let the runner finish). Two other tests have such a
+  timeout, the rest have none; the CI job timeouts (20 min on `build-and-test`, 15 min on
+  `lift-budget`) are the real backstop. The `lift-budget` job checks the 50 ms
+  `-o:speed` budget on wall-clock time (fastest of 5 runs, ~10-11 ms locally), so a
+  much slower shared runner could fail it.
 - **Cost of the function analysis:** `functions.update` from nothing, lifting included, takes
   ~30 ms on `media_unit_fw.hex` with `-o:speed` (lift and discovery alone ~11 ms; ~100 ms in the
   default build): 199 functions, 4 passes, 3 discovery runs. Ten copies take ~470 ms (1.2-3.3 s
@@ -511,9 +525,37 @@ Start only after phase 6 works for AVR.
   code is marked as an entry.
 - **Wrong `-device` (accepted):** the core check turns good code into lift failures. The
   reason names the core and the device, and `-no-isa-check` is the escape.
-- **Project file save:** `project_save` always writes `<path>.tmp`, so two concurrent `-save`
-  runs on one project can clash. On POSIX the final rename replaces a read-only project file
-  and drops its mode, and a symlinked project file becomes a regular file.
+- **The zip package is new:** `core:archive/zip` came with Odin `dev-2026-12a`. Our tests cover what
+  we rely on: locks, truncated files, files of others in the zip, recovery after a killed save.
+  Recheck when the Odin version changes, also the field `Writer.old`, which has no documentation and
+  which the comparison under the lock reads.
+- **Our own lock file on Windows:** `core:archive` gives up its lock there just before the rename,
+  which lost a save in a test. So a save also holds `<path>-lock`. That lock goes by the path: if two
+  programs reach one project through a short 8.3 name or a link, they do not see each other's, and
+  one save can be lost. If a later Odin keeps its lock, ours can go.
+- **Network drives** may not honour the locks, so if two people save to one project on a share, one
+  save can be lost.
+- **A project that another program keeps open** cannot be saved on Windows: the save fails after 1 s,
+  and nothing is written.
+- **Programs that ignore our locks:** on Linux locks are only advice, so what zip tools, git and
+  editors change between the comparison and the rename of a save is lost. On Windows the project is
+  closed to all others until just before the rename; only what they change in that short gap is lost.
+- **Symlinks:** the first save through a symlink makes a regular file in its place, and the file it
+  pointed to keeps the old state.
+- **A killed save** can leave `<path>-temp` and `<path>-journal`. The next save cleans up, but until
+  then a copy of the project without its journal may be unreadable.
+- **The firmware travels with the project,** also into public repositories and bug reports. Only the
+  documentation warns of it. `-export` gives the decisions alone.
+- **One damaged file loses everything:** binary and decisions are in one zip. A save never writes over
+  a damaged one; the backup is a copy of the project, or `-export` for facts, suppressions and disabled
+  sources (not for device and options).
+- **Hostile decisions:** a `decisions.json` made for it, near its limit of 16 MiB, takes up to
+  about 180 times its size in memory (~2.9 GB, 3 s) before it is refused, and such a project can be as
+  small as 60 KB. A server that opens projects of strangers needs its own limits for memory and time, or
+  a lower one here.
+- **Converted line ends:** git with `core.autocrlf` changes the bytes of a `.hex`, so the same firmware
+  is refused as another build. The project opens without the file, and `-replace-binary` helps, too. If
+  that becomes a nuisance, compare the loaded segments as well.
 - **Notes and names are printed verbatim:** notes in the entry labels, `-functions` and `-facts`,
   entry names in `-facts`, and symbol names in the function and block labels and in
   `-functions`. In a note from a project file a `)` makes the label ambiguous, and a newline in

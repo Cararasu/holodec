@@ -88,6 +88,10 @@ jobs:
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/fibrec.hex -project=build/smoke_export.json -save -export=build/smoke_export2.json > build/smoke_forgot.txt 2> build/smoke_error.txt || status=$?
           test "$status" = 1 && grep -q "is only read, never changed" build/smoke_error.txt
           test ! -e build/smoke_export2.json
+          # A saved device is used without naming it again.
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec -device=atmega328p -save > build/smoke_forgot.txt
+          ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} build/smoke.holodec > build/smoke_alone.txt
+          test "$(sed -n 2p build/smoke_alone.txt | tr -d '\r')" = "; device atmega328p (avr5, from project file)"
           # -no-guess hides the one entry that is guessed from a tail call.
           ./build/holodec${{ runner.os == 'Windows' && '.exe' || '' }} workingdir/media_unit_fw.hex > build/guess.txt
           grep -q "from a tail call" build/guess.txt
