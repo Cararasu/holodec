@@ -98,6 +98,13 @@ read_fails :: proc(t: ^testing.T, path: string, kind: project.Error_Kind, member
 	testing.expectf(t, !seen.exists && seen.manifest == nil && c.binary == nil, "%s: an error comes with contents", what, loc = loc)
 	project.contents_destroy(&c)
 	project.seen_destroy(&seen)
+
+	// It refuses the same, but does not look at the binary.
+	only_seen, seen_err := project.read_seen(path)
+	want := member == .Binary ? project.Error{} : err
+	testing.expectf(t, seen_err == want, "%s: read_seen: got %s, want %s", what, error_text(seen_err), error_text(want), loc = loc)
+	testing.expectf(t, only_seen.exists == (member == .Binary), "%s: read_seen: an error comes with contents", what, loc = loc)
+	project.seen_destroy(&only_seen)
 	return err
 }
 
@@ -143,18 +150,21 @@ container_round_trip :: proc(t: ^testing.T) {
 			os.remove(path)
 			written: project.Seen
 			got: project.Contents
-			seen: project.Seen
-			err: project.Error
+			seen, only_seen: project.Seen
+			err, seen_err: project.Error
 			{
 				// Nobody frees the caller's temporary allocator in a program that runs for long.
 				context.temp_allocator = mem.panic_allocator()
 				err = project.write(path, &want, &written)
 				if err.kind == .None do got, seen, err = project.read(path)
+				only_seen, seen_err = project.read_seen(path)
 			}
 			defer project.seen_destroy(&written)
 			defer project.contents_destroy(&got)
 			defer project.seen_destroy(&seen)
+			defer project.seen_destroy(&only_seen)
 			testing.expectf(t, err.kind == .None, "%s", error_text(err))
+			testing.expectf(t, seen_err.kind == .None && project.seen_equal(&only_seen, &seen), "read_seen: %s", error_text(seen_err))
 			testing.expect_value(t, want.revision, 1)
 			expect_same_contents(t, got, want)
 			testing.expect(t, seen.exists && written.exists)
@@ -384,6 +394,16 @@ container_without_memory :: proc(t: ^testing.T) {
 		if err.kind == .None do break
 		testing.expectf(t, err.kind == .Bad_Member && err.cause == archive.Error(mem.Allocator_Error.Out_Of_Memory), "read with %d allocations: %s", reads, error_text(err))
 	}
+	only_seen := 0
+	for ; only_seen < 100; only_seen += 1 {
+		r := Rationed{context.allocator, only_seen}
+		allocator := mem.Allocator{rationed_proc, &r}
+		seen, err := project.read_seen(PATH, allocator)
+		project.seen_destroy(&seen, allocator)
+		if err.kind == .None do break
+		testing.expectf(t, err.kind == .Bad_Member && !seen.exists, "read_seen with %d allocations: %s", only_seen, error_text(err))
+	}
+	testing.expect_value(t, only_seen, 2) // the same two
 	testing.expect_value(t, writes, 2) // the manifest and the decisions in Seen
 	testing.expect_value(t, reads, 11) // these; decisions, binary, name and device; two lists with three strings
 }

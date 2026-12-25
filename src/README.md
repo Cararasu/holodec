@@ -613,6 +613,15 @@ save_err := session.save(s)  // to fw.hex.holodec
   if the file is gone (not offered by the command line, which says to run the command again). While
   another program uses the file, `open` and `save` wait for up to `lock_wait` (1 s), then the error is
   `.State_Locked`. On Windows a file that may not be read also takes that long to be reported.
+* `state_changed` says whether others have changed the project since this session read or saved it: `Same`,
+  `Changed` (also if there is one now and was none), `Gone`, `Busy` (ask again) or `Unreadable`. It is
+  meant to be called every few seconds. While size and time of the file stay the same it does not open it. As
+  a file time can be up to 2 s coarse, it goes on reading until the contents were the same 3 s after it first
+  saw that time. Then it reads only the manifest and the decisions, about a millisecond for a small project; a
+  save of another program in that moment tries again. The answer is `Same` if only other members have
+  changed, without a state file, and for an old JSON file. A new version of the binary's own file
+  is not noticed either. On Windows a file that is just being replaced looks like one that cannot be read, so
+  `Unreadable` can take 30 to 60 ms there, and so can `Gone`.
 * The options are the decisions that are neither facts nor about the device: `No_Default_Entry`
   (`-no-default-entry`, saved as `no_default_entry`) and `No_Guesses` (`-no-guess`, `no_guess`). The
   overrides are saved as `pc3`, `rampz`, `eind` and `no_isa_check` (`avr.override_names`).
@@ -727,6 +736,7 @@ Package `session` decides which file that is.
   the file is gone, `overwrite` makes it again, with a revision above the one the caller knows. A file
   that holds the caller's contents already is not written, so the revision counts changes, not saves.
   The same contents on top of the same file give the same bytes: the times in the zip are fixed.
+  `read_seen` reads only what is compared, and `seen_equal` compares it, for a look without a save.
 * **Waiting.** While another program uses the file, `write` tries again every 5 to 15 ms for 1 s in all
   (`wait`), then the error is `.Locked` and nothing was saved. `read` does not wait, `session.open`
   does. On Windows a file or folder that may not be written to also takes that second until its

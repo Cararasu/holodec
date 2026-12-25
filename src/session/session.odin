@@ -24,9 +24,11 @@
 package session
 
 import "base:runtime"
+import "core:archive"
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
+import "core:os"
 import "core:strings"
 import "core:time"
 import "../avr"
@@ -45,6 +47,14 @@ PROJECT_SUFFIX :: ".holodec"
 // The old JSON file of a project P is P.json, if P ends in PROJECT_SUFFIX.
 @(private)
 OLD_SUFFIX :: ".json"
+
+// The coarsest file times in use (FAT) are 2 s apart, see Unchanged_File.
+@(private = "file")
+FILE_TIME_STEP :: 3 * time.Second
+
+// How long state_changed tries again on Windows if the file looks as if it is just being replaced.
+@(private = "file")
+DENIED_WAIT :: 30 * time.Millisecond
 
 // What to open: a binary, a project file (which has the binary in it), or both. The caller keeps all
 // of it; the session has its own copies.
@@ -119,6 +129,7 @@ Session :: struct {
 	state_is_old: bool,            // state_path is an old JSON file, so save refuses
 	revision:     i64,             // of the project as last read or saved, 0 before there is one
 	seen:         project.Seen,    // the same: what a save compares the file with
+	unchanged:    Unchanged_File,  // for state_changed
 	lock_wait:    time.Duration,   // may be changed at any time
 	// In effect: what open was given together with what the project had. save writes these three.
 	device:       string,          // the profile's own name; "" if neither names one, also if an ELF does
@@ -135,6 +146,30 @@ Session :: struct {
 	fresh_facts:  Maybe(int),      // facts after the first update of this store, nil before it
 
 	allocator:    mem.Allocator,
+}
+
+// What state_changed says about the state file, compared with what this session has read or saved last.
+State_Check :: enum u8 {
+	Same,       // also if there is nothing to compare, see state_changed
+	Changed,    // other decisions, device, options or binary, or a project where there was none
+	Gone,       // there was a project, and now there is no file
+	Busy,       // another program is using it: ask again later
+	Unreadable, // it may not be read, is damaged or is no project; open gives the reason. Damage to the
+	            // binary in it alone is not seen, that is .Same
+}
+
+// Size and time of a state file whose contents were compared and found to be the same, so that
+// state_changed need not read it again. The zero value is "not known".
+//
+// Two saves shortly after each other can leave the same time, and the size may be the same as well. So
+// the file is read until it was found to be the same at least FILE_TIME_STEP after this time was first
+// seen: what is written after that gets another time. This does not compare the clock of the
+// computer with file times, which a network drive takes from another one.
+Unchanged_File :: struct {
+	size:       i64,
+	modified:   time.Time,
+	first_seen: Maybe(time.Tick),
+	settled:    bool,
 }
 
 // Reads the state file and the binary, which may both be in one project, and collects the facts in
@@ -311,6 +346,7 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 		return container_error(s.state_path, write_err, saving = true)
 	}
 	s.revision = c.revision
+	s.unchanged = {}
 	delete(s.state_note)
 	s.state_note = ""
 	if first && s.state_from != "" { // only an old JSON file is read without being the one to save to
@@ -319,7 +355,83 @@ save :: proc(s: ^Session, overwrite := false) -> Error {
 	return {}
 }
 
+// Whether others have changed, made or removed the project at state_path since this session has read or
+// saved it. If so, a save would be refused; nothing in the session changes. Meant to be called every
+// few seconds: as long as size and time of the file stay the same it is not opened, except in the first
+// seconds. Otherwise only the manifest and the decisions are read and compared, as save does it. A save
+// of another program that comes in that moment tries again. This proc does not wait for a lock, whatever
+// lock_wait says. Only on Windows, where a file that is just being replaced looks like one that cannot be
+// read, does it look again for up to DENIED_WAIT before it says so.
+//
+// Not noticed: changes to other files in the project, to the file of the binary, and to an old JSON file.
+// Nor another project of the same size with the same time, from a tool that keeps file times (cp -p, or a
+// program that syncs folders), once the file is no longer read each time.
+// Without a state_path, or if that is an old JSON file, the answer is always .Same.
+state_changed :: proc(s: ^Session) -> State_Check {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context = enter(s.allocator, &scratch)
+	if s.state_path == "" || s.state_is_old do return .Same
+	start := time.tick_now()
+	was_denied := false
+	for {
+		check, denied := compare_state_file(s)
+		was_denied ||= denied
+		// On Windows a file that is just being replaced looks like one that may not be read. If it is gone
+		// after that, the new one may still be on its way.
+		again := denied || was_denied && check == .Gone
+		if ODIN_OS != .Windows || !again || time.tick_since(start) >= DENIED_WAIT do return check
+		time.sleep(5 * time.Millisecond)
+	}
+}
+
 // --- private ----------------------------------------------------------------------------
+
+// One try of state_changed. `denied`: .Unreadable, but for a reason that a file has on Windows while it is
+// being deleted or replaced: there is no permission to open it, or it is neither a file nor a folder, as
+// os.stat found it but could not ask for its type any more. A folder or a damaged file is not `denied`.
+@(private = "file")
+compare_state_file :: proc(s: ^Session) -> (check: State_Check, denied: bool) {
+	no_permission: os.Error = .Permission_Denied
+	// Before the contents: if the file is replaced in between, the time is too old, and it is read again.
+	info, stat_err := os.stat(project.full_path(s.state_path), context.temp_allocator)
+	now := time.tick_now()
+	if stat_err != nil {
+		s.unchanged = {}
+		if stat_err != os.General_Error.Not_Exist do return .Unreadable, stat_err == no_permission
+		return s.seen.exists ? .Gone : .Same, false
+	}
+	u := &s.unchanged
+	first_seen, known := u.first_seen.?
+	if !known || u.size != info.size || u.modified != info.modification_time {
+		u^, first_seen = {}, now
+	}
+	if u.settled do return .Same, false
+
+	seen, err := project.read_seen(s.state_path, context.temp_allocator)
+	#partial switch err.kind {
+	case .None:
+	case .Locked:
+		return .Busy, false
+	case .Not_Found:
+		u^ = {}
+		return s.seen.exists ? .Gone : .Same, false
+	case:
+		no_type := archive.Error(archive.General_Error.Unsupported_Entry)
+		return .Unreadable, err.kind == .Read_Failed && (err.cause == archive.Error(no_permission) || err.cause == no_type)
+	}
+	if !project.seen_equal(&seen, &s.seen) {
+		u^ = {}
+		return .Changed, false
+	}
+	u^ = {
+		size       = info.size,
+		modified   = info.modification_time,
+		first_seen = first_seen,
+		settled    = time.tick_diff(first_seen, now) >= FILE_TIME_STEP,
+	}
+	return .Same, false
+}
 
 // The context for the body of a public proc: what is kept goes to the session's allocator, and
 // scratch to an arena the proc frees at its end. The packages below leave scratch in

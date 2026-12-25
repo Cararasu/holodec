@@ -124,6 +124,33 @@ read :: proc(path: string, allocator := context.allocator) -> (c: Contents, seen
 	return read_archive(&r, allocator)
 }
 
+// Reads only what a save compares, to see whether others have changed the file: seen_equal says so. It
+// is as strict as read about the manifest, but does not look at the binary or the text of the decisions.
+// Like read, it holds the file only during the call, does not wait, and leaves nothing to free on an error.
+read_seen :: proc(path: string, allocator := context.allocator) -> (seen: Seen, err: Error) {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+
+	full := full_path(path)
+	if err = check_file(full); err.kind != .None do return
+	r: zip.Reader
+	if open_err := zip.open(&r, full, ZIP_OPTIONS, context.temp_allocator); open_err != nil {
+		return {}, open_error(open_err)
+	}
+	defer zip.close(&r)
+	if _, err = read_seen_into(&r, &seen, allocator); err.kind != .None {
+		seen_destroy(&seen, allocator)
+		return {}, err
+	}
+	return seen, {}
+}
+
+// Whether the file held the same manifest and decisions, byte for byte, or was not there both times.
+seen_equal :: proc(a, b: ^Seen) -> bool {
+	return a.exists == b.exists && slice.equal(a.manifest, b.manifest) && slice.equal(a.decisions, b.decisions)
+}
+
 // The same for an archive that is open already, and stays open. It should have been opened with
 // DECODER_MAX as max_memory.
 read_archive :: proc(r: ^zip.Reader, allocator := context.allocator) -> (c: Contents, seen: Seen, err: Error) {
@@ -453,11 +480,6 @@ revision_known :: proc(s: ^Save) -> i64 {
 	return max(s.c.revision, seen_revision(s))
 }
 
-@(private = "file")
-seen_equal :: proc(a, b: ^Seen) -> bool {
-	return a.exists == b.exists && slice.equal(a.manifest, b.manifest) && slice.equal(a.decisions, b.decisions)
-}
-
 // All but the revision.
 @(private = "file")
 holds_ours :: proc(s: ^Save, file: ^Contents) -> bool {
@@ -544,15 +566,10 @@ open_error :: proc(cause: archive.Error) -> Error {
 // On an error `c` and `seen` are left as far as it got.
 @(private = "file")
 read_into :: proc(r: ^zip.Reader, c: ^Contents, seen: ^Seen, allocator: runtime.Allocator) -> (err: Error) {
-	if zip.info(r).member_count > MEMBERS_MAX do return {kind = .Too_Many_Members, limit = MEMBERS_MAX}
-	seen.exists = true
-	if seen.manifest, err = read_member(r, .Manifest, MANIFEST_PATH, MANIFEST_MAX, allocator); err.kind != .None do return
 	m: Manifest
-	if m, err = parse_manifest(seen.manifest); err.kind != .None do return
-
-	if c.decisions, err = read_member(r, .Decisions, DECISIONS_PATH, DECISIONS_MAX, allocator); err.kind != .None do return
+	if m, err = read_seen_into(r, seen, allocator); err.kind != .None do return
 	alloc_err: runtime.Allocator_Error
-	if seen.decisions, alloc_err = slice.clone(c.decisions, allocator); alloc_err != nil {
+	if c.decisions, alloc_err = slice.clone(seen.decisions, allocator); alloc_err != nil {
 		return bad_member(.Decisions, alloc_err)
 	}
 
@@ -565,6 +582,17 @@ read_into :: proc(r: ^zip.Reader, c: ^Contents, seen: ^Seen, allocator: runtime.
 	c.revision = m.revision
 	if alloc_err = clone_manifest(c, &m, allocator); alloc_err != nil do return bad_member(.Manifest, alloc_err)
 	return {}
+}
+
+// On an error `seen` is left as far as it got. The strings of `m` are in context.temp_allocator.
+@(private = "file")
+read_seen_into :: proc(r: ^zip.Reader, seen: ^Seen, allocator: runtime.Allocator) -> (m: Manifest, err: Error) {
+	if zip.info(r).member_count > MEMBERS_MAX do return {}, {kind = .Too_Many_Members, limit = MEMBERS_MAX}
+	seen.exists = true
+	if seen.manifest, err = read_member(r, .Manifest, MANIFEST_PATH, MANIFEST_MAX, allocator); err.kind != .None do return
+	if m, err = parse_manifest(seen.manifest); err.kind != .None do return
+	seen.decisions, err = read_member(r, .Decisions, DECISIONS_PATH, DECISIONS_MAX, allocator)
+	return
 }
 
 // On an error `c` is left as far as it got.

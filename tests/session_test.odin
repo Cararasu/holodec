@@ -10,6 +10,7 @@ import "core:odin/tokenizer"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import win32 "core:sys/windows"
 import "core:testing"
 import "core:time"
 import "../src/avr"
@@ -19,6 +20,8 @@ import "../src/functions"
 import "../src/loader"
 import "../src/project"
 import "../src/session"
+
+_ :: win32 // used on Windows only
 
 @(private = "file")
 INETSEC :: #load("../workingdir/inetsec-challenge.ino.hex")
@@ -959,6 +962,7 @@ session_leaves_the_temp_allocator_alone :: proc(t: ^testing.T) {
 			grown := len(s.fs.facts)
 			check(&failed, session.update(s).kind == .None && len(s.fs.facts) < grown)
 			check(&failed, session.save(s).kind == .None)
+			check(&failed, session.state_changed(s) == .Same)
 			check(&failed, session.export_decisions(s, exported).kind == .None)
 			check(&failed, session.import_file(s, exported).kind == .None)
 			check(&failed, session.import_file(s, state).kind == .None)
@@ -1330,7 +1334,9 @@ session_long_relative_paths :: proc(t: ^testing.T) {
 			testing.expect_value(t, s.state_facts, 7 + run)
 			testing.expect_value(t, s.state_note, run == 0 ? "" : fmt.tprintf("%s is no longer used, %s is", old, new))
 			testing.expect_value(t, session.set_fact(s, entry_key(addr), ENTRY), facts.Error.None)
+			expect_state(t, s, .Same)
 			no_error(t, session.save(s))
+			settle(t, s)
 			testing.expect_value(t, s.revision, i64(run + 1))
 		}
 		s := open_ok(t, {binary_path = new}) // as a project
@@ -1528,6 +1534,236 @@ session_waits_for_a_held_project :: proc(t: ^testing.T) {
 	}
 	no_error(t, session.save(s))
 	testing.expect_value(t, s.revision, 2)
+}
+
+// --- changes by others ------------------------------------------------------------------
+
+@(private = "file")
+expect_state :: proc(t: ^testing.T, s: ^session.Session, want: session.State_Check, loc := #caller_location) {
+	testing.expect_value(t, session.state_changed(s), want, loc = loc)
+}
+
+// As if the time of the file had been seen long ago. For a file whose time is new to `s`. The next check still reads, the one after it does not.
+@(private = "file")
+settle :: proc(t: ^testing.T, s: ^session.Session, loc := #caller_location) {
+	expect_state(t, s, .Same, loc)
+	first, known := s.unchanged.first_seen.?
+	testing.expect(t, known && !s.unchanged.settled, "the time of the file is trusted too early, or not kept", loc = loc)
+	s.unchanged.first_seen = time.Tick{first._nsec - i64(10 * time.Second)}
+	expect_state(t, s, .Same, loc)
+	testing.expect(t, s.unchanged.settled, "it would read the file every time", loc = loc)
+}
+
+@(test)
+session_notices_a_changed_project :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_notice.holodec"
+	os.remove(PROJECT)
+	defer os.remove(PROJECT)
+	a := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT})
+	b := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT})
+	if a == nil || b == nil do return
+	defer session.close(a)
+	defer session.close(b)
+	expect_state(t, a, .Same) // no file then and now
+	no_error(t, session.save(a))
+	settle(t, a) // its own save is no change
+	expect_state(t, b, .Changed)
+	expect_state(t, b, .Changed) // until it is opened again
+
+	c := open_ok(t, {binary_path = PROJECT})
+	if c == nil do return
+	defer session.close(c)
+	settle(t, c)
+	testing.expect_value(t, session.set_fact(a, entry_key(0x20), ENTRY), facts.Error.None)
+	expect_state(t, a, .Same) // a change that is not saved
+	no_error(t, session.save(a))
+	expect_state(t, c, .Changed)
+	testing.expect(t, !a.unchanged.settled, "a save must not leave the old time")
+	settle(t, a)
+	testing.expect_value(t, c.revision, 1) // a check changes nothing in the session
+	refused := session.save(c)
+	testing.expect_value(t, refused.kind, session.Error_Kind.State_Changed)
+	session.error_destroy(&refused)
+
+	saved := file_text(t, PROJECT)
+	testing.expect_value(t, os.remove(PROJECT), nil)
+	expect_state(t, a, .Gone)
+	expect_state(t, b, .Same)
+	testing.expect_value(t, os.write_entire_file(PROJECT, saved), nil)
+	expect_state(t, a, .Same)
+	expect_state(t, b, .Changed)
+
+	testing.expect_value(t, os.write_entire_file(PROJECT, saved[:len(saved) - 30]), nil)
+	expect_state(t, a, .Unreadable)
+	testing.expect_value(t, os.remove(PROJECT), nil)
+	testing.expect_value(t, os.make_directory(PROJECT), nil)
+	expect_state(t, a, .Unreadable)
+	testing.expect_value(t, os.remove(PROJECT), nil)
+	testing.expect_value(t, os.write_entire_file(PROJECT, saved), nil)
+	expect_state(t, a, .Same)
+}
+
+// On Windows a file that is just being replaced can look as if it had no type, so state_changed looks
+// again before it answers. A pipe looks like that all the time. Only the least time can be tested: a
+// busy computer may always take longer.
+@(test)
+session_waits_for_a_file_without_a_type :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		PROJECT :: "build/session_no_type.holodec"
+		s := open_ok(t, {binary = FIBREC_ELF, state_path = PROJECT})
+		if s == nil do return
+		defer session.close(s)
+		// Every look uses up some instances of the pipe.
+		pipes: [64]win32.HANDLE
+		name := fmt.tprintf(`\\.\pipe\holodec_test_%d`, os.get_pid())
+		for &pipe in pipes {
+			pipe = win32.CreateNamedPipeW(win32.utf8_to_wstring(name), win32.PIPE_ACCESS_DUPLEX, win32.PIPE_REJECT_REMOTE_CLIENTS, len(pipes), 0, 0, 0, nil)
+			testing.expect(t, pipe != win32.INVALID_HANDLE_VALUE)
+		}
+		defer for pipe in pipes do win32.CloseHandle(pipe)
+		delete(s.state_path, s.allocator)
+		s.state_path = strings.clone(name, s.allocator)
+		start := time.tick_now()
+		expect_state(t, s, .Unreadable)
+		took := time.tick_since(start)
+		testing.expectf(t, took >= 30 * time.Millisecond, "it gave up after %v", took)
+	}
+}
+
+// Another file with the same size, and even the same time, as after two saves within one step of the
+// clock of the file system.
+@(test)
+session_notices_a_change_of_the_same_size :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_same_size.holodec"
+	defer os.remove(PROJECT)
+	mine, other: string
+	for letter in 'a' ..= 'z' { // the packed size depends on it a little
+		c := fibrec_project()
+		c.decisions = transmute([]u8)fmt.tprintf(`{{"holodec_project": 1, "facts": [{{"kind": "Function_Entry", "subject": "code", "addr": "0x0020", "entry": true, "note": "%c"}}], "suppressed": [], "disabled_sources": []}}`, letter)
+		make_project(t, PROJECT, c)
+		other = file_text(t, PROJECT)
+		if letter == 'a' do mine = other
+		else if len(other) == len(mine) do break
+	}
+	testing.expect(t, len(mine) == len(other) && mine != other, "the files do not test this")
+	put :: proc(t: ^testing.T, data: string, seconds: i64, loc := #caller_location) {
+		testing.expect_value(t, os.write_entire_file(PROJECT, data), nil, loc = loc)
+		at := time.unix(seconds, 0)
+		testing.expect_value(t, os.change_times(PROJECT, at, at), nil, loc = loc)
+	}
+	OLD :: 1_700_000_000
+	put(t, mine, OLD)
+	s := open_ok(t, {binary_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	put(t, other, OLD) // right after the open
+	expect_state(t, s, .Changed)
+	put(t, mine, OLD)
+	expect_state(t, s, .Same)
+	put(t, other, OLD) // right after a check
+	expect_state(t, s, .Changed)
+	put(t, mine, OLD)
+	expect_state(t, s, .Same)
+	// A file time can be 2 s coarse, so after 2.5 s it is not trusted yet.
+	s.unchanged.first_seen = time.Tick{time.tick_now()._nsec - i64(2500 * time.Millisecond)}
+	expect_state(t, s, .Same)
+	testing.expect(t, !s.unchanged.settled, "the time of the file is trusted too early")
+	put(t, other, OLD)
+	expect_state(t, s, .Changed)
+	put(t, mine, OLD)
+	settle(t, s)
+	// From now on it does not even look into the file, which only this trick can show.
+	put(t, other, OLD)
+	expect_state(t, s, .Same)
+	put(t, other, OLD - 10) // an older file counts, too
+	expect_state(t, s, .Changed)
+	put(t, mine, OLD + 10) // copied over itself: read again until the new time has settled
+	settle(t, s)
+	put(t, other, OLD + 10)
+	expect_state(t, s, .Same)
+}
+
+// Positions of blocks and notes of others are no change of the decisions.
+@(test)
+session_other_members_are_no_change :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_layout_member.holodec"
+	defer os.remove(PROJECT)
+	make_project(t, PROJECT, fibrec_project())
+	s := open_ok(t, {binary_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	settle(t, s)
+	context.allocator = context.temp_allocator // zip.update leaves some of its memory to this one
+	for data in ([?]string{`{"holodec_layout": 1, "functions": []}`, "changed"}) {
+		before := file_text(t, PROJECT)
+		zw: zip.Writer
+		testing.expect_value(t, zip.update(&zw, PROJECT), nil)
+		if data == "changed" do testing.expect_value(t, zip.remove_entry(&zw, "layout.json"), nil)
+		testing.expect_value(t, zip.write_entry(&zw, "layout.json", transmute([]u8)data), nil)
+		testing.expect_value(t, zip.commit(&zw), nil)
+		zip.close(&zw)
+		testing.expect(t, file_text(t, PROJECT) != before, "nothing was written")
+		settle(t, s)
+	}
+}
+
+@(test)
+session_state_check_of_a_held_project :: proc(t: ^testing.T) {
+	PROJECT :: "build/session_check_held.holodec"
+	defer os.remove(PROJECT)
+	make_project(t, PROJECT, fibrec_project())
+	s := open_ok(t, {binary_path = PROJECT})
+	if s == nil do return
+	defer session.close(s)
+	{
+		context.allocator = context.temp_allocator
+		writer: zip.Writer
+		testing.expect_value(t, zip.update(&writer, PROJECT), nil)
+		defer zip.close(&writer)
+		expect_state(t, s, .Busy)
+	}
+	settle(t, s)
+	{
+		context.allocator = context.temp_allocator
+		writer: zip.Writer
+		testing.expect_value(t, zip.update(&writer, PROJECT), nil)
+		defer zip.close(&writer)
+		expect_state(t, s, .Same) // it is not opened, so it does not matter who holds it
+	}
+	// It does not keep the file open: a save works at once.
+	s.lock_wait = 0
+	testing.expect_value(t, session.set_fact(s, entry_key(0x20), ENTRY), facts.Error.None)
+	no_error(t, session.save(s))
+}
+
+// Without a project to compare with there is no change, until there is one.
+@(test)
+session_state_check_without_a_project :: proc(t: ^testing.T) {
+	NEW :: "build/session_check_old.holodec"
+	OLD :: NEW + ".json"
+	remove_files(NEW, OLD)
+	defer remove_files(NEW, OLD)
+	bytes_only := open_ok(t, {binary = FIBREC_ELF})
+	if bytes_only == nil do return
+	defer session.close(bytes_only)
+	expect_state(t, bytes_only, .Same)
+
+	testing.expect_value(t, os.write_entire_file(OLD, OLD_DOCUMENT), nil)
+	named := open_ok(t, {binary = FIBREC_ELF, state_path = OLD})
+	found := open_ok(t, {binary = FIBREC_ELF, state_path = NEW}) // takes the decisions of the old file
+	if named == nil || found == nil do return
+	defer session.close(named)
+	defer session.close(found)
+	expect_state(t, named, .Same)
+	expect_state(t, found, .Same)
+	testing.expect_value(t, os.write_entire_file(OLD, "{"), nil)
+	expect_state(t, named, .Same)
+	expect_state(t, found, .Same)
+	testing.expect_value(t, os.remove(OLD), nil)
+	expect_state(t, named, .Same)
+	expect_state(t, found, .Same)
+	make_project(t, NEW, fibrec_project())
+	expect_state(t, found, .Changed)
 }
 
 // A file of `size` bytes that starts with `start`, the rest are zeros. They are not written.
