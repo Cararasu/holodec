@@ -18,6 +18,7 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              manifest; imports no other package of holodec
     session  the library for programs built on holodec: open, change facts,
              update, save
+    export   what a session has found as JSON; only reads a session
 L2+          signatures, SSA, AST: not written yet
 ```
 
@@ -629,6 +630,52 @@ save_err := session.save(s)  // to fw.hex.holodec
   how long pointers into it are valid. No proc leaves scratch in the caller's
   `context.temp_allocator`.
 * One thread at a time per session; the caller locks. Several sessions are independent.
+
+## JSON export
+
+Package `export` writes what a session has found as JSON, for other programs and for the website. The
+types in `src/export/format.odin` are the format: their field names are the ones in the JSON. The format
+may still change; the number says when.
+
+```odin
+data, err := export.to_json(s, {ir = true})               // the whole document, the caller's
+part, found := export.function_part(s, 0x0610, {}, arena) // one function with its instructions
+write_err := export.write(&sb, part)                      // a part, or a struct with `using _: export.Function_Part`
+```
+
+* **One document,** compact, on one line. `holodec_export` (1) goes up when a field changes its meaning or
+  goes away, not for new fields: a reader ignores what it does not know. The parts (`program_part`,
+  `function_part`, `listing_part`, `facts_part`) have the same types and contents and are made by the same
+  procs, but only what is asked for. They leave out the number, which belongs first in the answer they are put into.
+* **Two sets of blocks.** `functions[].blocks` are the function's own blocks, the ones `-functions` counts.
+  `listing.blocks` are those of the discovery, which the listing prints: they are also split where other
+  functions jump in, and name all functions they belong to. `vfprintf` in `fibrec.elf` has 2 own blocks
+  and 3 in the listing.
+* **Instructions are there once,** by address, as code can be shared. A block has its start and the number of
+  its instructions; each one starts where the one before it ends. They are taken from the blocks and never from
+  `blocks.Store.instrs`, which also has what an earlier state of the facts reached.
+* **Every 64-bit number is a string,** as JavaScript cannot hold it: addresses as in the listing (`"0x0028"`),
+  sizes and other values as `"0x30"`, a stack delta in decimal (`decisions.json` has a number there). JSON
+  numbers are only counts, indices and small sizes. Ranges have an exclusive end, also `memory` and `regions`.
+* **Names** are those of the Odin enums, and for the rest the tables in `src/export/export.odin`,
+  `session.option_names` and `avr.override_names`. `export_enum_names` lists all of them: a renamed enum
+  value changes the format. Key and value of a fact are named as in `decisions.json`.
+* **Missing things:** a list with nothing in it is `[]`. `null` is "there is none" (`name`, `no_return`, `elf`, the
+  `addr` of a warning, `device.from`, `next`). Left out are only `blocks` and `ir` where they were not asked
+  for, `source` and `note` of a reason that is no fact, `functions` of an own block, and the fields that a key or a
+  value does not have. An edge has `tail_call` (true or false) in an own block and `tail_call_in_listing` (`no`,
+  `yes`, `except_target`) in the listing, where one jump can be both.
+* **Text is raw:** names and notes from the binary or the project are only escaped as JSON, and bytes that are
+  not UTF-8 become U+FFFD. Whoever shows them has to escape them.
+* **The same results give the same bytes:** no times, folders or counters. The facts on a key are sorted by
+  source, the strongest first, and not by when they were added. As in `-facts`, a user fact that was taken
+  back or replaced stays there as `retracted`, until the session is opened again or `update` starts a new
+  fact store (see "Long sessions" above). The exception "two guesses for one
+  entry" (see "Functions") is the same as in the listing.
+* Call `session.update` first. `converged` is false, with a warning, after `.Not_Converged`. "No entry
+  points" is only a warning here. The structs of a document or a part hold texts of the session and many
+  small allocations: give them an arena, and write them before the session changes. The written JSON is
+  independent of the session.
 
 ## Project container
 

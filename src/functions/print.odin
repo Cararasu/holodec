@@ -57,11 +57,16 @@ write_shared_by :: proc(sb: ^strings.Builder, a: ^Analysis, start: u64) {
 	if len(fns) > named do fmt.sbprintf(sb, " and %d more", len(fns) - named)
 }
 
-// For a Jump edge from the instruction at `site` to `target`: " (tail call)" if the jump is a
-// tail call for every function it belongs to, nothing if it is one for none. In shared code it can
-// be both: for the function that starts at `target` it is a loop, for the others a tail call. Then
-// the text is " (tail call except in 0x0100)"; the exception is always `target` itself.
-write_tail_call_note :: proc(sb: ^strings.Builder, a: ^Analysis, site, target: u64) {
+// Whether a jump is a tail call. In shared code it can be both: for the function that starts at the
+// target it is a loop, for the others a tail call.
+Tail_Call :: enum u8 {
+	No,
+	Yes,
+	Except_Target,
+}
+
+// For a Jump edge from the instruction at `site` to `target`, over all functions it belongs to.
+tail_call :: proc(a: ^Analysis, site, target: u64) -> Tail_Call {
 	tail, loop := false, false
 	for m in owners(&a.fns, site) {
 		f := &a.fns.list[m.fn]
@@ -71,9 +76,18 @@ write_tail_call_note :: proc(sb: ^strings.Builder, a: ^Analysis, site, target: u
 		}
 		for c in calls_at(f, site) do if c.tail && c.target == target do tail = true
 	}
-	if !tail do return
-	if loop do fmt.sbprintf(sb, " (tail call except in 0x%04x)", target)
-	else do strings.write_string(sb, " (tail call)")
+	if !tail do return .No
+	return loop ? .Except_Target : .Yes
+}
+
+// What tail_call says: nothing, " (tail call)" or " (tail call except in 0x0100)". The exception is
+// always `target` itself.
+write_tail_call_note :: proc(sb: ^strings.Builder, a: ^Analysis, site, target: u64) {
+	switch tail_call(a, site, target) {
+	case .No:
+	case .Yes:           strings.write_string(sb, " (tail call)")
+	case .Except_Target: fmt.sbprintf(sb, " (tail call except in 0x%04x)", target)
+	}
 }
 
 // One line per function, sorted by entry, for example:
@@ -159,7 +173,6 @@ write_update_error :: proc(sb: ^strings.Builder, err: Update_Error) {
 // Whether the function is there only because of our guess. The winning fact says so, as `update`
 // makes no guess for an address that is an entry for another reason too: another fact, a User
 // No_Return fact or a reachable call.
-@(private = "file")
 is_guessed :: proc(a: ^Analysis, fs: ^facts.Store, start: blocks.Function_Start) -> bool {
 	f, ok := facts.get(fs, start.fact)
 	return ok && f.producer == a.guesser

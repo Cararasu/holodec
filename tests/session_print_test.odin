@@ -22,7 +22,6 @@ rjmp :: proc(at, to: u64) -> u16 { return 0xC000 | u16((i64(to) - i64(at) - 2) /
 @(private = "file")
 brne :: proc(at, to: u64) -> u16 { return 0xF401 | (u16((i64(to) - i64(at) - 2) / 2) & 0x7F) << 3 }
 
-@(private = "file")
 Elf_Symbol :: struct {
 	name:  string,
 	value: u32,
@@ -31,7 +30,6 @@ Elf_Symbol :: struct {
 
 // An avr5 ELF that starts at BASE with `words` there, 2 bytes of data in RAM whose load copy has
 // no place, a segment that has none at all, and `symbols`. Allocated with context.temp_allocator.
-@(private = "file")
 make_elf :: proc(words: []u16, symbols: []Elf_Symbol) -> []u8 {
 	context.allocator = context.temp_allocator
 	EHDR, PHDR, SHDR, SYM :: 52, 32, 40, 16
