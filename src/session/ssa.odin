@@ -17,7 +17,7 @@ import "../ssa"
 // after an update. Like all results it does not know about facts changed since the last update.
 //
 // `f` is nil if and only if there is an error: .No_Function, or .Ssa, which is not remembered, so the next
-// call tries again.
+// call tries again. Without the memory to keep the form it is .Ssa with .Out_Of_Memory, too.
 function_ssa :: proc(s: ^Session, entry: u64) -> (f: ^ssa.Function, err: Error) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
@@ -28,6 +28,12 @@ function_ssa :: proc(s: ^Session, entry: u64) -> (f: ^ssa.Function, err: Error) 
 
 	build_err: ssa.Build_Error
 	f, build_err = ssa.build(&s.code, &s.analysis.fns.list[fn])
+	if build_err.kind == .None {
+		if _, map_err := map_insert(&s.ssa_forms, entry, f); map_err != nil {
+			ssa.destroy(f) // nobody else would
+			build_err = {kind = .Out_Of_Memory}
+		}
+	}
 	if build_err.kind != .None {
 		sb := strings.builder_make(context.temp_allocator)
 		ssa.write_build_error(&sb, build_err, s.fe.arch)
@@ -35,7 +41,6 @@ function_ssa :: proc(s: ^Session, entry: u64) -> (f: ^ssa.Function, err: Error) 
 		err.ssa = build_err
 		return nil, err
 	}
-	s.ssa_forms[entry] = f
 	return f, {}
 }
 

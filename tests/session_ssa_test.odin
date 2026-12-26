@@ -237,6 +237,40 @@ session_ssa_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, ssa.live_functions, at_start)
 }
 
+// The table of the forms has no room for another one.
+@(test)
+session_ssa_out_of_memory :: proc(t: ^testing.T) {
+	at_start := ssa.live_functions
+	words: [32]u16 // 16 calls, each to a ret of its own
+	for i in 0 ..< 16 do words[i], words[16 + i] = rcall(u64(2 * i), u64(32 + 2 * i)), RET
+	s := open_words(t, words[:])
+	if s == nil do return
+	failing := Failing_Allocator{backing = s.allocator}
+	defer session.close(s)
+	testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+	s.allocator = {failing_allocator_proc, &failing}
+
+	failed := 0
+	for fn, i in s.analysis.fns.list {
+		failing.fail_at = failing.calls + 1
+		f, err := session.function_ssa(s, fn.entry)
+		if err.kind != .None {
+			failed += 1
+			testing.expect(t, f == nil)
+			testing.expect_value(t, err.kind, session.Error_Kind.Ssa)
+			testing.expect_value(t, err.ssa, ssa.Build_Error{kind = .Out_Of_Memory})
+			testing.expect_value(t, err.text, fmt.tprintf("no SSA form of the function at 0x%04x: out of memory", fn.entry))
+			session.error_destroy(&err)
+			testing.expect_value(t, len(s.ssa_forms), i)
+			testing.expect_value(t, ssa.live_functions - at_start, i) // nothing half-built, and the others are still there
+			f, err = session.function_ssa(s, fn.entry)
+		}
+		testing.expect(t, f != nil && err.kind == .None && s.ssa_forms[fn.entry] == f, "the form is not kept")
+		testing.expect_value(t, ssa.live_functions - at_start, i + 1)
+	}
+	testing.expectf(t, failed >= 2, "the table was full only %d times", failed)
+}
+
 // The text without what the lines of the functions say behind the address: which of two functions has
 // guessed an entry can differ from a new session, see session.update.
 @(private = "file")

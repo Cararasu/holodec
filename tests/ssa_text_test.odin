@@ -70,6 +70,19 @@ expect_sound_text :: proc(t: ^testing.T, f: ^ssa.Function, detail: ssa.Detail, l
 		testing.expect_value(t, first, l.value, loc = loc)
 	}
 
+	// What a piece says about the arguments is so.
+	for b, i in text.blocks do for l, k in text.lines[b.first:b.end] {
+		list := ssa.args(f, l.of)
+		if int(b.first) + k == int(b.end) - 1 do list = f.blocks[i].term.args
+		for p in text.pieces[l.first:l.end] {
+			if p.arg == 0 do continue
+			if !testing.expect(t, p.kind == .Value && int(p.arg) <= len(list), "no such argument", loc = loc) do return
+			want := list[p.arg - 1]
+			if l.in_place && p.arg == 1 do want = ssa.args(f, want)[0]
+			testing.expect_value(t, ssa.Value_Id(p.ref), want, loc = loc)
+		}
+	}
+
 	names := make(map[string]ssa.Value_Id, context.temp_allocator)
 	name := strings.builder_make(context.temp_allocator)
 	for p in text.pieces {

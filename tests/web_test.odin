@@ -188,6 +188,7 @@ web_checks_addresses :: proc(t: ^testing.T) {
 		"/marker", "//", "//marker.example/", "/index.html", "/app.js/", "/APP.JS", "/app%2ejs", "/../app.js", "/static/app.js",
 		"/api", "/api/", "/api/marker", "/api/state/", "/api/State", "/api/state#", "/api/function/0x0000", "/api/marker?entry=0x0000",
 		"/api/function?entry=0x0001", "/api/function?entry=0xffffffffffffffff",
+		"/api/ssa?entry=0x0001", "/api/ssa/?entry=0x0000",
 	}) {
 		text := json_text(get(t, &a, target, 404), "error")
 		testing.expectf(t, text != "" && !strings.contains(text, "marker") && !strings.contains(text, "0x"), "%s: %s", target, text)
@@ -218,6 +219,10 @@ web_checks_addresses :: proc(t: ^testing.T) {
 		// ir.
 		"/api/function?entry=0x0000&ir", "/api/function?entry=0x0000&ir=", "/api/function?entry=0x0000&ir=2",
 		"/api/function?entry=0x0000&ir=true", "/api/function?entry=0x0000&ir=01",
+		// detail.
+		"/api/ssa", "/api/ssa?detail=complete", "/api/ssa?entry=0x0000&ir=1", "/api/ssa?entry=0x0000&detail", "/api/ssa?entry=0x0000&detail=",
+		"/api/ssa?entry=0x0000&detail=Complete", "/api/ssa?entry=0x0000&detail=all", "/api/ssa?entry=0x0000&detail=short&detail=short",
+		"/api/ssa?entry=0x0000&detail=1", "/api/function?entry=0x0000&detail=short",
 	}) {
 		text := json_text(get(t, &a, target, 400), "error")
 		testing.expect_value(t, text, "the part of the address after ? is not valid")
@@ -226,6 +231,7 @@ web_checks_addresses :: proc(t: ^testing.T) {
 	for target in ([?]string{
 		"/api/state?", "/api/function?entry=0x0", "/api/function?entry=0x0000000000000000", "/api/function?ir=0&entry=0x0000",
 		"/api/listing?count=500&from=0x0000&ir=1", "/api/listing?from=0xFFFFffffFFFFffff&count=001",
+		"/api/ssa?entry=0x0000", "/api/ssa?detail=complete&entry=0x0",
 	}) {
 		get(t, &a, target)
 	}
@@ -339,7 +345,7 @@ web_without_results :: proc(t: ^testing.T) {
 	defer session.close(s)
 	a := web.App{session = s, state = 1, port = PORT}
 	s.analysis.outcome = {kind = .Fact}
-	for target in ([?]string{"/api/program", "/api/function?entry=0x0000", "/api/listing?from=0x0000&count=1", "/api/facts"}) {
+	for target in ([?]string{"/api/program", "/api/function?entry=0x0000", "/api/listing?from=0x0000&count=1", "/api/facts", "/api/ssa?entry=0x0000"}) {
 		testing.expect_value(t, json_text(get(t, &a, target, 500), "error"), "the analysis has failed, there are no results")
 	}
 	r := ask(t, &a, own_request("/api/export"))
@@ -475,9 +481,12 @@ web_answers_outlive_the_session :: proc(t: ^testing.T) {
 	targets := [?]string{
 		"/", "/app.css", "/app.js", "/api/state", "/api/program", "/api/function?entry=0x0100&ir=1", "/api/listing?from=0x0000&count=9&ir=1",
 		"/api/facts", "/api/export", "/marker", "/api/state?marker", "/api/function?entry=0x9999", "http://marker/",
+		"/api/ssa?entry=0x0100", "/api/ssa?entry=0x0100&detail=complete", "/api/ssa?entry=0x9999",
 	}
 	answers: [len(targets)]web.Response
 	before: [len(targets)]string
+	// The first request for an SSA form leaves it in the session.
+	testing.expect_value(t, web.respond(&app, own_request("/api/ssa?entry=0x0100"), context.temp_allocator).status, 200)
 	allocations := kept.total_allocation_count
 	for target, i in targets {
 		had := len(given.allocation_map)
@@ -537,7 +546,7 @@ web_out_of_memory :: proc(t: ^testing.T) {
 	if s == nil do return
 	defer session.close(s)
 	a := web.App{session = s, state = 1, port = PORT}
-	for target in ([?]string{"/api/state", "/api/program", "/api/export", "/marker"}) {
+	for target in ([?]string{"/api/state", "/api/program", "/api/export", "/api/ssa?entry=0x0000", "/marker"}) {
 		r := web.respond(&a, own_request(target), mem.nil_allocator())
 		testing.expect_value(t, r.status, 500)
 		testing.expect_value(t, string(r.body), "out of memory\n")

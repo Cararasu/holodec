@@ -28,7 +28,7 @@ import "../export"
 import "../project"
 import "../session"
 
-// What the requests are answered from. respond only reads it, post may change the positions of blocks in the
+// What the requests are answered from. respond changes no result, post may change the positions of blocks in the
 // session and in its project, and refresh all but the port. One thread at a time, like the session. Without
 // `input` it can also be filled by hand: then nothing is ever loaded again, and the session stays the caller's.
 App :: struct {
@@ -71,7 +71,8 @@ Response :: struct {
 // Never fails: every error is an answer. The body is in `allocator` or a constant, and the headers are
 // constants. Nothing points into the session or the request, so both may be gone when it is sent.
 //
-// It changes nothing, so a POST that passes the checks is an error here: that one is for post.
+// It changes nothing that an answer shows: the session only keeps the SSA forms that /api/ssa has asked for,
+// until an update or a reload drops them. A POST that passes the checks is an error here: that one is for post.
 respond :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Response {
 	answer, refused := check(a, r)
 	switch {
@@ -138,6 +139,7 @@ route :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Answer {
 	switch path {
 	case "/api/state", "/api/program", "/api/facts", "/api/export":
 	case "/api/function": allowed, needed = {.Entry, .Ir}, {.Entry}
+	case "/api/ssa":      allowed, needed = {.Entry, .Detail}, {.Entry}
 	case "/api/listing":  allowed, needed = {.From, .Count, .Ir}, {.From, .Count}
 	case:                 return error_answer(a, 404, "there is nothing at this address", allocator)
 	}
@@ -169,6 +171,14 @@ route :: proc(a: ^App, r: Request, allocator: mem.Allocator) -> Answer {
 		if !found do return error_answer(a, 404, "there is no function at this entry", allocator)
 		answer := Function_Answer{part, read_layout(a, q.entry, scratch)}
 		return json_answer(200, Part_Answer(Function_Answer){export.VERSION, a.state, answer}, allocator)
+	case "/api/ssa":
+		part, err := export.ssa_part(s, q.entry, q.detail, scratch)
+		switch err {
+		case .None:
+		case .No_Function:   return error_answer(a, 404, "there is no function at this entry", allocator)
+		case .Out_Of_Memory: return out_of_memory() // not in `error` of the part: a page may keep that answer
+		}
+		return json_answer(200, Part_Answer(export.Ssa_Part){export.VERSION, a.state, part}, allocator)
 	case "/api/listing":
 		part := export.listing_part(s, q.from, q.count, {ir = q.ir}, scratch)
 		return json_answer(200, Part_Answer(export.Listing_Part){export.VERSION, a.state, part}, allocator)
@@ -237,6 +247,9 @@ bad_query :: proc(a: ^App, allocator: mem.Allocator) -> Answer {
 	return error_answer(a, 400, "the part of the address after ? is not valid", allocator)
 }
 
+@(private = "file")
+out_of_memory :: proc() -> Answer { return text_answer(500, "out of memory\n") }
+
 @(private)
 json_answer :: proc(status: int, value: any, allocator: mem.Allocator) -> Answer {
 	sb: strings.Builder
@@ -244,7 +257,7 @@ json_answer :: proc(status: int, value: any, allocator: mem.Allocator) -> Answer
 	err: json.Marshal_Error = export.write(&sb, value)
 	if err != nil { // only a lack of memory, see export.to_json
 		strings.builder_destroy(&sb)
-		return text_answer(500, "out of memory\n")
+		return out_of_memory()
 	}
 	return {status = status, content_type = JSON, body = sb.buf[:]}
 }

@@ -2,6 +2,7 @@ package web
 
 import "core:strconv"
 import "core:strings"
+import "../ssa"
 
 // Keeps other websites out: a browser that has one of them open can send requests to this server as
 // well. Before anything else is looked at. The answers are the same whatever is wrong and repeat nothing.
@@ -81,14 +82,16 @@ Param :: enum {
 	From,
 	Count,
 	Ir,
+	Detail,
 }
 
 @(rodata, private = "file")
 param_names := [Param]string{
-	.Entry = "entry",
-	.From  = "from",
-	.Count = "count",
-	.Ir    = "ir",
+	.Entry  = "entry",
+	.From   = "from",
+	.Count  = "count",
+	.Ir     = "ir",
+	.Detail = "detail",
 }
 
 @(private)
@@ -96,13 +99,15 @@ Query :: struct {
 	entry, from: u64,
 	count:       int, // 1 to COUNT_MAX
 	ir:          bool,
+	detail:      ssa.Detail,
 }
 
 // Blocks in one answer of /api/listing.
 COUNT_MAX :: 500
 
 // Only names in `allowed`, each at most once, and all in `needed`. Values have only one form, without
-// percent codes: addresses as in the JSON (capital digits are fine too), `count` in decimal, `ir` 0 or 1.
+// percent codes: addresses as in the JSON (capital digits are fine too), `count` in decimal, `ir` 0 or 1,
+// `detail` short (as without it) or complete.
 @(private)
 parse_query :: proc(text: string, allowed, needed: bit_set[Param]) -> (q: Query, ok: bool) {
 	given: bit_set[Param]
@@ -123,6 +128,12 @@ parse_query :: proc(text: string, allowed, needed: bit_set[Param]) -> (q: Query,
 		case .Ir:
 			if value != "0" && value != "1" do return
 			q.ir = value == "1"
+		case .Detail:
+			switch value {
+			case "short":    q.detail = .Short
+			case "complete": q.detail = .Complete
+			case:            return
+			}
 		}
 	}
 	return q, needed <= given

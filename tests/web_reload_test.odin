@@ -16,6 +16,7 @@ import "../src/facts"
 import "../src/functions"
 import "../src/project"
 import "../src/session"
+import "../src/ssa"
 import "../src/web"
 
 _ :: win32 // used on Windows only
@@ -135,11 +136,15 @@ web_reload_shows_what_others_have_saved :: proc(t: ^testing.T) {
 		testing.expect_value(t, ask(&a, c.target, c.method, c.host).status, c.status)
 		testing.expectf(t, a.session == old && a.state == 1 && a.reload_error == "", "%s %s has changed something", c.method, c.target)
 	}
+	at_start := ssa.live_functions
+	testing.expect_value(t, ask(&a, "/api/ssa?entry=0x0024").status, 200)
+	testing.expect_value(t, ssa.live_functions, at_start + 1)
 	before := string(ask(&a, "/api/facts").body)
 	kept := strings.clone(before, context.temp_allocator)
 
 	expect_state(t, &a, 2, 3, "")
 	testing.expect(t, before == kept, "an old answer has changed")
+	testing.expect(t, ssa.live_functions == at_start && len(a.session.ssa_forms) == 0, "the reload has left an SSA form")
 	testing.expect(t, has_function(&a, "0x0020"), "the saved entry is not there")
 	testing.expect(t, has_function(&a, "0x0024") && !has_function(&a, "0x0026"), "the flags are not there")
 	testing.expect_value(t, a.session.device, "atmega328p")

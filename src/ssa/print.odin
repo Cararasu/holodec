@@ -48,13 +48,20 @@ Text_Line :: struct {
 	// The value that the line defines, and names first, or NO_VALUE. For "set if.1 = 0x0" the
 	// register's new value. Values at the entry have no such line, only the complete text lists them.
 	value:      Value_Id,
+	// What the line shows: `value` or one without a name of its own, like a call. For "set if.1 = 0x0" the
+	// Ordered_Write. NO_VALUE for the head, the values at the entry and the terminator.
+	of:         Value_Id,
 	first, end: u32,
+	// `of` is an Ordered_Write whose first argument, an Extract, has no line: "set if.1 = r24.1[7:1]" names
+	// the argument of the Extract instead.
+	in_place:   bool,
 }
 
 // text[start:end].
 Text_Piece :: struct {
 	start, end: u32,
 	ref:        u32, // a Value_Id or Block_Id, by `kind`
+	arg:        u32, // it names this argument of Text_Line.of or of the terminator, counted from 1; 0 for none
 	kind:       Text_Piece_Kind,
 }
 
@@ -182,9 +189,9 @@ print :: proc(sb: ^strings.Builder, f: ^Function, detail: Detail, scratch: mem.A
 // Plain text is written straight to p.sb. It becomes a piece when a name or the end of the line comes.
 
 @(private = "file")
-add_piece :: proc(p: ^Printer, start: int, kind: Text_Piece_Kind, ref: u32) {
+add_piece :: proc(p: ^Printer, start: int, kind: Text_Piece_Kind, ref: u32, arg: u32 = 0) {
 	end := strings.builder_len(p.sb^)
-	if end > start do append(&p.pieces, Text_Piece{u32(start - p.base), u32(end - p.base), ref, kind})
+	if end > start do append(&p.pieces, Text_Piece{u32(start - p.base), u32(end - p.base), ref, arg, kind})
 	p.plain = end
 }
 
@@ -197,10 +204,11 @@ write_block_name :: proc(p: ^Printer, block: Block_Id) {
 }
 
 @(private = "file")
-end_line :: proc(p: ^Printer, addr: Maybe(u64) = nil, value := NO_VALUE) {
+end_line :: proc(p: ^Printer, addr: Maybe(u64) = nil, value := NO_VALUE, of := NO_VALUE) {
 	add_piece(p, p.plain, .Plain, 0)
 	first := len(p.lines) > 0 ? p.lines[len(p.lines) - 1].end : 0
-	append(&p.lines, Text_Line{addr = addr, value = value, first = first, end = u32(len(p.pieces))})
+	in_line := of != NO_VALUE && p.f.values[of].kind == .Ordered_Write && in_place(p, args(p.f, of)[0])
+	append(&p.lines, Text_Line{addr = addr, value = value, of = of, first = first, end = u32(len(p.pieces)), in_place = in_line})
 	strings.write_byte(p.sb, '\n')
 	p.plain = strings.builder_len(p.sb^)
 }
@@ -377,15 +385,15 @@ number_values :: proc(p: ^Printer) {
 
 // --- the text -----------------------------------------------------------------------------------
 
-// `code_address`: a constant has four digits at least, as everywhere else.
+// `arg` as in Text_Piece. `code_address`: a constant has four digits at least, as everywhere else.
 @(private = "file")
-write_name :: proc(p: ^Printer, id: Value_Id, code_address := false) {
+write_name :: proc(p: ^Printer, id: Value_Id, arg: int, code_address := false) {
 	v := &p.f.values[id]
 	add_piece(p, p.plain, .Plain, 0)
 	start := p.plain
 	if code_address && v.kind == .Const do fmt.sbprintf(p.sb, "0x%04x", v.imm)
 	else do write_value_name(p.sb, p.f, p.number, id)
-	add_piece(p, start, .Value, u32(id))
+	add_piece(p, start, .Value, u32(id), u32(arg))
 	if v.kind == .Const && p.detail == .Complete && !code_address do fmt.sbprintf(p.sb, ":%d", v.bits)
 }
 
@@ -396,14 +404,14 @@ write_width :: proc(sb: ^strings.Builder, v: ^Value) {
 }
 
 @(private = "file")
-write_names :: proc(p: ^Printer, list: []Value_Id) {
+write_names :: proc(p: ^Printer, list: []Value_Id, first_arg := 1) {
 	for id, i in list {
 		if i > 0 do strings.write_string(p.sb, ", ")
-		write_name(p, id)
+		write_name(p, id, first_arg + i)
 	}
 }
 
-// "  r24 = r24.2, sp = sp.1, ..."
+// "  r24 = r24.2, sp = sp.1, ...". The state is the arguments after the target.
 @(private = "file")
 write_state :: proc(p: ^Printer, state: []Value_Id, is_return: bool) {
 	sep := "  "
@@ -414,7 +422,7 @@ write_state :: proc(p: ^Printer, state: []Value_Id, is_return: bool) {
 		v := p.f.vars[i]
 		strings.write_string(p.sb, v.reg != REG_NONE ? p.f.arch.registers[v.reg].name : p.f.arch.spaces[v.space].name)
 		strings.write_string(p.sb, " = ")
-		write_name(p, id)
+		write_name(p, id, 2 + i)
 	}
 	if p.detail == .Short {
 		strings.write_string(p.sb, sep)
@@ -441,7 +449,7 @@ write_block :: proc(p: ^Printer, block: Block_Id) {
 			if f.values[id].kind != .Entry do continue
 			strings.write_string(sb, sep)
 			sep = ", "
-			write_name(p, id)
+			write_name(p, id, 0)
 		}
 		end_line(p)
 	}
@@ -462,7 +470,7 @@ write_block :: proc(p: ^Printer, block: Block_Id) {
 		if is_named(p, id) {
 			defines = id
 			start := strings.builder_len(sb^)
-			write_name(p, id)
+			write_name(p, id, 0)
 			write_width(sb, &f.values[id])
 			for _ in strings.builder_len(sb^) - start ..< width do strings.write_byte(sb, ' ')
 			strings.write_string(sb, " = ")
@@ -470,7 +478,7 @@ write_block :: proc(p: ^Printer, block: Block_Id) {
 			defines = set_result(f, id)
 		}
 		write_value(p, id)
-		end_line(p, made_at(f, id), defines)
+		end_line(p, made_at(f, id), defines, id)
 	}
 	strings.write_string(sb, "  ")
 	write_terminator(p, &b.term)
@@ -509,11 +517,11 @@ write_value :: proc(p: ^Printer, id: Value_Id) {
 				write_block_name(p, preds[i].block)
 				strings.write_string(sb, ": ")
 			}
-			write_name(p, arg)
+			write_name(p, arg, 1 + i)
 		}
 	case .Call:
 		strings.write_string(sb, "call ")
-		write_name(p, a[0], code_address = true)
+		write_name(p, a[0], 1, code_address = true)
 		write_state(p, a[1:], false)
 	case .Intrinsic:
 		name := v.imm < u64(len(f.arch.intrinsics)) ? f.arch.intrinsics[v.imm] : "?"
@@ -524,14 +532,14 @@ write_value :: proc(p: ^Printer, id: Value_Id) {
 		}
 	case .Ordered_Write:
 		strings.write_string(sb, "set ")
-		if r := set_result(f, id); r != NO_VALUE do write_name(p, r)
+		if r := set_result(f, id); r != NO_VALUE do write_name(p, r, 0)
 		else do strings.write_string(sb, f.arch.registers[f.vars[v.imm].reg].name)
 		strings.write_string(sb, " = ")
 		if in_place(p, a[0]) do write_op(p, &f.values[a[0]], args(f, a[0]))
-		else do write_name(p, a[0])
+		else do write_name(p, a[0], 1)
 		if p.detail == .Complete {
 			strings.write_string(sb, "  ")
-			write_names(p, a[1:])
+			write_names(p, a[1:], 2)
 		}
 	case .Result:
 		var := f.vars[v.imm]
@@ -547,21 +555,21 @@ write_op :: proc(p: ^Printer, v: ^Value, a: []Value_Id) {
 	#partial switch v.code {
 	case .Load, .Store:
 		strings.write_string(sb, v.code == .Load ? "load " : "store ")
-		if p.detail == .Complete do write_name(p, a[0])
+		if p.detail == .Complete do write_name(p, a[0], 1)
 		else do strings.write_string(sb, p.f.arch.spaces[v.space].name)
 		strings.write_byte(sb, '[')
-		write_name(p, a[1])
+		write_name(p, a[1], 2)
 		strings.write_byte(sb, ']')
 		if v.code == .Store {
 			strings.write_string(sb, " = ")
-			write_name(p, a[2])
+			write_name(p, a[2], 3)
 		}
 	case .Extract:
-		write_name(p, a[0])
+		write_name(p, a[0], 1)
 		fmt.sbprintf(sb, "[%d:%d]", v.imm, v.bits)
 	case .Carry:
 		strings.write_string(sb, "carry ")
-		write_name(p, a[0])
+		write_name(p, a[0], 1)
 		fmt.sbprintf(sb, ", %d", v.imm)
 	case .Undefined:
 		strings.write_string(sb, "undefined")
@@ -583,14 +591,14 @@ write_terminator :: proc(p: ^Printer, t: ^Terminator) {
 		write_block_name(p, t.succs[0])
 	case .Branch:
 		strings.write_string(sb, "if ")
-		write_name(p, t.args[0])
+		write_name(p, t.args[0], 1)
 		strings.write_string(sb, " goto ")
 		write_block_name(p, t.succs[0])
 		strings.write_string(sb, " else ")
 		write_block_name(p, t.succs[1])
 	case .Switch:
 		strings.write_string(sb, "switch ")
-		write_name(p, t.args[0], code_address = true)
+		write_name(p, t.args[0], 1, code_address = true)
 		for to, i in t.succs {
 			strings.write_string(sb, i == 0 ? "  " : ", ")
 			if i < len(t.cases) do fmt.sbprintf(sb, "0x%04x: ", t.cases[i])
@@ -607,7 +615,7 @@ write_terminator :: proc(p: ^Printer, t: ^Terminator) {
 		case .Not_Lifted:   strings.write_string(sb, "not lifted ")
 		}
 		if p.detail == .Complete && is_return do strings.write_byte(sb, ' ')
-		if p.detail == .Complete || !is_return do write_name(p, t.args[0], code_address = true)
+		if p.detail == .Complete || !is_return do write_name(p, t.args[0], 1, code_address = true)
 		write_state(p, t.args[1:], is_return)
 	case .No_Return:
 		strings.write_string(sb, "no return")

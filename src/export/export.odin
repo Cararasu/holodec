@@ -19,9 +19,10 @@ import "../project"
 import "../session"
 import "../tables"
 
-// All procs here only read the session. Call session.update first: they show the results as they are,
-// and after a change of the facts these would not fit the facts. After its error .Fact there are no
-// results, and the export does not say why: do not export then.
+// All procs here only read the session, but for ssa_part, which can fill its cache of SSA forms. Call
+// session.update first: they show the results as they are, and after a change of the facts these would not
+// fit the facts. After its error .Fact there are no results, and the export does not say why: do not export
+// then.
 //
 // document and the parts allocate many small things in `allocator`, so give them an arena. They also
 // hold names and texts of the session, so write them before it changes. What write and to_json

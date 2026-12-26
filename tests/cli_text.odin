@@ -227,6 +227,19 @@ expect_same_shown :: proc(t: ^testing.T, got, want: []$T, what: string, loc := #
 	}
 }
 
+// The lines of an SSA form, each with a line end, as -ssa prints them.
+json_ssa_text :: proc(form: json.Value) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	for b in json_list(json_field(form, "blocks")) do for l in json_list(json_field(b, "lines")) {
+		for p in json_list(json_field(l, "pieces")) {
+			plain, is_plain := p.(json.String)
+			strings.write_string(&sb, is_plain ? plain : json_text(p, "text"))
+		}
+		strings.write_byte(&sb, '\n')
+	}
+	return strings.to_string(sb)
+}
+
 // --- reading JSON -----------------------------------------------------------------------
 // What is missing or has another type is the zero value.
 

@@ -16,9 +16,11 @@ import "../src/blocks"
 import "../src/export"
 import "../src/facts"
 import "../src/functions"
+import "../src/ir"
 import "../src/loader"
 import "../src/project"
 import "../src/session"
+import "../src/ssa"
 
 _ :: win32 // used on Windows only
 
@@ -311,6 +313,12 @@ export_enum_names :: proc(t: ^testing.T) {
 	expect(t, arch.Region_Kind, "Register_Alias Io Ext_Io Ram")
 	expect(t, export.Warning_Kind, "Not_Converged No_Entries Shared_Jumps Lift_Failed Overlap Skipped_Segment Device Project_Note")
 	expect(t, export.Reason_Kind, "Fact No_Return_Fact Call_Target")
+	expect(t, ssa.Kind, "None Removed Const Entry Phi Op Call Intrinsic Ordered_Write Result")
+	expect(t, ssa.Block_Kind, "Code Entry Rest Exit")
+	expect(t, ssa.Terminator_Kind, "None Goto Branch Switch Exit No_Return")
+	expect(t, ssa.Exit_Kind, "None Return Tail_Call Unknown_Jump Not_Lifted")
+	expect(t, ir.Op_Code, "Invalid Copy Add Sub Mul UDiv URem SDiv SRem And Or Xor Shl LShr AShr Not Neg " +
+		"Eq Ne ULt ULe SLt SLe Carry Overflow ZExt SExt Extract Concat Load Store Branch Jump Intrinsic Undefined")
 	expect_table(t, export.origin_names, "given project elf")
 	expect_table(t, export.tail_call_names, "no yes except_target")
 	expect_table(t, export.subject_names, "global code function call_site")
@@ -594,6 +602,11 @@ export_hostile_names :: proc(t: ^testing.T) {
 			answer = json_field(read_json(t, transmute([]u8)written(t, one)), "function")
 		}
 		check_functions(t, answers[:], want_symbol, want, n)
+		// The names in an SSA form are only those of registers and spaces.
+		form, _ := export.ssa_part(s, 0x100, .Complete, a)
+		form_text := written(t, form)
+		read_json(t, transmute([]u8)form_text)
+		testing.expectf(t, !strings.contains(form_text, want_symbol) && strings.index_byte(form_text, '\n') == len(form_text) - 1, "case %d: a name in the SSA form", n)
 	}
 	{
 		// The name of the file is made harmless when it is opened, but one in a project is as it is.
@@ -1036,6 +1049,9 @@ export_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, err.kind, session.Error_Kind.None)
 	if s == nil do return
 	testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+	for detail in ssa.Detail { // the session keeps the form from now on
+		_, _ = export.ssa_part(s, 0x100, detail, context.temp_allocator)
+	}
 	before, generation := kept.total_allocation_count, s.fs.generation
 	want := strings.clone(written(t, export.document(s, {ir = true}, context.temp_allocator)), context.temp_allocator)
 
@@ -1054,6 +1070,7 @@ export_memory :: proc(t: ^testing.T) {
 		_ = export.facts_part(s, arena)
 		_ = export.listing_part(s, 0, 2, {ir = true}, arena)
 		_, _ = export.function_part(s, 0x100, {ir = true}, arena)
+		for detail in ssa.Detail do _, _ = export.ssa_part(s, 0x100, detail, arena)
 		_ = export.document(s, {}, arena)
 	}
 	testing.expect_value(t, caller.total_allocation_count, 0)

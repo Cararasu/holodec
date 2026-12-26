@@ -16,7 +16,9 @@ package export
 import "../arch"
 import "../blocks"
 import "../facts"
+import "../ir"
 import "../loader"
+import "../ssa"
 
 // Goes up when a field changes its meaning or goes away, not for new fields or a new Warning_Kind.
 VERSION :: 1
@@ -70,6 +72,11 @@ Facts_Part :: struct {
 	facts:            []Fact_Group,
 	suppressed:       []Suppressed,
 	disabled_sources: []Source,
+}
+
+// Not in the document, which would be many times as large with it for all functions.
+Ssa_Part :: struct {
+	ssa: Ssa,
 }
 
 Program :: struct {
@@ -292,4 +299,112 @@ Symbol :: struct {
 	size:   string,
 	kind:   loader.Symbol_Kind,
 	global: bool,
+}
+
+// The SSA form of one function: the lines that -ssa prints for it, without its head line. The same function
+// has other numbers and names in the complete text and after a change of the facts or of holodec: they are
+// only good for this one answer. Nothing may rely on which values and lines there are, but that the first line of a
+// block is its head ("b1:  0x0010  from b0") and the last one says where it goes.
+Ssa :: struct {
+	entry:  string,
+	error:  Maybe(string), // why there is no SSA form, never a lack of memory; blocks and values are null exactly then
+	blocks: Maybe([]Ssa_Block), // [0] is entered first
+	values: Maybe([]Ssa_Value), // every one that a line names, in the order of the text
+}
+
+Ssa_Block :: struct {
+	number:       int, // its index in `blocks`, "b1" in the text
+	kind:         ssa.Block_Kind,
+	addr:         string,
+	// Numbers of blocks, one for each edge in the order of the text. So one can be there twice.
+	predecessors: []int,
+	successors:   []int,
+	lines:        []Ssa_Line,
+}
+
+Ssa_Line :: struct {
+	addr:   Maybe(string), // the instruction it comes from; null if there is none, see ssa.Text_Line
+	value:  Maybe(int),    // the one it defines, an index in Ssa.values
+	pieces: []Ssa_Piece,   // together they are the line
+	// What the line does. The last line has the one that ends the block. null for the head and for the list of the
+	// values at the entry. A value is computed by the operation of the line that defines it.
+	op:     Maybe(Ssa_Op),
+}
+
+// The operation of a line as data. Which fields there are depends on `kind`; one that is not there says nothing.
+Ssa_Op :: struct {
+	kind:      Ssa_Op_Kind,
+	// Indices in Ssa.values, in the order of ssa.Value or ssa.Terminator: a phi has one for each of the
+	// block's `predecessors`, a load (memory, address), a store (memory, address, value), an ordered write
+	// (value, then every space), a call or exit only its target: the rest is `state`. null for one that
+	// the short text leaves out.
+	args:      []Maybe(int),
+	// Call and exits: what the registers and spaces hold there. The short text leaves some out.
+	state:     Maybe([]Ssa_State)  `json:"state,omitempty"`,
+	// How many arguments are left out: each null in `args`, and what is not in `state`. Not there if it is none,
+	// as always in the complete text.
+	left_out:  Maybe(int)          `json:"left_out,omitempty"`,
+	// Extract: it takes `bits` bits from bit `offset` on. An ordered write with these two writes only that part of
+	// its first argument. Carry: the carry out of the low `bits` bits.
+	offset:    Maybe(int)          `json:"offset,omitempty"`,
+	bits:      Maybe(int)          `json:"bits,omitempty"`,
+	reg:       string              `json:"reg,omitempty"`,   // Ordered_Write: what it writes; Result: what it is
+	space:     string              `json:"space,omitempty"`, // Load, Store; Result: what it is
+	intrinsic: string              `json:"intrinsic,omitempty"`,
+	result_of: Maybe(Ssa_Position) `json:"result_of,omitempty"`, // Result: the line of the call, intrinsic or ordered write
+	// Switch: the address for each of the block's `successors`. One more successor is for any other address.
+	cases:     Maybe([]string)     `json:"cases,omitempty"`,
+}
+
+// Never .Op and .Exit, but what they are, and None only for a block that ends in nothing known.
+Ssa_Op_Kind :: union {
+	ssa.Kind,            // Phi, Call, Intrinsic, Ordered_Write, Result
+	ir.Op_Code,
+	ssa.Terminator_Kind, // Goto, Branch (successors: if the argument is not 0, else), Switch, No_Return
+	ssa.Exit_Kind,
+}
+
+// One of the two names, as in Ssa_Value.
+Ssa_State :: struct {
+	reg:   string `json:"reg,omitempty"`,
+	space: string `json:"space,omitempty"`,
+	value: int, // index in Ssa.values
+}
+
+// Plain text is only a string.
+Ssa_Piece :: union {
+	string,
+	Ssa_Value_Piece,
+	Ssa_Block_Piece,
+}
+
+Ssa_Value_Piece :: struct {
+	text:  string, // the name of the value, but a code address has four digits at least
+	value: int,    // index in Ssa.values
+}
+
+Ssa_Block_Piece :: struct {
+	text:  string,
+	block: int, // its number
+}
+
+Ssa_Value :: struct {
+	name:         string, // "r24.2", "t1", "dmem.1", or "0x10" for a constant
+	kind:         ssa.Kind,
+	reg:          Maybe(string), // the register it was first written to
+	space:        Maybe(string), // it is the contents of this whole space
+	bits:         Maybe(int),    // null for the contents of a space
+	// Those that it comes from, sorted, each once. A value at the entry has none of its own, a phi or a
+	// constant neither: only those of values that it has replaced.
+	instructions: []string,
+	// How many pieces name it, without its definition. The short text can leave out other uses.
+	uses:         int,
+	// The line that defines it; for a value at the entry the one that lists them. null for a constant, and in
+	// the short text for a value at the entry.
+	defined:      Maybe(Ssa_Position),
+}
+
+Ssa_Position :: struct {
+	block: int,
+	line:  int, // index in the lines of the block
 }

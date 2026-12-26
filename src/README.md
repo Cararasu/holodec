@@ -627,7 +627,8 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   that is named has a line that defines it, but for those at the entry. A line has the address of its instruction, and 0 is one like
   any other. These have none: the head of a block, the list of the values at the entry, a phi, the piece of another value that
   `replace` puts in the place of a phi or a value at the entry (`Value.no_addr`), and the end of a block that is there only for
-  the entry (`Block_Kind.Entry`) or has no terminator.
+  the entry (`Block_Kind.Entry`) or has no terminator. A line also says which value it shows, if only a call without a name, and
+  a piece which argument of that it names.
 
 **Running it.** `run` runs the program from an address until it comes to a `Stop`: an address, and
 the stack pointer there if it matters. With the return address as the stop that is one call of a function.
@@ -983,6 +984,44 @@ write_err := export.write(&sb, part)                      // a part, or a struct
   warning has its text. The parts (`program_part`,
   `function_part`, `listing_part`, `facts_part`) have the same types and contents and are made by the same
   procs, but only what is asked for. They leave out the number, which belongs first in the answer they are put into.
+* **The SSA form of a function is only in a part of its own** (`ssa_part`), not in the document, which would be many times as
+  large with it. `ssa` has the lines of `-ssa` (or `-ssa=all`) for this function, so that nobody has to parse them:
+  * `blocks` with `number`, `kind`, `addr`, `predecessors` and `successors` (numbers, one for each edge, so one can be there twice)
+    and `lines`. The first line is the head of the block, the last one says where it goes.
+  * A line has the `addr` of its instruction or null, the `value` it defines or null, and `pieces`, which together are the line. A
+    piece is a string, or `{"text", "value"}` for the name of a value, or `{"text", "block"}` for that of a block.
+  * `op` of a line says as data what the line does, e.g. `{"kind":"Sub","args":[0,4]}` for `r24.2 = sub r24.1, 0x1`. It is null for the
+    head and for the list of the values at the entry. The operation that computes a value is there only once: in the line
+    that defines it. The last line has the one that ends the block. Fields that say nothing for a `kind` are not there,
+    but `args` always is: `[]` for `Goto`, `No_Return`, `Undefined` and `Result`.
+    * `kind` is the name of the operation (`ir.Op_Code`) or `Phi`, `Call`, `Intrinsic`, `Ordered_Write`, `Result`; for the
+      end `Goto`, `Branch`, `Switch`, `No_Return`, or how the function is left: `Return`, `Tail_Call`, `Unknown_Jump`,
+      `Not_Lifted`. `None` is an end that is not known.
+    * `args` are indices in `values`. A phi has one for each of the `predecessors`, in their order. A load has the
+      memory and the address, a store also what it writes, an intrinsic every space, an ordered write what it writes and
+      then every space. `Add` and `Sub` can have a third one, the carry or borrow into them, and `Concat` has the low part
+      first. A call or exit has only its target there; what the registers and spaces hold is in `state`, as
+      `{"reg", "value"}` or `{"space", "value"}`.
+    * What the text leaves out is null in `args` and missing in `state`, and `left_out` counts both. The complete text has
+      all of it, and never this field.
+    * `offset` and `bits`: an `Extract` takes `bits` bits from bit `offset` on. `Carry` has only `bits`, how many low bits the
+      carry comes out of. An `Ordered_Write` has both if the short text writes an extract in its place: `set if.1 = r24.1[7:1]`
+      writes these bits of its first argument.
+    * `space` of a load or store, `reg` that an ordered write writes, `intrinsic` with its name. A `Result` has the `reg` or
+      `space` that it is, and `result_of`: block and line of the call, intrinsic or ordered write, which is no value.
+    * `cases` of a switch are the addresses for the block's `successors`, in their order; one successor more is for any
+      other address. The successors of a `Branch` are where it goes if its argument is not 0, and else.
+  * `values` has every value that the lines name, in the order of the text; `value` is an index in it. `name`, `kind`, `reg` (the register
+    it was first written to), `bits`, or `space` for the contents of a whole space, `instructions` it comes from
+    (a value at the entry, a phi and a constant have none of their own, only those of values they have replaced), and
+    `defined`: the block and the line in it that define it. That is null for a constant, and in the short text for a value at
+    the entry, which has no line there. A piece can differ from `name` only for a constant that is a code address: `0x0006` for `0x6`.
+  * `uses` counts the pieces that name the value, without the one that defines it: what can be marked in this text. The short text leaves
+    out uses, like those of a register that a call is handed unchanged, so 0 does not mean that nothing uses it.
+  * Without an SSA form `error` says why, and `blocks` and `values` are null. A lack of memory is not told there: `ssa_part` returns
+    `.Out_Of_Memory`, and `/api/ssa` answers with 500, so that no page keeps it as the answer for this function.
+  * Names and numbers are made for one answer. They must not be saved or compared with those of another one, also not between the
+    short and the complete text. Simplifying the form later will change which lines and values there are, not this format.
 * **Two sets of blocks.** `functions[].blocks` are the function's own blocks, the ones `-functions` counts.
   `listing.blocks` are those of the discovery, which the listing prints: they are also split where other
   functions jump in, and name all functions they belong to. `vfprintf` in `fibrec.elf` has 2 own blocks
@@ -1037,6 +1076,7 @@ Package `web` answers the requests of the website from a session (`web.App`), in
 | `/api/state` | `binary`, `project` (the file the decisions were read from, or null), its `revision`, `reload_error` or null |
 | `/api/program` | `program`, `warnings`, `symbols`, `call_graph`, `functions` without their blocks, and `project_id` |
 | `/api/function?entry=0x0610[&ir=1]` | `function` with its own blocks, its `instructions`, and `layout`, see "Moving blocks" |
+| `/api/ssa?entry=0x0610[&detail=complete]` | `ssa`: the SSA form of the function as `-ssa` prints it, or as `-ssa=all`; or why there is none |
 | `/api/listing?from=0x0000&count=200[&ir=1]` | up to `count` (1 to 500) blocks of the listing, their `instructions`, and `next` |
 | `/api/facts` | `facts`, `suppressed`, `disabled_sources` |
 | `/api/export` | the whole document, the same bytes as from `-json=FILE` |
@@ -1049,7 +1089,8 @@ Package `web` answers the requests of the website from a session (`web.App`), in
   export: a page tells by it that the server was started again with another project of the same binary.
 * **A changed project is loaded again** by `web.refresh` (`src/web/reload.odin`), which the server calls before
   `respond`. It acts only on a GET of `/api/state` that `respond` will answer: a refused request or a HEAD never
-  starts anything, and `respond` itself only reads. It asks `session.state_changed`, opens a new session with the
+  starts anything, and `respond` itself changes no result: it only lets the session keep the SSA forms that
+  `/api/ssa` asks for. `refresh` asks `session.state_changed`, opens a new session with the
   same options and flags as at the start (`web.open_session`, for both), and only if that has results does it
   replace the old one and raise `state`. No entry points and facts that contradict each other are no reason to
   refuse it. Positions of blocks that were only in memory go along (`hand_over_layouts`).
@@ -1098,7 +1139,7 @@ revision, changes. So `/api/state` stays the same, and a page does not load ever
 * **Positions of blocks that the function does not have now stay** in the project when others are saved: a fact that somebody tries and
   takes back changes the blocks for a while. `post` reads and adds them itself, as a page does not know them. Only a POST without
   blocks removes them, or one with so many that there is no room for both (`LAYOUT_BLOCKS_MAX`). If they cannot be read, nothing is saved.
-* **A POST is carried out only by `web.post`** (`src/web/layout.odin`); `respond` still only reads. `web.takes_body` tells from the
+* **A POST is carried out only by `web.post`** (`src/web/layout.odin`); `respond` never writes a file. `web.takes_body` tells from the
   headers whether a request is one that `post` takes. For all others the body is never read. `post` makes all
   checks again, as a project can be loaded again while the body is on its way.
 * **What it must have,** besides the checks of every request: exactly one `Origin` (a missing one is refused, too),
@@ -1297,6 +1338,9 @@ Package `session` decides which file that is.
   dominance is compared with plain reachability on random graphs.
 * `ssa_text_*` (`tests/ssa_text_test.odin`): the text as data. For real and made-up functions, short and complete: the pieces
   put together are the lines that `write_function` writes, and what they name exists and is defined.
+* `export_ssa_*`, `web_ssa` (`tests/export_ssa_test.odin`): the SSA form in the JSON. Its pieces put together are what `-ssa`
+  prints, for every function of some programs, short and complete, and its numbers fit each other. The operations are
+  compared with those of the `ssa.Function`, and their arguments also with the values that the line names.
 * `ssa_run_*` (`tests/ssa_interp_test.odin`): the SSA interpreter against the flat IR, from the same state. The
   end, its address, the registers, all written memory, and the loads and stores with their order and values
   must agree (`ir.Machine.observer` records them). If a run ends in the middle of a function's form, the
