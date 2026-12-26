@@ -1,0 +1,482 @@
+package tests
+
+import "core:log"
+import "core:math/bits"
+import "core:math/rand"
+import "core:slice"
+import "core:testing"
+import "core:time"
+import "../src/facts"
+import "../src/functions"
+import "../src/ssa"
+import "../src/tables"
+
+// Jump tables in AVR code as a compiler writes it, one instruction after the other, over an index in r24 or r25:r24. The table is at
+// 0x8000, and what is read there is a word address.
+
+@(private = "file")
+RET :: u16(0x9508)
+@(private = "file")
+IJMP :: u16(0x9409)
+@(private = "file")
+ANDI :: 0x7000
+@(private = "file")
+SBCI :: 0x4000
+@(private = "file")
+MOV :: 0x2C00
+@(private = "file")
+OR :: 0x2800
+@(private = "file")
+SWAP_R24 :: u16(0x9582)
+@(private = "file")
+SWAP_R18 :: u16(0x9522)
+@(private = "file")
+LSR_R24 :: u16(0x9586)
+@(private = "file")
+COM_R24 :: u16(0x9580)
+@(private = "file")
+TABLE :: 0x4000 // as a word address
+@(private = "file")
+Branch :: enum u16 {
+	Below     = 0xF000, // brcs
+	Same_Up   = 0xF400, // brcc
+	Less      = 0xF004, // brlt
+	Not_Less  = 0xF404, // brge
+	Not_Equal = 0xF401, // brne
+}
+
+// The answer about the jump at the byte address `jump` in the function at `entry`.
+@(private = "file")
+look :: proc(t: ^testing.T, data: []u8, base, entry, jump: u64, loc := #caller_location) -> tables.Result {
+	x: Fixture
+	fixture_init_bytes(&x, slice.clone(data), base)
+	defer fixture_destroy(&x)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	entries := make(map[u64]bool, context.temp_allocator)
+	entries[entry] = true
+	rs, reads: facts.Read_Set
+	facts.read_set_init(&rs)
+	facts.read_set_init(&reads)
+	defer facts.read_set_destroy(&reads)
+	fn := functions.build(&x.store, &fs, entry, entries, &rs)
+	fn.reads = rs
+	defer functions.function_destroy(&fn)
+	f, err := ssa.build(&x.store, &fn)
+	testing.expectf(t, err.kind == .None, "%v", err, loc = loc)
+	defer ssa.destroy(f)
+	start := time.tick_now()
+	r := tables.find(f, &x.store, &fs, &reads, jump)
+	took := time.duration_seconds(time.tick_since(start))
+	testing.expectf(t, took < 5, "%v after %.2f s", r.refusal, took, loc = loc) // much more than it takes, for a machine that is busy
+	return r
+}
+
+@(private = "file")
+bytes_of :: proc(words: []u16) -> []u8 {
+	data := make([]u8, 2 * len(words), context.temp_allocator)
+	for w, i in words do data[2 * i], data[2 * i + 1] = u8(w), u8(w >> 8)
+	return data
+}
+
+// The parts of a program.
+@(private = "file")
+join :: proc(parts: ..[]u16) -> []u16 { return slice.concatenate(parts, context.temp_allocator) }
+@(private = "file")
+words :: proc(list: ..u16) -> []u16 { return slice.clone(list, context.temp_allocator) }
+@(private = "file")
+otherwise_return :: proc(b: Branch) -> []u16 { return words(u16(b) | 1 << 3, RET) }
+// Compares r25:r24 or, from `lo` on, another pair with `n`.
+@(private = "file")
+compare_16 :: proc(n: u16, lo := u16(24)) -> []u16 { return words(enc_ri(CPI, lo, n & 0xFF), enc_ri(LDI, 20, n >> 8), enc_rr(CPC, lo + 1, 20)) }
+// goto *table[r25:r24], or with r24 alone
+@(private = "file")
+JUMP_16 := []u16{0x01FC, 0x0FEE, 0x1FFF, 0x50E0, 0x48F0, 0x9005, 0x91F4, 0x2DE0, IJMP} // movw r30, r24; add r30, r30; adc r31, r31; subi; sbci; lpm r0, Z+; lpm r31, Z; mov r30, r0
+@(private = "file")
+JUMP_8 := []u16{0x2FE8, 0x27FF, 0x0FEE, 0x1FFF, 0x50E0, 0x48F0, 0x9005, 0x91F4, 0x2DE0, IJMP} // mov r30, r24; eor r31, r31; ...
+
+// A table with 0x200 + i in the first `n` entries, and what looks like others behind it. `n` = 0: a refusal.
+@(private = "file")
+expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.None, loc := #caller_location) {
+	image := make([]u16, 0x8000, context.temp_allocator)
+	slice.fill(image, RET)
+	copy(image, program)
+	for i in 0 ..< 0x3000 do image[TABLE + i] = i < max(n, 5) ? 0x200 + u16(i) : 0x280 + u16(i % 8)
+	jump, _ := slice.linear_search(program, IJMP)
+	r := look(t, bytes_of(image), 0, 0, u64(jump) * 2, loc = loc)
+	defer tables.result_destroy(&r)
+	good := r.refusal == refusal && len(r.targets) == n
+	for to, i in r.targets do if to != 0x400 + 2 * u64(i) do good = false
+	testing.expectf(t, good, "%v with %x, want %v with %d", r.refusal, r.targets, refusal, n, loc = loc)
+}
+
+// The two switches of an ELF that avr-gcc 7.3 made from the assembler code of `switch (x & 15)` over an int and of a switch over a
+// byte, with ten cases each. The second table follows the first one.
+@(private = "file")
+TWO_SWITCHES := []u8{
+	0x77, 0x00, 0x79, 0x00, 0x7B, 0x00, 0x7D, 0x00, 0x7F, 0x00, 0x81, 0x00, 0x83, 0x00, 0x85, 0x00, 0x87, 0x00, 0x89, 0x00,
+	0x8B, 0x00, 0x8D, 0x00, 0x8F, 0x00, 0x91, 0x00, 0x93, 0x00, 0x95, 0x00, 0x97, 0x00, 0x99, 0x00, 0x9B, 0x00, 0x9D, 0x00,
+	0x11, 0x24, 0x1F, 0xBE, 0xCF, 0xEF, 0xD8, 0xE0, 0xDE, 0xBF, 0xCD, 0xBF, 0x0E, 0x94, 0x54, 0x00, 0x0C, 0x94, 0x9F, 0x00,
+	0x0C, 0x94, 0x00, 0x00, 0x83, 0xB1, 0x96, 0xB1, 0x03, 0xD0, 0x83, 0xB1, 0x0B, 0xD0, 0xFF, 0xCF, 0x8F, 0x70, 0x99, 0x27,
+	0x8A, 0x30, 0x91, 0x05, 0x08, 0xF0, 0x08, 0x95, 0xFC, 0x01, 0xEC, 0x5C, 0xFF, 0x4F, 0x0D, 0xC0, 0x8A, 0x30, 0x08, 0xF0,
+	0x08, 0x95, 0xE8, 0x2F, 0xFF, 0x27, 0xE2, 0x5C, 0xFF, 0x4F, 0xEE, 0x0F, 0xFF, 0x1F, 0x05, 0x90, 0xF4, 0x91, 0xE0, 0x2D,
+	0x09, 0x94, 0xEE, 0x0F, 0xFF, 0x1F, 0x05, 0x90, 0xF4, 0x91, 0xE0, 0x2D, 0x09, 0x94, 0x83, 0x95, 0x08, 0x95, 0x83, 0x95,
+	0x08, 0x95, 0x83, 0x95, 0x08, 0x95, 0x83, 0x95, 0x08, 0x95, 0x83, 0x95, 0x08, 0x95, 0x83, 0x95, 0x08, 0x95, 0x83, 0x95,
+	0x08, 0x95, 0x83, 0x95, 0x08, 0x95, 0x83, 0x95, 0x08, 0x95, 0x83, 0x95, 0x08, 0x95, 0x8A, 0x95, 0x08, 0x95, 0x8A, 0x95,
+	0x08, 0x95, 0x8A, 0x95, 0x08, 0x95, 0x8A, 0x95, 0x08, 0x95, 0x8A, 0x95, 0x08, 0x95, 0x8A, 0x95, 0x08, 0x95, 0x8A, 0x95,
+	0x08, 0x95, 0x8A, 0x95, 0x08, 0x95, 0x8A, 0x95, 0x08, 0x95, 0x8A, 0x95, 0x08, 0x95,
+}
+
+@(test)
+tables_avr_conditions_that_must_be_used :: proc(t: ^testing.T) {
+	// brcs after cpi r24, 10; cpc r25, r1: without r1 = 0, the mask alone would give 16 entries.
+	for jump, i in ([]u64{0xEC, 0xE0}) {
+		r := look(t, TWO_SWITCHES, 0x68, i == 0 ? 0xB4 : 0xC8, jump)
+		defer tables.result_destroy(&r)
+		want: [10]u64
+		for &to, k in want do to = (i == 0 ? 0xEE : 0x116) + 4 * u64(k)
+		testing.expectf(t, r.refusal == .None && slice.equal(r.targets, want[:]), "%v %x", r.refusal, r.targets)
+		testing.expectf(t, r.source == .Calling_Convention && len(r.assumed) == 1 - i, "%v %v", r.source, r.assumed)
+	}
+	and_7 := words(enc_ri(ANDI, 24, 7), enc_rr(EOR, 25, 25))
+	below_5 := words(enc_ri(CPI, 24, 5), enc_rr(CPC, 25, 1))
+	expect(t, join(and_7, below_5, otherwise_return(.Below), JUMP_16), 5)
+	expect(t, join(words(enc_rr(EOR, 1, 1)), and_7, below_5, otherwise_return(.Below), JUMP_16), 5)
+	expect(t, join(below_5, otherwise_return(.Below), JUMP_16), 5)
+	// A weaker check that needs no r1, before it.
+	expect(t, join(compare_16(0x80), otherwise_return(.Below), below_5, otherwise_return(.Below), JUMP_16), 5)
+
+	// All of many conditions, or none: 0 < x < 5, then checks that say nothing, then x < 0x100.
+	list := make([dynamic]u16, context.temp_allocator)
+	append(&list, ..join(compare_16(5), otherwise_return(.Below)))
+	for n in 0 ..< 40 {
+		if n == 0 || n == 8 || n == 20 do expect(t, join(list[:], compare_16(0x100), otherwise_return(.Below), JUMP_16), 5)
+		append(&list, ..join(compare_16(u16(1000 + n)), otherwise_return(.Not_Equal)))
+	}
+
+	// (r22 & 0) | r24 < 5 depends on r24 alone.
+	nothing := words(enc_ri(ANDI, 22, 0), enc_rr(OR, 22, 24), enc_ri(CPI, 22, 5))
+	expect(t, join(words(enc_ri(ANDI, 24, 7)), nothing, otherwise_return(.Below), JUMP_8), 5)
+	// r18 = r24 & 15 on two ways that meet: a check of it is one of r24, but nobody sees what it says.
+	low := words(enc_rr(MOV, 18, 24), enc_ri(ANDI, 18, 15))
+	expect(t, join(low, words(enc_ri(CPI, 22, 1), u16(Branch.Below) | 2 << 3), low, words(enc_ri(CPI, 18, 5)), otherwise_return(.Below), words(enc_ri(ANDI, 24, 15)), JUMP_8), 0, .Unknown_Condition)
+	expect(t, join(low, words(enc_ri(CPI, 18, 5)), otherwise_return(.Below), words(enc_ri(ANDI, 24, 15)), JUMP_8), 5)
+	// tst r1; brne: whoever checks that r1 is not 0 does not keep the convention. Then (r24 & 7) + r1 can be anything.
+	plus_r1 := words(enc_ri(ANDI, 24, 7), enc_rr(ADD, 24, 1))
+	expect(t, join(words(enc_rr(0x2000, 1, 1)), otherwise_return(.Not_Equal), plus_r1, JUMP_8), 0, .No_Values)
+	expect(t, join(words(enc_rr(0x2000, 1, 1), 0xF001 | 1 << 3, RET), plus_r1, JUMP_8), 8)
+	// r24 < r22 is about r24, too, but nobody knows r22. r22 < 5 is about something else.
+	expect(t, join(words(enc_ri(ANDI, 24, 7), enc_rr(0x1400, 24, 22)), otherwise_return(.Below), JUMP_8), 0, .Unknown_Condition)
+	expect(t, join(words(enc_ri(ANDI, 24, 7), enc_ri(CPI, 22, 5)), otherwise_return(.Below), JUMP_8), 8)
+}
+
+@(test)
+tables_avr_limits :: proc(t: ^testing.T) {
+	expect(t, join(words(enc_ri(CPI, 24, 5)), otherwise_return(.Below), JUMP_8), 5)
+	expect(t, join(compare_16(300), otherwise_return(.Below), JUMP_16), 300)
+	// The word address of a table is twice the index, so the highest bit of that gets lost: all entries are below 0x8003.
+	expect(t, join(compare_16(0x8003), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	expect(t, join(compare_16(0x7FF0), otherwise_return(.Same_Up), JUMP_16), 0, .Unlimited)
+	expect(t, join(compare_16(0x8003), otherwise_return(.Below), compare_16(5), otherwise_return(.Below), JUMP_16), 5)
+	expect(t, join(JUMP_8), 0, .Unlimited)
+	expect(t, join(JUMP_16), 0, .Unlimited)
+	// table[(r24 & 15) * 10 + (r24 >> 4)], where only r24 & 15 has a check
+	ten := words(enc_rr(MOV, 18, 24), enc_ri(ANDI, 18, 15), enc_ri(CPI, 18, 3), u16(Branch.Below) | 1 << 3, RET,
+		enc_rr(MOV, 30, 18), enc_rr(ADD, 30, 30), enc_rr(ADD, 30, 30), enc_rr(ADD, 30, 18), enc_rr(ADD, 30, 30), SWAP_R24, enc_ri(ANDI, 24, 15), enc_rr(ADD, 30, 24))
+	expect(t, join(ten, JUMP_8[1:]), 0, .Unlimited)
+	// Masks after a calculation: what they clear is no part of the index.
+	expect(t, join(words(LSR_R24, COM_R24, enc_ri(ANDI, 24, 0x7E)), JUMP_8), 0, .Unlimited)
+	expect(t, join(words(enc_rr(MOV, 25, 24), enc_rr(ADD, 25, 25), enc_rr(SBC, 25, 25), enc_ri(ANDI, 24, 0xFE), enc_ri(ANDI, 25, 1)), JUMP_16), 0, .Unlimited)
+	// r24 >> 4 with a mask, as gcc writes it, and without.
+	expect(t, join(words(SWAP_R24, enc_ri(ANDI, 24, 15)), JUMP_8), 16)
+	expect(t, join(words(LSR_R24, LSR_R24, LSR_R24, LSR_R24), JUMP_8), 0, .Unlimited)
+	// Only one byte has a mask, or a check.
+	expect(t, join(words(enc_ri(ANDI, 25, 1)), JUMP_16), 0, .Unlimited)
+	expect(t, join(words(enc_ri(CPI, 25, 1)), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	// A check of the sign in all forms: tst r24; cpi r24, 0; cp r24, r1; cpi r24, 0x80; the same and lsl with a copy. It leaves 128 values.
+	copy_24 := enc_rr(MOV, 18, 24)
+	signs := [][]u16{
+		join(words(0x2388), otherwise_return(.Not_Less)),
+		join(words(enc_ri(CPI, 24, 0)), otherwise_return(.Not_Less)),
+		join(words(enc_rr(0x1400, 24, 1)), otherwise_return(.Not_Less)),
+		join(words(enc_ri(CPI, 24, 0x80)), otherwise_return(.Below)),
+		join(words(copy_24, enc_ri(SUBI, 18, 0x80)), otherwise_return(.Below)),
+		join(words(copy_24, enc_rr(ADD, 18, 18)), otherwise_return(.Same_Up)),
+	}
+	for sign in signs {
+		expect(t, join(sign, JUMP_8), 0, .Unlimited)
+		expect(t, join(sign, words(enc_ri(CPI, 24, 5)), otherwise_return(.Below), JUMP_8), 5)
+	}
+	// The same for the int in r25:r24, of which the address has only 15 bits.
+	expect(t, join(words(enc_rr(0x1400, 24, 1), enc_rr(CPC, 25, 1)), otherwise_return(.Not_Less), JUMP_16), 0, .Unlimited)
+	expect(t, join(compare_16(0x4000), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	// r24 >> 1 in two pieces, each with a mask.
+	pieces := words(LSR_R24, copy_24, SWAP_R18, enc_ri(ANDI, 18, 4), SWAP_R18, enc_ri(ANDI, 24, 0x3F), enc_rr(OR, 24, 18))
+	expect(t, join(pieces, JUMP_8), 0, .Unlimited)
+}
+
+// --- random programs ------------------------------------------------------------------------------
+
+@(private = "file")
+Step_Kind :: enum {
+	Check,
+	Offset, // x -= c
+	Mask,   // x &= c
+	Not,    // x = ~x
+	Half,   // x >>= 1
+	Loaded, // the entry is not 0
+	Other,  // a check of r22
+	Mixed,  // a check of x against r22
+}
+@(private = "file")
+Step :: struct {
+	kind:    Step_Kind,
+	derived: int, // what a check looks at: x, x >> 1, x - c, x ~ c, x & c
+	branch:  Branch,
+	c, n:    u16,
+	skipped: bool, // both ways go on
+	r1:      bool, // compares with r1
+	alone:   bool, // subi instead of cpi
+}
+
+@(private = "file")
+after_step :: proc(s: Step, x: u16, all: u16) -> u16 {
+	#partial switch s.kind {
+	case .Offset: return (x - s.c) & all
+	case .Mask:   return x & s.c
+	case .Not:    return ~x & all
+	case .Half:   return x >> 1
+	}
+	return x
+}
+@(private = "file")
+passes :: proc(s: Step, x: u16, all: u16) -> bool {
+	v := x
+	switch s.derived {
+	case 1: v = x >> 1
+	case 2: v = (x - s.c) & all
+	case 3: v = x ~ s.c
+	case 4: v = x & s.c
+	}
+	sign := (all >> 1) + 1
+	switch s.branch {
+	case .Below:     return v < s.n
+	case .Same_Up:   return v >= s.n
+	case .Less:      return v ~ sign < s.n ~ sign
+	case .Not_Less:  return v ~ sign >= s.n ~ sign
+	case .Not_Equal: return v != s.n
+	}
+	return true
+}
+
+@(private = "file")
+random_step :: proc(wide: bool) -> (s: Step) {
+	one_in :: proc(n: int) -> bool { return rand.int_max(n) == 0 }
+	switch rand.int_max(18) {
+	case 0, 1: s = {kind = .Offset, c = u16(1 + rand.int_max(300))}
+	case 2, 3: s = {kind = .Mask, c = rand.choice([]u16{7, 0x1F, 0x3F, 0x7F, 0x7E, 0xFE, 0xF0, 0xFFFE, 0x0FF0})}
+	case 4:    s.kind = .Not
+	case 5:    s.kind = .Half
+	case 6:    s.kind = .Loaded
+	case 7:    s = {kind = .Other, n = 5}
+	case 8:    s.kind = one_in(2) ? .Mixed : .Other
+	case:
+		s = {kind = .Check, derived = one_in(2) ? 0 : rand.int_max(5), n = u16(1 + rand.int_max(one_in(4) ? 300 : 40)), alone = one_in(2)}
+		s.branch = rand.choice([]Branch{.Below, .Below, .Same_Up, .Less, .Not_Less, .Not_Equal, .Not_Equal})
+		s.c = s.derived == 4 ? rand.choice([]u16{0x0F, 0xFFF0, 0xFFFC}) : u16(rand.int_max(300))
+		s.skipped = one_in(s.branch == .Below ? 5 : 10)
+		if !wide do s.n = one_in(6) ? 0x80 : min(s.n, 100) // 0x80 makes some of them a check of the sign, as 0 does
+		else if one_in(6) do s.n += 0x8000 // a bit that gets lost in the word address
+		if one_in(12) do s.n = 0
+		s.r1 = s.n < 0x100 && !s.alone && !one_in(4)
+	}
+	if !wide do s.c &= 0xFF
+	return
+}
+
+// Appends the code of a step. A check that fails goes to OUT.
+@(private = "file")
+OUT :: 0x1F8 // as a word address
+@(private = "file")
+step_code :: proc(w: ^[dynamic]u16, s: Step, wide: bool) {
+	lo, hi := s.c & 0xFF, s.c >> 8
+	go_on :: proc(w: ^[dynamic]u16, b: Branch, skipped: bool) {
+		append(w, skipped ? u16(b) : u16(b) | 1 << 3)
+		if !skipped do append(w, 0xC000 | u16(OUT - len(w) - 1) & 0xFFF) // rjmp
+	}
+	switch s.kind {
+	case .Loaded: // behind the load
+	case .Offset:
+		append(w, enc_ri(SUBI, 24, lo))
+		if wide do append(w, enc_ri(SBCI, 25, hi))
+	case .Mask:
+		append(w, enc_ri(ANDI, 24, lo))
+		if wide do append(w, enc_ri(ANDI, 25, hi))
+	case .Not:
+		append(w, COM_R24)
+		if wide do append(w, COM_R24 | 1 << 4)
+	case .Half:
+		if wide do append(w, LSR_R24 | 1 << 4, 0x9587) // lsr r25; ror r24
+		else do append(w, LSR_R24)
+	case .Other:
+		append(w, enc_ri(CPI, 22, s.n))
+		go_on(w, .Below, false)
+	case .Mixed:
+		append(w, enc_rr(0x1400, 24, 22)) // cp
+		go_on(w, .Below, false)
+	case .Check:
+		append(w, 0x019C) // movw r18, r24
+		switch s.derived {
+		case 1:
+			if wide do append(w, 0x9536, 0x9527) // lsr r19; ror r18
+			else do append(w, 0x9526)
+		case 2:
+			append(w, enc_ri(SUBI, 18, lo))
+			if wide do append(w, enc_ri(SBCI, 19, hi))
+		case 3:
+			append(w, enc_ri(LDI, 20, lo), enc_rr(EOR, 18, 20))
+			if wide do append(w, enc_ri(LDI, 20, hi), enc_rr(EOR, 19, 20))
+		case 4:
+			append(w, enc_ri(ANDI, 18, lo))
+			if wide do append(w, enc_ri(ANDI, 19, hi))
+		}
+		append(w, enc_ri(s.alone ? SUBI : CPI, 18, s.n & 0xFF))
+		if wide {
+			if s.alone do append(w, enc_ri(SBCI, 19, s.n >> 8))
+			else if s.r1 do append(w, enc_rr(CPC, 19, 1))
+			else do append(w, enc_ri(LDI, 20, s.n >> 8), enc_rr(CPC, 19, 20))
+		}
+		go_on(w, s.branch, s.skipped)
+	}
+}
+
+// How many different values `x` has without its lowest `drop` bits.
+@(private = "file")
+count_different :: proc(x: []u16, drop: uint, seen: []bool) -> (n: int) {
+	slice.zero(seen)
+	for v in x do if !seen[v >> drop] {
+		seen[v >> drop] = true
+		n += 1
+	}
+	return
+}
+
+// Checks, masks and calculations in any order, and then the jump. The index is computed here again for every x, so
+// it is known where the table ends: it has only the entries that a real x gets to, and as good ones are behind it. Without
+// a mask or a check that limits anything there must be no list.
+@(test)
+tables_avr_random :: proc(t: ^testing.T) {
+	SEEDS :: u64(#config(TABLES_AVR_SEEDS, 250))
+	lists, lists_16, lists_r1, lists_loaded, without, mixed: int
+	refusals: [tables.Refusal]int
+	x_all, seen, passed := make([]u16, 0x10000), make([]bool, 0x10000), make([]bool, 0x10000)
+	image := make([]u16, 0x8000)
+	defer {
+		delete(x_all)
+		delete(seen)
+		delete(passed)
+		delete(image)
+	}
+	for seed in 1 ..= SEEDS {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		wide := rand.int_max(3) > 0
+		signed := !wide && rand.int_max(3) == 0 // the byte is made an int with its sign
+		last_mask := u16(0xFFFF) // on that int
+		if signed do last_mask = rand.choice([]u16{0xFFFF, 0xFFFF, 0x01FE, 0x007F})
+		steps := make([]Step, 1 + rand.int_max(5), context.temp_allocator)
+		for &s in steps do s = random_step(wide)
+
+		all := wide ? u16(0xFFFF) : 0xFF
+		x := x_all[:int(all) + 1]
+		pass := passed[:len(x)]
+		for &v, i in x do v = u16(i)
+		slice.fill(pass, true)
+		limited, loaded, is_mixed, r1 := false, false, false, false
+		mask_limits :: proc(x: []u16, mask: u16, seen: []bool) -> bool {
+			low := uint(bits.count_trailing_zeros(mask))
+			before := count_different(x, low, seen)
+			for &v in x do v &= mask
+			return mask == 0 || 2 * count_different(x, low, seen) <= before
+		}
+		for s in steps do #partial switch s.kind {
+		case .Mask:
+			if mask_limits(x, s.c, seen) do limited = true
+		case .Offset, .Not, .Half:
+			for &v in x do v = after_step(s, v, all)
+		case .Loaded: loaded = true
+		case .Mixed:  is_mixed = true
+		case .Check:
+			if s.skipped do continue
+			cuts := false
+			for v, i in x do if !passes(s, v, all) {
+				pass[i] = false
+				cuts = true
+			}
+			may_be_long := s.branch == .Less || s.branch == .Same_Up || s.n >= 0x8000 || s.n == 0 || (!wide && s.n == 0x80)
+			if may_be_long && cuts {
+				// These leave a range up to the end of all values or from their begin on, or are a check of the sign. Only a
+				// short range says something.
+				left := make([dynamic]u16, context.temp_allocator)
+				total := make([dynamic]u16, context.temp_allocator)
+				for v, i in x {
+					append(&total, v & 0x7FFF)
+					if pass[i] do append(&left, v & 0x7FFF)
+				}
+				if 2 * count_different(left[:], 0, seen) < count_different(total[:], 0, seen) do limited = true
+			}
+			if cuts && !may_be_long && (s.branch == .Below || s.branch == .Not_Less) && !(s.derived == 4 && s.c == 0x0F) do limited = true
+			if s.r1 && wide do r1 = true
+		}
+		if signed {
+			for &v in x do v = u16(i16(i8(v)))
+			if mask_limits(x, last_mask, seen) do limited = true
+		}
+		// The jump is never reached. `find` leaves a check out that shares no bits with the index, and gives a list.
+		if !slice.contains(pass, true) do continue
+
+		w := make([dynamic]u16, context.temp_allocator)
+		for s in steps do step_code(&w, s, wide)
+		if wide do append(&w, 0x01FC)
+		else if signed do append(&w, enc_rr(MOV, 30, 24), enc_rr(MOV, 31, 24), enc_rr(ADD, 31, 31), enc_rr(SBC, 31, 31))
+		else do append(&w, enc_rr(MOV, 30, 24), enc_rr(EOR, 31, 31))
+		if last_mask != 0xFFFF do append(&w, enc_ri(ANDI, 30, last_mask & 0xFF), enc_ri(ANDI, 31, last_mask >> 8))
+		append(&w, ..JUMP_16[1:len(JUMP_16) - 1])
+		for s in steps do if s.kind == .Loaded {
+			append(&w, enc_rr(MOV, 18, 30), enc_rr(OR, 18, 31), u16(Branch.Not_Equal) | 1 << 3)
+			append(&w, 0xC000 | u16(OUT - len(w) - 1) & 0xFFF)
+		}
+		jump := u64(len(w)) * 2
+		append(&w, IJMP)
+
+		// The cases at 0x200, others at 0x220.
+		CODE_END :: 0x240
+		for &v in image do v = loaded && rand.int_max(4) == 0 ? 0 : u16(0x220 + rand.int_max(32))
+		slice.fill(image[:CODE_END], RET)
+		copy(image, w[:])
+		slot :: proc(x: u16) -> int { return int((x + TABLE) & 0x7FFF) }
+		for v, i in x do if pass[i] && slot(v) >= CODE_END do image[slot(v)] = loaded && rand.int_max(5) == 0 ? 0 : u16(0x200 + rand.int_max(32))
+		want := make([dynamic]u64, context.temp_allocator)
+		slice.zero(seen)
+		for v, i in x do if pass[i] && !(loaded && image[slot(v)] == 0) do seen[image[slot(v)]] = true
+		for s, at in seen do if s do append(&want, 2 * u64(at))
+
+		r := look(t, bytes_of(image), 0, 0, jump)
+		defer tables.result_destroy(&r)
+		refusals[r.refusal] += 1
+		if !limited do without += 1
+		if is_mixed do mixed += 1
+		if r.refusal != .None do continue
+		lists += 1
+		if wide do lists_16 += 1
+		if r1 do lists_r1 += 1
+		if loaded do lists_loaded += 1
+		testing.expectf(t, limited, "seed %d: %x without a limit, signed %v, last mask %x, %v", seed, r.targets, signed, last_mask, steps)
+		testing.expectf(t, slice.equal(r.targets, want[:]), "seed %d: %x, but goes to %x, wide %v, signed %v, last mask %x, %v", seed, r.targets, want, wide, signed, last_mask, steps)
+	}
+	log.infof("%d lists, %d with 16 bits, %d with r1, %d with a check of the entry; %d of %d without a limit, %d with an unknown bound; %v",
+		lists, lists_16, lists_r1, lists_loaded, without, SEEDS, mixed, refusals)
+	testing.expect(t, lists > 30 && lists_16 > 12 && lists_r1 > 3 && lists_loaded > 4 && without > 50 && mixed > 8)
+}

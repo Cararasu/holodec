@@ -6,7 +6,6 @@ import "core:slice"
 // Harvey and Kennedy, "A Simple, Fast Dominance Algorithm". Nothing here recurses.
 //
 // Blocks are numbered by their rank, their place in reverse postorder from 1 on.
-@(private)
 Dominators :: struct {
 	rank:  []u32, // per block, 0 if it cannot be reached
 	first: []u32, // per rank, from 1 on. The blocks that r dominates are those with a `first` in
@@ -14,7 +13,6 @@ Dominators :: struct {
 }
 
 // The edges must be in order. Allocates with context.allocator, and nothing is freed.
-@(private)
 find_dominators :: proc(f: ^Function) -> (d: Dominators) {
 	order := reverse_postorder(f)
 	n := u32(len(order))
@@ -71,10 +69,42 @@ find_dominators :: proc(f: ^Function) -> (d: Dominators) {
 
 // Whether every way from the first block to `b`, which must be reachable, goes through `a`. No if `a`
 // cannot be reached: its range is only the number 0, which no reachable block has.
-@(private)
 dominates :: proc(d: ^Dominators, a, b: Block_Id) -> bool {
 	x, y := d.rank[a], d.rank[b]
 	return d.first[x] <= d.first[y] && d.first[y] < d.first[x] + d.size[x]
+}
+
+is_reachable :: proc(d: ^Dominators, b: Block_Id) -> bool {
+	return d.rank[b] != 0
+}
+
+// The edges that every way from the first block to `b`, which must be reachable, goes through, the last one
+// first. That the block an edge comes from is on every way is not enough: its other side can lead to `b`, too,
+// even by another edge between the same two blocks.
+// Allocates with context.allocator, and nothing is freed.
+dominating_edges :: proc(f: ^Function, d: ^Dominators, b: Block_Id) -> []Pred {
+	Edge :: struct {
+		rank: u32, // of the block it goes to
+		from: Pred,
+	}
+	edges := make([dynamic]Edge)
+	for to in 0 ..< len(f.blocks) {
+		if !is_reachable(d, Block_Id(to)) || !dominates(d, Block_Id(to), b) do continue
+		// The one edge into `to` that does not come from behind it. One from behind can only be taken after it.
+		only: Pred
+		n := 0
+		for p in f.blocks[to].preds {
+			if !is_reachable(d, p.block) || dominates(d, Block_Id(to), p.block) do continue
+			only = p
+			n += 1
+		}
+		if n == 1 do append(&edges, Edge{d.rank[to], only})
+	}
+	// Blocks that dominate the same one also dominate each other, those with the lower rank the others.
+	slice.sort_by(edges[:], proc(x, y: Edge) -> bool { return x.rank > y.rank })
+	list := make([]Pred, len(edges))
+	for e, i in edges do list[i] = e.from
+	return list
 }
 
 // The blocks that can be reached from the first one. Allocates with context.allocator, and nothing is

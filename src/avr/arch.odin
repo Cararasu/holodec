@@ -135,6 +135,10 @@ intrinsic_names := [len(Intrinsic)]string{
 	int(Intrinsic.Spm)   = "spm",
 }
 
+// avr-gcc keeps 0 in r1, and its startup code sets EIND to 0.
+@(private)
+zero_at_entry := [?]arch.Reg_Id{1, EIND}
+
 @(private)
 the_arch := arch.Architecture{
 	name       = "avr",
@@ -143,6 +147,7 @@ the_arch := arch.Architecture{
 	code_space = PMEM,
 	code_bits  = CODE_BITS,
 	stack_pointer = SP,
+	zero_at_entry = zero_at_entry[:],
 	intrinsics = intrinsic_names[:],
 }
 

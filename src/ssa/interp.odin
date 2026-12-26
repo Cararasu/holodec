@@ -388,7 +388,8 @@ take_edge :: proc(x: ^Runner, slot: int) {
 	begin_block(x, to)
 }
 
-@(private = "file")
+// The value of the operation `id`. `env` has those of its arguments by Value_Id, constants excepted, and for a
+// Carry or Overflow also what the add or sub was made from. Of the machine, only a Load and a Store need the memory.
 compute :: proc(m: ^ir.Machine, f: ^Function, env: []u64, id: Value_Id) -> (r: u64, err: ir.Exec_Error) {
 	v := &f.values[id]
 	list := args(f, id)

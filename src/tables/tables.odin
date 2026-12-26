@@ -1,0 +1,998 @@
+// Package tables finds where a computed jump goes, if a jump table or an index that is known to be small says
+// so. There are no patterns of instructions in it: the target's whole calculation is done, on the SSA form,
+// for every value that what it starts from can have at the jump, and tables are read from the loaded file.
+//
+// A wrong list is worse than none, so everything that does not fit ends in a Refusal.
+//
+// Assumed without a check: the program does not write to its code space.
+package tables
+
+import "base:runtime"
+import "core:fmt"
+import "core:math/bits"
+import "core:mem/virtual"
+import "core:slice"
+import "core:strings"
+import "../arch"
+import "../blocks"
+import "../facts"
+import "../ir"
+import "../loader"
+import "../ssa"
+
+Refusal :: enum u8 {
+	None,
+	No_Jump,           // the form has no computed jump at that address
+	Not_A_Table,       // the target does not depend on anything unknown
+	Too_Many_Unknowns, // more than MAX_BITS bits that the target and its conditions depend on
+	Too_Long,          // the calculation, or what the conditions are computed from, is too large
+	Unknown_Condition, // a condition for the jump also depends on something that the target does not depend on
+	Unlimited,         // nothing says how long the table is, see Sink
+	No_Values,         // no combination passes the conditions
+	Too_Many_Targets,
+	Unreadable,        // a load from outside of the file
+	Not_Computed,      // a division by 0
+	Not_Lifted,        // there is no instruction at a target
+	Reads_Code,        // a target lies in what was read as the table, so that goes on after its end
+}
+
+// All unknowns together may have this many bits that matter.
+MAX_BITS :: 16
+MAX_TARGETS :: 4096
+// How many values and dominating edges one `find` looks at, a value again for everything that is computed from it.
+MAX_WALK :: 1 << 18
+MAX_SINKS :: 8
+// Operations that one `find` does, for all combinations together. That is about 0.5 s in a debug build.
+MAX_WORK :: 4 << 20
+
+// What a register is taken to hold when the function is entered.
+Assumption :: struct {
+	reg:    arch.Reg_Id,
+	value:  u64,
+	source: facts.Source, // of the fact that says so, or Calling_Convention
+}
+
+Result :: struct {
+	refusal: Refusal,
+	targets: []u64,        // sorted, each once. These are all; nil with a refusal
+	assumed: []Assumption, // what it needed, in the order of Architecture.zero_at_entry; nil with a refusal
+	// The function can also leave to somewhere unknown. If control came back from there to behind the conditions, they
+	// would say nothing, so this assumes that it does not.
+	unknown_ways: bool,
+	// For a fact about it: Calling_Convention, or that of a weaker assumption. Never Proven, as nothing in the file says how
+	// long a table is. That it ends where the checks and masks before it end the index is an assumption about compilers.
+	source:       facts.Source,
+}
+
+result_destroy :: proc(r: ^Result, allocator := context.allocator) {
+	delete(r.targets, allocator)
+	delete(r.assumed, allocator)
+	r^ = {}
+}
+
+// The note for a fact, e.g. "jump table, assumes its index is limited to its length, eind = 0". It names all that this answer
+// assumes.
+write_note :: proc(sb: ^strings.Builder, r: ^Result, a: ^arch.Architecture) {
+	strings.write_string(sb, "jump table, assumes its index is limited to its length")
+	for x in r.assumed {
+		fmt.sbprintf(sb, x.value < 10 ? ", %s = %d" : ", %s = 0x%x", a.registers[x.reg].name, x.value)
+	}
+	if r.unknown_ways do strings.write_string(sb, ", no way back from unknown code")
+}
+
+// Where the computed jump at `jump` goes, in the form `f` of a function that has it. It does not matter if the
+// form already has cases for it. `s` is the store that the form is from; nothing is lifted into it, and the
+// file is what its frontend reads.
+//
+// First no register is assumed. If that fails and Architecture.zero_at_entry could settle an unknown, it is tried
+// again with these registers at 0, or at the value that a Location_Value fact gives for the function or for
+// all. Only then are facts read, all through `rs`.
+//
+// The answer is about this function: another one can share the jump and come to it with other values.
+//
+// `any_size` is for tests of the calculation: it does not ask what limits the table.
+find :: proc(f: ^ssa.Function, s: ^blocks.Store, fs: ^facts.Store, rs: ^facts.Read_Set, jump: u64, allocator := context.allocator, any_size := false) -> (r: Result) {
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	x := Search{f = f, s = s, any_size = any_size}
+	{
+		context.allocator = virtual.arena_allocator(&scratch)
+		at, target, found := find_jump(f, jump)
+		if !found do return {refusal = .No_Jump}
+		doms := ssa.find_dominators(f)
+		if !ssa.is_reachable(&doms, at) do return {refusal = .No_Jump}
+		x.target = target
+		x.unknown_ways = has_other_unknown_exit(f, at)
+		x.doms = doms
+		x.edges = ssa.dominating_edges(f, &doms, at)
+	}
+	r = attempt(&x, &scratch, allocator)
+	if r.refusal == .None || !x.could_assume do return
+
+	// The caller's allocator is in the context here, as the read set can grow.
+	assumed := make([]Assumption, len(f.arch.zero_at_entry), virtual.arena_allocator(&scratch))
+	for reg, i in f.arch.zero_at_entry do assumed[i] = assumption(fs, rs, f, reg)
+	x.assumed = assumed
+	return attempt(&x, &scratch, allocator)
+}
+
+// A fact wins over the convention whatever its source. Of the two facts the stronger one counts, and the one
+// about this function if they are equally strong.
+@(private = "file")
+assumption :: proc(fs: ^facts.Store, rs: ^facts.Read_Set, f: ^ssa.Function, reg: arch.Reg_Id) -> Assumption {
+	loc := facts.register_loc(reg)
+	here, has_here := facts.read(fs, rs, facts.make_key(.Location_Value, facts.function(f.entry, loc)))
+	all, has_all := facts.read(fs, rs, facts.make_key(.Location_Value, facts.global(loc)))
+	if !has_here && !has_all do return {reg = reg, source = .Calling_Convention}
+	fact := here
+	if !has_here || (has_all && all.source > here.source) do fact = all
+	value := fact.value.(facts.Const_Value).value & ir.mask(f.arch.registers[reg].bits)
+	return {reg = reg, value = value, source = fact.source}
+}
+
+// The block that ends with the jump, and the target. A jump that is unknown is an exit, one with a fact a
+// switch. A block with kind Exit is only one side of another block's terminator: of a branch with a computed
+// target, which is no jump, or of the switch.
+@(private = "file")
+find_jump :: proc(f: ^ssa.Function, addr: u64) -> (at: ssa.Block_Id, target: ssa.Value_Id, ok: bool) {
+	for &b, i in f.blocks {
+		t := &b.term
+		if t.addr != addr || b.kind == .Exit do continue
+		if t.kind == .Switch || (t.kind == .Exit && t.exit == .Unknown_Jump) do return ssa.Block_Id(i), t.args[0], true
+	}
+	return
+}
+
+// Whether the function can go somewhere unknown by another way than the jump that ends `at`. A switch over an
+// incomplete list has such an exit of its own.
+@(private = "file")
+has_other_unknown_exit :: proc(f: ^ssa.Function, at: ssa.Block_Id) -> bool {
+	for &b, i in f.blocks {
+		if ssa.Block_Id(i) == at || b.term.kind != .Exit do continue
+		#partial switch b.term.exit {
+		case .Not_Lifted:   return true
+		case .Unknown_Jump: if b.kind != .Exit || len(b.preds) != 1 || b.preds[0].block != at do return true
+		}
+	}
+	return false
+}
+
+// Something that the calculation starts from and that is not known: a value of the entry, a phi, what a call
+// left, or a load from memory that can change.
+//
+// It is known by its value id, and one id stands for one run-time value, also in a loop that computes it again
+// and again. Each value of the calculation dominates the next one and the last one the jump, as no phi is looked
+// through. Say v is computed, then w from it, and then v again: from there control cannot get to the jump
+// without passing w, since w dominates the jump and v can be reached without w. So at the jump everything has been
+// computed from the last v. The same goes for a condition: a dominating edge is passed again after
+// everything its condition was computed from. Without that, x could be checked in one round of a loop and be
+// used in the next.
+@(private = "file")
+Unknown :: struct {
+	id:     ssa.Value_Id,
+	matter: u64, // the bits that matter for the target or for a condition that is used
+}
+
+// The part of an unknown that a sink depends on.
+@(private = "file")
+Part :: struct {
+	unknown: int, // in Search.unknowns
+	matter:  u64,
+}
+
+// Where the length of a table shows: the address of a load from the code space, and the target itself, as far
+// as they depend on unknowns other than through what a load has read. What a load reads is up to its own
+// address, so if all sinks are limited, everything that the target comes from is.
+//
+// A sink is limited in one of two ways:
+//
+// - By masks, all its unknowns: on every way from the unknown to the sink, an And with a constant clears the highest of
+//   its bits that arrive there. Up to the And, the bits may only have been moved. After a Not, a sign extension or
+//   a sum, an And can be part of the calculation and says nothing. Several masks can put the highest bit or all bits
+//   together again. So at every place the bits must end lower than without these Ands, and at least one bit that the sink
+//   would depend on without them must get lost.
+// - By conditions, all its unknowns together: they are one index, i.e. without conditions all values are different and
+//   equally far apart. Every condition that counts here depends on all bits that the sink depends on, and on no others
+//   but higher ones of the same unknowns. Under these conditions, the range from the lowest to the highest value is less
+//   than half as long as without them: exactly half is what a check of the sign leaves. A condition on one part of the
+//   index says nothing about the other part, and one on what a table holds nothing about its length.
+//
+// The higher bits are for avr-gcc's switch over an int with a table that is read by lpm: the index is doubled in 16 bits,
+// so its highest bit gets lost, but the check looks at it. `x < 0x8003` does not limit such a table.
+//
+// Everything else is refused, also what looks as if two weak reasons made a strong one. What lies behind the end of a
+// table can look like targets, so a list that is too long would not be noticed.
+@(private = "file")
+Sink :: struct {
+	value: ssa.Value_Id,
+	last:  u64, // the highest value; after it comes 0
+	parts: []Part,
+	cone:  []ssa.Value_Id, // what has to be computed for it
+}
+
+// A condition that holds at the jump, as the jump is only reached by one edge of `term`, a Branch or a Switch.
+@(private = "file")
+Condition :: struct {
+	value:    ssa.Value_Id,
+	term:     ^ssa.Terminator,
+	slot:     int, // the edge
+	used:     bool,
+	loads:    bool, // it depends on what is loaded from an address that varies
+	cone:     []ssa.Value_Id,
+	matter:   []u64, // per unknown of the target, the bits that it depends on
+	others:   bool, // it depends on another unknown, too
+	derived:  bool, // and one of these is made from an unknown of the target, see find_derived
+	zeros:    bool, // one of these is in Architecture.zero_at_entry
+	assumed:  []bool, // per assumption, whether it depends on that
+}
+
+@(private = "file")
+Search :: struct {
+	f:            ^ssa.Function,
+	s:            ^blocks.Store,
+	any_size:     bool,
+	target:       ssa.Value_Id,
+	unknown_ways: bool,
+	doms:         ssa.Dominators,
+	edges:        []ssa.Pred, // that dominate the jump, the last one first
+	walked:       int, // of MAX_WALK, by both attempts
+	assumed:      []Assumption, // empty in the first attempt
+	could_assume: bool, // an unknown is one of Architecture.zero_at_entry
+	unknowns:     [dynamic]Unknown,
+	used:         []bool, // per assumption
+	// Per value:
+	unknown_at:   []u32, // 1 + the index in `unknowns`
+	stamp:        []u32, // of the last walk that came to it
+	derived:      []bool, // see find_derived
+	related:      []bool, // has to do with an unknown that the target depends on, or with an assumption
+	open:         []bool, // depends on an unknown
+	matter:       []u64, // for the root of the last `demand`: the bits that it depends on
+	planned:      []bool, // in a list of operations to do
+	varies:       []bool, // depends on an unknown
+	env:          []u64,
+	walk:         u32,
+	list:         [dynamic]ssa.Value_Id, // of the last walk
+	stack:        [dynamic]Frame,
+	work:         int, // of MAX_WORK, by both attempts
+	m:            ir.Machine,
+	read:         map[u64]bool, // the bytes that the target was read from
+}
+
+@(private = "file")
+attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocator) -> (r: Result) {
+	context.allocator = virtual.arena_allocator(scratch)
+	f := x.f
+	n := len(f.values)
+	x.unknowns = make([dynamic]Unknown)
+	x.used = make([]bool, len(x.assumed))
+	x.unknown_at, x.stamp = make([]u32, n), make([]u32, n)
+	x.derived, x.related, x.open = make([]bool, n), make([]bool, n), make([]bool, n)
+	x.matter, x.env = make([]u64, n), make([]u64, n)
+	x.planned, x.varies = make([]bool, n), make([]bool, n)
+	x.read = make(map[u64]bool)
+	x.list, x.stack = make([dynamic]ssa.Value_Id), make([dynamic]Frame)
+	x.walk = 0
+	// No register, and no memory but the file.
+	x.m = {arch = f.arch, backing = loader.memory_reader, backing_user = x.s.fe.mem}
+
+	found, ok := collect(x, x.target)
+	if !ok do return {refusal = .Too_Long}
+	cone := slice.clone(found)
+	demand(x, x.target, cone)
+	bits_of_target := 0
+	for id in cone {
+		#partial switch kind_of(x, id) {
+		case .Unknown:
+			if x.matter[id] == 0 do continue
+			if is_zero_at_entry(x, id) do x.could_assume = true
+			append(&x.unknowns, Unknown{id = id, matter = x.matter[id]})
+			x.unknown_at[id] = u32(len(x.unknowns))
+			x.varies[id] = true
+			bits_of_target += int(bits.count_ones(x.matter[id]))
+		case .Assumed:
+			at, _ := assumed_at(x, id)
+			x.env[id] = x.assumed[at].value
+		case .Computed:
+			from, _ := inputs(x, id)
+			for arg in from do if x.varies[arg] do x.varies[id] = true
+		}
+	}
+	if len(x.unknowns) == 0 do return {refusal = .Not_A_Table}
+	if bits_of_target > MAX_BITS do return {refusal = .Too_Many_Unknowns}
+	for id in cone do if at, is_assumed := assumed_at(x, id); is_assumed && x.matter[id] != 0 do x.used[at] = true
+
+	sinks: []Sink
+	conditions: []Condition
+	targets: []u64
+	conditions, r.refusal = find_conditions(x)
+	if r.refusal == .None && !x.any_size {
+		sinks, r.refusal = find_sinks(x, cone)
+		if r.refusal == .None do r.refusal = measure(x, sinks, conditions)
+	}
+	if r.refusal == .None do targets, r.refusal = enumerate(x, conditions, cone)
+	if r.refusal == .None do r.refusal = check_targets(x, targets)
+	if r.refusal != .None do return
+
+	r.targets = slice.clone(targets, allocator)
+	assumed := make([dynamic]Assumption)
+	r.unknown_ways = x.unknown_ways
+	r.source = .Calling_Convention
+	for a, i in x.assumed do if x.used[i] {
+		append(&assumed, a)
+		r.source = min(r.source, a.source)
+	}
+	if len(assumed) > 0 do r.assumed = slice.clone(assumed[:], allocator)
+	return
+}
+
+// --- the calculation ----------------------------------------------------------------------------
+
+@(private = "file")
+Value_Kind :: enum u8 {
+	Constant,
+	Assumed,
+	Unknown,
+	Computed,
+}
+
+@(private = "file")
+assumed_at :: proc(x: ^Search, id: ssa.Value_Id) -> (index: int, ok: bool) {
+	v := &x.f.values[id]
+	if v.kind != .Entry do return
+	for a, i in x.assumed do if a.reg == x.f.vars[v.imm].reg do return i, true
+	return
+}
+
+// Constant memory is the code space. Data memory never is, even if the file gives its first contents.
+@(private = "file")
+kind_of :: proc(x: ^Search, id: ssa.Value_Id) -> Value_Kind {
+	v := &x.f.values[id]
+	#partial switch v.kind {
+	case .Const:
+		return .Constant
+	case .Entry:
+		if _, ok := assumed_at(x, id); ok do return .Assumed
+	case .Op:
+		if v.code == .Undefined || (v.code == .Load && v.space != x.f.arch.code_space) do return .Unknown
+		return .Computed
+	}
+	return .Unknown
+}
+
+// The arguments that a value depends on, and the index of the first of them. x - x - c is 0 - c whatever x is, and
+// a carry or overflow of it follows from that result alone (ir.carries: with x == y nothing else is left).
+@(private = "file")
+inputs :: proc(x: ^Search, id: ssa.Value_Id) -> (list: []ssa.Value_Id, first: int) {
+	if kind_of(x, id) != .Computed do return
+	list = ssa.args(x.f, id)
+	#partial switch x.f.values[id].code {
+	case .Load: first = 1 // the memory
+	case .Sub, .Xor: if list[0] == list[1] do first = 2
+	}
+	return list[first:], first
+}
+
+@(private = "file")
+Frame :: struct {
+	id:   ssa.Value_Id,
+	next: int, // the input to go to next
+}
+
+@(private = "file")
+is_zero_at_entry :: proc(x: ^Search, id: ssa.Value_Id) -> bool {
+	v := &x.f.values[id]
+	return v.kind == .Entry && slice.contains(x.f.arch.zero_at_entry, x.f.vars[v.imm].reg)
+}
+
+// The values that `root` is computed from and itself, without constants, each after its inputs. The list is valid
+// until the next call. With `only_new` it is without what the last calls have come to. Not ok: the budget of the
+// whole search is used up, so there can be no answer.
+@(private = "file")
+collect :: proc(x: ^Search, root: ssa.Value_Id, only_new := false) -> (cone: []ssa.Value_Id, ok: bool) {
+	if !only_new do x.walk += 1
+	clear(&x.list)
+	clear(&x.stack)
+	if x.stamp[root] == x.walk do return nil, true
+	append(&x.stack, Frame{id = root})
+	x.stamp[root] = x.walk
+	for len(x.stack) > 0 {
+		top := &x.stack[len(x.stack) - 1]
+		if top.next == 0 {
+			x.walked += 1
+			if x.walked > MAX_WALK do return nil, false
+		}
+		id := top.id
+		from, _ := inputs(x, id)
+		if top.next < len(from) {
+			arg := from[top.next]
+			top.next += 1
+			if x.stamp[arg] == x.walk do continue
+			x.stamp[arg] = x.walk
+			append(&x.stack, Frame{id = arg})
+			continue
+		}
+		pop(&x.stack)
+		if kind_of(x, id) != .Constant do append(&x.list, id)
+	}
+	return x.list[:], true
+}
+
+// Sets x.matter for the values of `cone`, which is what `root` is computed from. With `direct` it does not look through a load
+// whose address depends on an unknown. The Ands in `copies` count as if they cleared nothing.
+@(private = "file")
+demand :: proc(x: ^Search, root: ssa.Value_Id, cone: []ssa.Value_Id, direct := false, copies: map[ssa.Value_Id]bool = nil) {
+	f := x.f
+	for id in cone do x.matter[id] = 0
+	x.matter[root] = ir.mask(f.values[root].bits)
+	#reverse for id in cone {
+		v := &f.values[id]
+		if direct && v.code == .Load && x.varies[id] do continue
+		if v.kind == .Op && (v.code == .Carry || v.code == .Overflow) && x.matter[id] != 0 {
+			// It asks for bits of the sum, which here do not have all that it needs, see `asked`.
+			sum := ssa.args(f, id)[0]
+			if term, ok := doubled(f, sum); ok do x.matter[term] |= ir.mask(v.code == .Carry ? u8(v.imm) : f.values[sum].bits)
+		}
+		list, first := inputs(x, id)
+		is_copy := id in copies
+		for arg, i in list do x.matter[arg] |= (is_copy ? x.matter[id] : asked(f, id, first + i, x.matter[id])) & ir.mask(f.values[arg].bits)
+	}
+}
+
+// The x of x + x.
+@(private = "file")
+doubled :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> (term: ssa.Value_Id, ok: bool) {
+	if f.values[id].code != .Add do return
+	list := ssa.args(f, id)
+	return list[0], list[0] == list[1]
+}
+
+// The bits of argument `i` that the bits `d` of the operation `id` depend on, or more; the caller cuts them to the
+// width of the argument. Bits outside of it can be anything then, without changing those in `d`.
+@(private = "file")
+asked :: proc(f: ^ssa.Function, id: ssa.Value_Id, i: int, d: u64) -> u64 {
+	constant :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> (u64, bool) {
+		v := &f.values[id]
+		return v.imm, v.kind == .Const
+	}
+	up_to_highest :: proc(d: u64) -> u64 { return ir.mask(64 - u8(bits.count_leading_zeros(d))) }
+
+	ALL :: ~u64(0)
+	if d == 0 do return 0
+	v := &f.values[id]
+	list := ssa.args(f, id)
+	width := f.values[list[0]].bits
+	#partial switch v.code {
+	case .Copy, .Not, .Or, .Xor, .ZExt:
+		return d
+	case .And:
+		c, known := constant(f, list[1 - i])
+		return known ? d & c : d
+	case .SExt:
+		return d &~ ir.mask(width) == 0 ? d : d | u64(1) << uint(width - 1)
+	case .Extract:
+		return d << uint(v.imm)
+	case .Concat:
+		return i == 0 ? d : d >> uint(width)
+	case .Add, .Sub, .Mul, .Neg:
+		// x + x + c is a shift, and c is its lowest bit. On AVR that makes an index a word address: the bit that gets lost
+		// at the top must not count, or two indices would give one address.
+		if _, shift := doubled(f, id); shift do return i == 2 ? d & 1 : d >> 1
+		return up_to_highest(d) // a carry only goes up
+	case .Carry:
+		return ir.mask(u8(v.imm)) // of the sum, from which it goes on to what that was made from
+	case .Shl, .LShr:
+		n, known := constant(f, list[1])
+		if i == 1 || !known do return ALL
+		if n >= u64(width) do return 0
+		return v.code == .Shl ? d >> uint(n) : d << uint(n)
+	}
+	return ALL
+}
+
+// --- the length of a table ----------------------------------------------------------------------
+
+// The sinks of the target's calculation `cone` that no mask limits. x.varies is known for it.
+@(private = "file")
+find_sinks :: proc(x: ^Search, cone: []ssa.Value_Id) -> (sinks: []Sink, refusal: Refusal) {
+	f := x.f
+	list := make([dynamic]Sink)
+	append(&list, Sink{value = x.target, last = ir.mask(f.values[x.target].bits)})
+	demand(x, x.target, cone)
+	for id in cone {
+		v := &f.values[id]
+		if kind_of(x, id) != .Computed || v.code != .Load || !x.varies[id] || x.matter[id] == 0 do continue
+		append(&list, Sink{value = ssa.args(f, id)[1], last = ir.mask(f.arch.spaces[v.space].addr_bits)})
+	}
+	if len(list) > MAX_SINKS do return nil, .Too_Long
+
+	n := 0
+	for sink in list {
+		sink := sink
+		walked, ok := collect(x, sink.value)
+		if !ok do return nil, .Too_Long
+		demand(x, sink.value, walked, direct = true)
+		parts := make([dynamic]Part)
+		needed := make([dynamic]ssa.Value_Id)
+		loads := false
+		masked := 0
+		for id in walked {
+			if x.matter[id] == 0 do continue
+			if at := x.unknown_at[id]; at != 0 {
+				append(&parts, Part{int(at) - 1, x.matter[id]})
+				if is_masked(x, sink.value, walked, id) or_return do masked += 1
+			} else if kind_of(x, id) == .Computed {
+				if f.values[id].code == .Load && x.varies[id] do loads = true
+				append(&needed, id)
+			}
+		}
+		if len(parts) == 0 do continue // it depends only on what others have read
+		// An index is added to what a table gave: there is no telling the one from the other.
+		if loads do return nil, .Unlimited
+		if masked == len(parts) do continue
+		if masked > 0 do return nil, .Unlimited
+		sink.parts, sink.cone = parts[:], needed[:]
+		list[n] = sink
+		n += 1
+	}
+	return list[:n], .None
+}
+
+// Whether masks limit `unknown` in the calculation `cone` of `root`, see Sink. x.matter is known for that.
+@(private = "file")
+is_masked :: proc(x: ^Search, root: ssa.Value_Id, cone: []ssa.Value_Id, unknown: ssa.Value_Id) -> (masked: bool, refusal: Refusal) {
+	// What is known about a value.
+	Way :: struct {
+		here:   u64, // where it has bits of the unknown, which have only been moved
+		all:    u64, // where it would have them without the masks
+		others: u64, // where it can have others that are not 0
+		mixed:  bool, // it is calculated from the unknown in another way
+		open:   bool, // a way without a mask leads here
+	}
+	f := x.f
+	x.walked += 3 * len(cone) // with the two demands below
+	if x.walked > MAX_WALK do return false, .Too_Long
+	ways := make(map[ssa.Value_Id]Way)
+	way_of :: proc(x: ^Search, ways: map[ssa.Value_Id]Way, id: ssa.Value_Id) -> Way {
+		v := &x.f.values[id]
+		if v.kind == .Const do return {others = v.imm}
+		return ways[id]
+	}
+	masks := make(map[ssa.Value_Id]bool)
+	for id in cone {
+		v := &f.values[id]
+		width := ir.mask(v.bits)
+		if id == unknown {
+			ways[id] = {here = width, all = width, open = true}
+			continue
+		}
+		list, _ := inputs(x, id)
+		w := Way{others = width}
+		for arg in list {
+			from := way_of(x, ways, arg)
+			if from.here != 0 || from.mixed do w.mixed = true
+			if from.open && x.matter[arg] != 0 do w.open = true
+		}
+		if w.mixed && v.code != .Load {
+			a, b: Way
+			a = way_of(x, ways, list[0])
+			if len(list) > 1 do b = way_of(x, ways, list[1])
+			open := w.open
+			if !a.mixed && !b.mixed do #partial switch v.code {
+			case .Copy, .ZExt:
+				w = a
+			case .Extract:
+				by := uint(v.imm)
+				w = {here = a.here >> by & width, all = a.all >> by & width, others = a.others >> by & width}
+			case .Concat:
+				by := uint(f.values[list[0]].bits)
+				w = {here = a.here | b.here << by, all = a.all | b.all << by, others = a.others | b.others << by}
+			case .Or: // bits that do not meet are only put next to each other
+				if a.here & (b.here | b.others) == 0 && b.here & a.others == 0 do w = {here = a.here | b.here, all = a.all | b.all, others = a.others | b.others}
+			case .Shl, .LShr:
+				if n := &f.values[list[1]]; n.kind == .Const {
+					by := uint(min(n.imm, 64))
+					if v.code == .Shl do w = {here = a.here << by & width, all = a.all << by & width, others = a.others << by & width}
+					else do w = {here = a.here >> by, all = a.all >> by, others = a.others >> by}
+				}
+			case .And:
+				c := &f.values[list[1]]
+				if f.values[list[0]].kind == .Const {
+					c = &f.values[list[0]]
+					a = b
+				}
+				if c.kind != .Const do break
+				w = {here = a.here & c.imm, all = a.all, others = a.others & c.imm}
+				if highest_bit(a.here) & c.imm == 0 {
+					masks[id] = true
+					open = false
+				}
+			}
+			// The highest bit can come back from another way, or a shift can lose what the mask has cleared.
+			if !w.mixed do w.open = open || (w.here != 0 && highest_bit(w.here) == highest_bit(w.all))
+		}
+		ways[id] = w
+	}
+	if ways[root].open do return
+	matter := x.matter[unknown]
+	demand(x, root, cone, direct = true, copies = masks)
+	lost := x.matter[unknown] != matter
+	demand(x, root, cone, direct = true)
+	return lost, .None
+}
+
+@(private = "file")
+highest_bit :: proc(v: u64) -> u64 { return v == 0 ? 0 : u64(1) << (63 - uint(bits.count_leading_zeros(v))) }
+
+// Whether a condition says how long the table of a sink with these parts is, see Sink.
+@(private = "file")
+can_limit :: proc(x: ^Search, c: ^Condition, parts: []Part) -> bool {
+	if !c.used || c.loads do return false
+	left := 0
+	for m in c.matter do if m != 0 do left += 1
+	for p in parts {
+		m := c.matter[p.unknown]
+		if m & ir.mask(64 - u8(bits.count_leading_zeros(p.matter))) != p.matter do return false
+		left -= 1
+	}
+	return left == 0
+}
+
+// Refuses if the conditions do not limit one of the sinks.
+@(private = "file")
+measure :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> Refusal {
+	done := make([]bool, len(sinks))
+	for first, i in sinks {
+		if done[i] do continue
+		// All with the same parts at once. The two bytes of an entry have two sinks.
+		group := make([dynamic]Sink)
+		for other, k in sinks[i:] do if slice.equal(other.parts, first.parts) {
+			append(&group, other)
+			done[i + k] = true
+		}
+		counting := make([dynamic]Condition)
+		for &c in conditions do if can_limit(x, &c, first.parts) do append(&counting, c)
+		if len(counting) == 0 do return .Unlimited
+
+		once := make([dynamic]ssa.Value_Id)
+		slice.fill(x.planned, false)
+		sink_lists, lists := make([][]ssa.Value_Id, len(group)), make([][]ssa.Value_Id, len(counting))
+		for sink, k in group do sink_lists[k] = sort_out(x, sink.cone, &once)
+		for c, k in counting do lists[k] = sort_out(x, c.cone, &once)
+		run(x, once[:]) or_return
+
+		index_bits := uint(0)
+		for p in first.parts do index_bits += uint(bits.count_ones(p.matter))
+		// The bits above them that a condition brings in go last. The sink's value is the same for all of these.
+		above := make([]u64, len(first.parts))
+		all_bits := index_bits
+		for p, k in first.parts {
+			for c in counting do above[k] |= c.matter[p.unknown] &~ p.matter
+			all_bits += uint(bits.count_ones(above[k]))
+		}
+		count := 1 << index_bits
+		values := make([][]u64, len(group))
+		for &list in values do list = make([]u64, count)
+		passes := make([]bool, count)
+		combinations: for n in 0 ..< 1 << all_bits {
+			rest := u64(n)
+			for p in first.parts {
+				x.env[x.unknowns[p.unknown].id] = spread(rest, p.matter)
+				rest >>= uint(bits.count_ones(p.matter))
+			}
+			for p, k in first.parts {
+				x.env[x.unknowns[p.unknown].id] |= spread(rest, above[k])
+				rest >>= uint(bits.count_ones(above[k]))
+			}
+			at := n & (count - 1)
+			for sink, k in group {
+				run(x, sink_lists[k]) or_return
+				values[k][at] = value_of(x, sink.value) & sink.last
+			}
+			for &c, k in counting {
+				run(x, lists[k]) or_return
+				if !holds(x, &c) do continue combinations
+			}
+			passes[at] = true
+		}
+		for sink, k in group do if !is_short(values[k], passes, sink.last) do return .Unlimited
+	}
+	return .None
+}
+
+// Whether all `values` are different and equally far apart, and those that pass are in a range of less than half of them.
+// 0 comes after `last`, and if the values go all around, the range can begin at any of them.
+@(private = "file")
+is_short :: proc(values: []u64, passes: []bool, last: u64) -> bool {
+	// The table can go over the end of the space, so its lowest value is looked for around the first one.
+	unused := uint(bits.count_leading_zeros(last))
+	below, above := i64(0), i64(0)
+	for v in values {
+		d := i64((v - values[0]) << unused) >> unused
+		below, above = min(below, d), max(above, d)
+	}
+	lowest, length, gaps := values[0] + u64(below), u64(above - below), u64(len(values) - 1)
+	step := length / gaps
+	if step == 0 || step * gaps != length do return false
+	Place :: enum u8 { Empty, Failed, Passed }
+	places := make([]Place, len(values))
+	for v, i in values {
+		at := ((v - lowest) & last) / step
+		if at * step != (v - lowest) & last || places[at] != .Empty do return false
+		places[at] = passes[i] ? .Passed : .Failed
+	}
+	// The longest row that does not pass is what the range leaves out.
+	begin, row, longest := -1, 0, 0
+	for p, i in places {
+		row += 1
+		if p != .Passed do continue
+		if begin < 0 do begin = i
+		else do longest = max(longest, row - 1)
+		row = 0
+	}
+	if begin < 0 do return true // nothing passes
+	outside := begin + row
+	if (length + step) & last == 0 do outside = max(outside, longest)
+	return 2 * outside > len(values)
+}
+
+// --- conditions ---------------------------------------------------------------------------------
+
+// The conditions that hold at the jump, without those that have nothing to do with the target. If one of the others cannot
+// be used, there is no answer: a list without it could be too long, and nobody would know. Those that depend on no unknown
+// at all are used, too. If one of them does not hold, an assumption is wrong or the jump is never reached.
+//
+// They are in the order to look at them. First those that load nothing, from the jump back, as the last check of an index is
+// most often the one that refuses nearly all values. Then those that load, in the order that the program comes to them,
+// so that one that guards a load of the next does so here, too.
+@(private = "file")
+find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusal) {
+	find_derived(x) or_return
+	list := make([dynamic]Condition)
+	x.walk += 1
+	for e in x.edges {
+		x.walked += 1
+		t := &x.f.blocks[e.block].term
+		switch t.kind {
+		case .Goto: continue // no condition
+		case .Branch:
+		case .Switch: if int(e.slot) >= len(t.cases) do return nil, .Unknown_Condition // to any other target, which is an exit
+		case .None, .Exit, .No_Return: return nil, .Unknown_Condition // nothing comes after these
+		}
+		cone, ok := collect(x, t.args[0], only_new = true)
+		if !ok do return nil, .Too_Long
+		for id in cone {
+			from, _ := inputs(x, id)
+			kind := kind_of(x, id)
+			x.open[id] = kind == .Unknown
+			x.related[id] = kind == .Assumed || x.unknown_at[id] != 0 || (kind == .Unknown && x.derived[id])
+			for arg in from {
+				if x.open[arg] do x.open[id] = true
+				if x.related[arg] do x.related[id] = true
+			}
+		}
+		value := t.args[0]
+		if x.related[value] || !x.open[value] do append(&list, Condition{value = value, term = t, slot = int(e.slot)})
+	}
+	for &c in list {
+		cone, ok := collect(x, c.value)
+		if !ok do return nil, .Too_Long
+		demand(x, c.value, cone)
+		c.cone, c.matter, c.assumed = slice.clone(cone), make([]u64, len(x.unknowns)), make([]bool, len(x.assumed))
+		for id in cone do if x.matter[id] != 0 do #partial switch kind_of(x, id) {
+		case .Unknown:
+			if at := x.unknown_at[id]; at != 0 do c.matter[at - 1] = x.matter[id]
+			else {
+				c.others = true
+				if x.derived[id] do c.derived = true
+				if is_zero_at_entry(x, id) do c.zeros = true
+			}
+		case .Assumed:
+			at, _ := assumed_at(x, id)
+			c.assumed[at] = true
+		}
+		// It holds always or never, whatever the target's unknowns are. That it holds is nothing that the list rests on, so an
+		// assumption that only such a condition needs is not named: without it, the condition would be about something else.
+		if !c.others && slice.all_of(c.matter, 0) do c.used = true
+	}
+
+	// A condition can bring in more bits of an unknown, and another one be about these.
+	for more := true; more; {
+		more = false
+		for &c in list {
+			if c.used do continue
+			c.used = c.derived
+			for u, i in x.unknowns do if u.matter & c.matter[i] != 0 do c.used = true
+			if !c.used do continue
+			if c.others {
+				if c.zeros do x.could_assume = true
+				return nil, .Unknown_Condition
+			}
+			total := 0
+			for &u, i in x.unknowns {
+				if c.matter[i] &~ u.matter != 0 do more = true
+				u.matter |= c.matter[i]
+				total += int(bits.count_ones(u.matter))
+			}
+			if total > MAX_BITS do return nil, .Too_Many_Unknowns // this also ends the loop soon
+			for a, i in c.assumed do if a do x.used[i] = true
+		}
+	}
+
+	found := make([dynamic]Condition)
+	first_to_load := 0
+	for &c in list {
+		if !c.used do continue
+		for id in c.cone do if kind_of(x, id) == .Computed {
+			from, _ := inputs(x, id)
+			for arg in from do if x.varies[arg] do x.varies[id] = true
+			if x.f.values[id].code == .Load && x.varies[id] do c.loads = true
+		}
+		inject_at(&found, first_to_load, c)
+		if !c.loads do first_to_load += 1
+	}
+	return found[:], .None
+}
+
+// Sets x.derived for what is made from an unknown of the target. It also goes through a phi and from an address to
+// what is loaded from it, as `collect` does not. A condition on such an unknown says something about the target's, but not
+// what. Not seen: what a call makes, and what goes through data memory or an ordered write (on AVR only the I flag).
+//
+// Only what is made from the last value of the unknown counts. A phi that it does not dominate, like that of an outer loop, has
+// one from an earlier round.
+@(private = "file")
+find_derived :: proc(x: ^Search) -> Refusal {
+	f := x.f
+	for u in x.unknowns {
+		seen := make(map[ssa.Value_Id]bool)
+		todo := make([dynamic]ssa.Value_Id)
+		append(&todo, u.id)
+		begin := f.values[u.id].block
+		for len(todo) > 0 {
+			from := pop(&todo)
+			for i := f.values[from].users; i != 0; i = f.uses[i].next {
+				x.walked += 1
+				if x.walked > MAX_WALK do return .Too_Long
+				id, _, is_value := ssa.user_value(f.uses[i].user)
+				if !is_value || id in seen do continue
+				v := &f.values[id]
+				#partial switch v.kind {
+				case .Phi: if v.block == begin || !ssa.dominates(&x.doms, begin, v.block) do continue
+				case .Op:  if v.code == .Load && i == v.first_use do continue // the memory
+				case:      continue
+				}
+				seen[id] = true
+				x.derived[id] = true
+				append(&todo, id)
+			}
+		}
+	}
+	return .None
+}
+
+@(private = "file")
+holds :: proc(x: ^Search, c: ^Condition) -> bool {
+	v := value_of(x, c.value)
+	if c.term.kind == .Switch do return v == c.term.cases[c.slot]
+	return (v != 0) == (c.slot == 0)
+}
+
+// --- all combinations ---------------------------------------------------------------------------
+
+@(private = "file")
+run :: proc(x: ^Search, list: []ssa.Value_Id) -> Refusal {
+	x.work += len(list) + 1
+	if x.work > MAX_WORK do return .Too_Long
+	for id in list {
+		value, err := ssa.compute(&x.m, x.f, x.env, id)
+		switch err {
+		case .None:
+		case .Unreadable_Memory:         return .Unreadable
+		case .Division_By_Zero, .Bad_Op: return .Not_Computed
+		}
+		x.env[id] = value
+	}
+	return .None
+}
+
+// Puts the lowest bits of `v` where `mask` has bits.
+@(private = "file")
+spread :: proc(v, mask: u64) -> (r: u64) {
+	if mask & (mask + 1) == 0 do return v & mask
+	v := v
+	for rest := mask; rest != 0; rest &= rest - 1 {
+		if v & 1 != 0 do r |= rest & -rest
+		v >>= 1
+	}
+	return
+}
+
+// Puts what `cone` needs and no earlier list has into a new one or, if it does not depend on an unknown, into `once`.
+@(private = "file")
+sort_out :: proc(x: ^Search, cone: []ssa.Value_Id, once: ^[dynamic]ssa.Value_Id) -> []ssa.Value_Id {
+	list := make([dynamic]ssa.Value_Id)
+	for id in cone {
+		if x.planned[id] do continue
+		x.planned[id] = true
+		switch kind_of(x, id) {
+		case .Constant, .Unknown: // one that does not matter stays 0
+		case .Assumed:
+			at, _ := assumed_at(x, id)
+			x.env[id] = x.assumed[at].value
+		case .Computed:
+			append(x.varies[id] ? &list : once, id)
+		}
+	}
+	return list[:]
+}
+
+@(private = "file")
+enumerate :: proc(x: ^Search, conditions: []Condition, target_cone: []ssa.Value_Id) -> (targets: []u64, refusal: Refusal) {
+	// What does not depend on an unknown is computed once. The rest is a flat list for each condition and one for the
+	// target, without what an earlier list has.
+	once := make([dynamic]ssa.Value_Id)
+	slice.fill(x.planned, false)
+	lists := make([][]ssa.Value_Id, len(conditions))
+	for c, i in conditions do lists[i] = sort_out(x, c.cone, &once)
+	target_list := sort_out(x, target_cone, &once)
+	run(x, once[:]) or_return
+
+	// The bytes that the target is read from count wherever they are loaded: a condition can look at the same value.
+	note_read :: proc(x: ^Search, id: ssa.Value_Id) {
+		v := &x.f.values[id]
+		address := value_of(x, ssa.args(x.f, id)[1])
+		for i in 0 ..< u64(v.bits / 8) do x.read[(address + i) & ir.mask(x.f.arch.spaces[v.space].addr_bits)] = true
+	}
+	loads := make([dynamic]ssa.Value_Id)
+	for id in target_cone do if kind_of(x, id) == .Computed && x.f.values[id].code == .Load {
+		if x.varies[id] do append(&loads, id)
+		else do note_read(x, id)
+	}
+
+	combination_bits := uint(0)
+	for u in x.unknowns do combination_bits += uint(bits.count_ones(u.matter))
+	seen := make(map[u64]bool)
+	list := make([dynamic]u64)
+	combinations: for n in u64(0) ..< 1 << combination_bits {
+		rest := n
+		for u in x.unknowns {
+			x.env[u.id] = spread(rest, u.matter)
+			rest >>= uint(bits.count_ones(u.matter))
+		}
+		for &c, i in conditions {
+			run(x, lists[i]) or_return
+			if !holds(x, &c) do continue combinations
+		}
+		x.work += len(loads) // to note what they read is work, too
+		run(x, target_list) or_return
+		for id in loads do note_read(x, id)
+		to := value_of(x, x.target)
+		if to in seen do continue
+		if len(list) == MAX_TARGETS do return nil, .Too_Many_Targets
+		seen[to] = true
+		append(&list, to)
+	}
+	if len(list) == 0 do return nil, .No_Values
+	slice.sort(list[:])
+	return list[:], .None
+}
+
+@(private = "file")
+value_of :: proc(x: ^Search, id: ssa.Value_Id) -> u64 {
+	v := &x.f.values[id]
+	return v.kind == .Const ? v.imm : x.env[id]
+}
+
+// --- targets ------------------------------------------------------------------------------------
+
+// Lifts into a store of its own: a list that is refused must not leave instructions in the real one.
+@(private = "file")
+check_targets :: proc(x: ^Search, targets: []u64) -> Refusal {
+	s: blocks.Store
+	blocks.store_init(&s, x.s.fe)
+	for to in targets {
+		at, ok := blocks.get(&s, to)
+		if !ok do return .Not_Lifted
+		for i in 0 ..< u64(blocks.instr(&s, at).size) do if to + i in x.read do return .Reads_Code
+	}
+	return .None
+}

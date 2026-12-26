@@ -1,0 +1,1949 @@
+package tests
+
+import "core:fmt"
+import "core:log"
+import "core:math/rand"
+import "core:mem/virtual"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import "../src/arch"
+import "../src/avr"
+import "../src/blocks"
+import "../src/facts"
+import "../src/functions"
+import "../src/ir"
+import "../src/loader"
+import "../src/session"
+import "../src/ssa"
+import "../src/tables"
+
+// Jump tables on made-up code: instructions given as operations, one per address from START on, and a file with
+// only the tables, which start at TABLE. At the end, the corpus.
+
+@(private = "file")
+I :: arch.Reg_Id(0)
+@(private = "file")
+J :: arch.Reg_Id(1)
+@(private = "file")
+K :: arch.Reg_Id(2)
+@(private = "file")
+N :: arch.Reg_Id(3) // 0 at every entry
+@(private = "file")
+E :: arch.Reg_Id(4) // 0 at every entry
+@(private = "file")
+W :: arch.Reg_Id(5) // 16 bits
+@(private = "file")
+C :: arch.Reg_Id(6) // a flag
+@(private = "file")
+SP :: arch.Reg_Id(7)
+@(private = "file")
+Q :: arch.Reg_Id(8) // 64 bits
+@(private = "file")
+QL :: arch.Reg_Id(9) // q[0:8]
+@(private = "file")
+U :: arch.Reg_Id(10) // 5 bits
+@(private = "file")
+V :: arch.Reg_Id(11) // 5 bits
+
+@(private = "file")
+CODE :: arch.Space_Id(0)
+@(private = "file")
+DATA :: arch.Space_Id(1)
+
+@(private = "file")
+fake_registers := [?]arch.Register{
+	{"i", 8, arch.REG_NONE, 0, false, false},
+	{"j", 8, arch.REG_NONE, 0, false, false},
+	{"k", 8, arch.REG_NONE, 0, false, false},
+	{"n", 8, arch.REG_NONE, 0, false, false},
+	{"e", 8, arch.REG_NONE, 0, false, false},
+	{"w", 16, arch.REG_NONE, 0, false, false},
+	{"c", 1, arch.REG_NONE, 0, false, false},
+	{"sp", 16, arch.REG_NONE, 0, false, false},
+	{"q", 64, arch.REG_NONE, 0, false, false},
+	{"ql", 8, 8, 0, false, false},
+	{"u", 5, arch.REG_NONE, 0, false, false},
+	{"v", 5, arch.REG_NONE, 0, false, false},
+}
+@(private = "file")
+fake_zeros := [?]arch.Reg_Id{N, E}
+@(private = "file")
+fake_spaces := [?]arch.Memory_Space{{name = "code", addr_bits = 16}, {name = "data", addr_bits = 16}}
+@(private = "file")
+fake_big_spaces := [?]arch.Memory_Space{{name = "code", addr_bits = 16, big_endian = true}, {name = "data", addr_bits = 16}}
+
+@(private = "file")
+START :: u64(0x10)
+@(private = "file")
+TABLE :: u64(0x1000)
+
+@(private = "file")
+Case :: struct {
+	code:   [][]ir.Op, // nil cannot be lifted
+	wide:   u64, // the address of an instruction of 2 bytes, if there is one
+	filler: u64, // so many more after `code` that do nothing, and then a return
+	arch:   arch.Architecture,
+	mem:    loader.Memory_Map,
+	fe:     blocks.Frontend,
+	s:      blocks.Store,
+	fs:     facts.Store,
+}
+
+@(private = "file")
+fake_lift :: proc(fe: ^blocks.Frontend, addr: u64, b: ^ir.Builder, text: ^strings.Builder) -> (size: u32, ok: bool) {
+	c := (^Case)(fe.user)
+	if addr < START do return 1, false
+	at := addr - START
+	if at >= u64(len(c.code)) {
+		at -= u64(len(c.code))
+		if at > c.filler do return 1, false
+		if at == c.filler do ir.emit(b, ret()[0])
+		return 1, true
+	}
+	if c.code[at] == nil do return 1, false
+	for op in c.code[at] {
+		ir.emit(b, op)
+		if op.dst.kind == .Temp do b.next_temp = max(b.next_temp, op.dst.index + 1)
+	}
+	return addr == c.wide ? 2 : 1, true
+}
+
+// `c` must not move afterwards, and `code` must live as long.
+@(private = "file")
+case_init :: proc(c: ^Case, code: [][]ir.Op, table: []u8, base := TABLE, filler := u64(0)) {
+	c.code = code
+	c.filler = filler
+	c.arch = {
+		name = "fake", registers = fake_registers[:], spaces = fake_spaces[:], code_space = CODE, code_bits = 16,
+		stack_pointer = SP, zero_at_entry = fake_zeros[:],
+	}
+	if len(table) > 0 do loader.add_segment(&c.mem, {space = CODE, base = base, data = slice.clone(table), perms = {.Read}})
+	c.fe = {arch = &c.arch, mem = &c.mem, lift = fake_lift, user = c}
+	blocks.store_init(&c.s, &c.fe)
+	facts.store_init(&c.fs)
+}
+
+@(private = "file")
+case_destroy :: proc(c: ^Case) {
+	blocks.store_destroy(&c.s)
+	facts.store_destroy(&c.fs)
+	loader.memory_destroy(&c.mem)
+}
+
+// Looks at the jump at `jump` in the function at START, twice: as it is, and with a found list as a fact, which
+// makes the jump a switch and adds the code of the cases. Both must give the same.
+@(private = "file")
+find :: proc(t: ^testing.T, c: ^Case, jump: u64, loc := #caller_location) -> tables.Result {
+	r := find_once(t, c, jump, loc = loc)
+	if r.refusal != .None do return r
+	key := facts.make_key(.Jump_Targets, facts.code(jump))
+	id, err := facts.add(&c.fs, key, facts.Targets{addrs = r.targets, complete = true}, .Proven)
+	testing.expect_value(t, err, facts.Error.None, loc = loc)
+	with_cases := find_once(t, c, jump, loc = loc)
+	defer tables.result_destroy(&with_cases)
+	testing.expectf(t, with_cases.refusal == .None && slice.equal(with_cases.targets, r.targets) && slice.equal(with_cases.assumed, r.assumed),
+		"with cases: %v, without: %v", with_cases, r, loc = loc)
+	facts.retract(&c.fs, id)
+	return r
+}
+
+@(private = "file")
+find_once :: proc(t: ^testing.T, c: ^Case, jump: u64, any_size := false, loc := #caller_location) -> tables.Result {
+	entries := make(map[u64]bool, context.temp_allocator)
+	entries[START] = true
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	fn := functions.build(&c.s, &c.fs, START, entries, &rs)
+	fn.reads = rs
+	defer functions.function_destroy(&fn)
+	f, err := ssa.build(&c.s, &fn)
+	if !testing.expectf(t, err.kind == .None, "%v", err, loc = loc) do return {refusal = .No_Jump}
+	defer ssa.destroy(f)
+	invalid := ssa.validate(f)
+	testing.expectf(t, invalid.kind == .None, "%v", invalid, loc = loc)
+
+	reads: facts.Read_Set
+	facts.read_set_init(&reads)
+	defer facts.read_set_destroy(&reads)
+	lifted := len(c.s.instrs)
+	r := tables.find(f, &c.s, &c.fs, &reads, jump, any_size = any_size)
+	testing.expect_value(t, len(c.s.instrs), lifted, loc = loc)
+	if r.refusal != .None do testing.expect(t, r.targets == nil && r.assumed == nil, "a refusal with results", loc = loc)
+	return r
+}
+
+@(private = "file")
+expect_targets :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, want: []u64, filler := u64(0), loc := #caller_location) {
+	c: Case
+	case_init(&c, code, table, filler = filler)
+	defer case_destroy(&c)
+	r := find(t, &c, jump, loc = loc)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.refusal == .None && slice.equal(r.targets, want), "%v", r, loc = loc)
+	testing.expect(t, len(r.assumed) == 0 && r.source == .Calling_Convention, "nothing had to be assumed", loc = loc)
+}
+
+@(private = "file")
+expect_refusal :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, want: tables.Refusal, filler := u64(0), loc := #caller_location) {
+	c: Case
+	case_init(&c, code, table, filler = filler)
+	defer case_destroy(&c)
+	r := find(t, &c, jump, loc = loc)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.refusal == want, "%v, want %v", r, want, loc = loc)
+}
+
+// --- short ways to write operations. All of it is in the temporary allocator ---------------------
+
+@(private = "file")
+reg :: proc(id: arch.Reg_Id) -> ir.Operand { return ir.reg(id, fake_registers[id].bits) }
+@(private = "file")
+tmp :: proc(index: u16, bits: u8 = 8) -> ir.Operand { return {kind = .Temp, index = index, bits = bits} }
+@(private = "file")
+k :: proc(v: u64, bits: u8 = 8) -> ir.Operand { return ir.imm(v, bits) }
+@(private = "file")
+op :: proc(code: ir.Op_Code, dst, a: ir.Operand, b := ir.Operand{}, c := ir.Operand{}) -> ir.Op {
+	return {code = code, dst = dst, a = a, b = b, c = c}
+}
+@(private = "file")
+do_ops :: proc(ops: ..ir.Op) -> []ir.Op {
+	if len(ops) == 0 do return make([]ir.Op, 0, context.temp_allocator)
+	return slice.clone(ops, context.temp_allocator)
+}
+@(private = "file")
+load :: proc(space: arch.Space_Id, dst, addr: ir.Operand) -> ir.Op { return {code = .Load, space = space, dst = dst, a = addr} }
+@(private = "file")
+branch :: proc(to: u64, on := C) -> []ir.Op { return do_ops({code = .Branch, a = reg(on), b = k(to, 16)}) }
+@(private = "file")
+go :: proc(to: u64) -> []ir.Op { return do_ops({code = .Jump, a = k(to, 16)}) }
+@(private = "file")
+jump_to :: proc(target: ir.Operand) -> ir.Op { return {code = .Jump, a = target} }
+@(private = "file")
+ret :: proc() -> []ir.Op { return do_ops({code = .Jump, a = reg(SP), hint = .Return}) }
+@(private = "file")
+nop :: proc() -> []ir.Op { return do_ops(op(.Copy, reg(K), k(0))) }
+// c = reg < n
+@(private = "file")
+below :: proc(id: arch.Reg_Id, n: u64) -> []ir.Op {
+	return do_ops(op(.Sub, tmp(0), reg(id), k(n)), op(.Carry, reg(C), tmp(0), k(8)))
+}
+// Jumps to the byte at TABLE + reg.
+@(private = "file")
+dispatch :: proc(id: arch.Reg_Id, table := TABLE) -> []ir.Op {
+	return do_ops(
+		op(.ZExt, tmp(0, 16), reg(id)), op(.Add, tmp(1, 16), tmp(0, 16), k(table, 16)),
+		load(CODE, tmp(2), tmp(1, 16)), op(.ZExt, tmp(3, 16), tmp(2)), jump_to(tmp(3, 16)),
+	)
+}
+@(private = "file")
+code :: proc(list: ..[]ir.Op) -> [][]ir.Op { return slice.clone(list, context.temp_allocator) }
+
+@(private = "file")
+FOUR := []u8{0x16, 0x14, 0x15, 0x14, 0, 0, 0, 0}
+
+// if (i < 4) goto *table[i]
+@(private = "file")
+simple :: proc() -> [][]ir.Op {
+	return code(below(I, 4), branch(0x13), ret(), dispatch(I), nop(), nop(), ret())
+}
+
+// --- tests --------------------------------------------------------------------------------------
+
+@(test)
+tables_condition_or_mask :: proc(t: ^testing.T) {
+	expect_targets(t, simple(), FOUR, 0x13, {0x14, 0x15, 0x16})
+	// The other side of the branch.
+	expect_targets(t, code(do_ops(op(.ULt, reg(C), k(3), reg(I))), branch(0x13), dispatch(I), ret(), nop(), nop(), ret()), FOUR, 0x12, {0x14, 0x15, 0x16})
+	mask :: proc(m: u64) -> []ir.Op { return do_ops(op(.And, reg(I), reg(I), k(m))) }
+	many := slice.concatenate([][]u8{{0x12, 0x13}, slice.clone([]u8{0..<254 = 0x14}, context.temp_allocator)}, context.temp_allocator)
+	expect_targets(t, code(mask(7), dispatch(I), nop(), nop(), ret()), many, 0x11, {0x12, 0x13, 0x14})
+	expect_targets(t, code(mask(1), dispatch(I), nop(), nop(), ret()), many, 0x11, {0x12, 0x13})
+
+	// Nothing limits these, although every target would do.
+	expect_refusal(t, code(nop(), dispatch(I), nop(), nop(), ret()), many, 0x11, .Unlimited)
+	expect_refusal(t, code(mask(0xFE), dispatch(I), nop(), nop(), ret()), many, 0x11, .Unlimited)
+	expect_refusal(t, code(mask(0xFF), dispatch(I), nop(), nop(), ret()), many, 0x11, .Unlimited)
+	expect_refusal(t, code(do_ops(op(.Shl, reg(I), reg(I), k(1))), dispatch(I), nop(), nop(), ret()), many, 0x11, .Unlimited)
+	expect_refusal(t, code(do_ops(op(.LShr, reg(I), reg(I), k(1))), dispatch(I), nop(), nop(), ret()), many, 0x11, .Unlimited)
+	expect_refusal(t, code(do_ops(op(.Add, reg(I), reg(I), reg(I))), dispatch(I), nop(), nop(), ret()), many, 0x11, .Unlimited)
+	// The low byte of a wide register is not a mask.
+	expect_refusal(t, code(do_ops(op(.Copy, reg(I), reg(QL))), dispatch(I), nop(), nop(), ret()), many, 0x11, .Unlimited)
+	// A condition that leaves nearly everything.
+	expect_refusal(t, code(do_ops(op(.Ne, reg(C), reg(I), k(0))), branch(0x13), ret(), dispatch(I), ret()), {0..<256 = 0x14}, 0x13, .Unlimited)
+	expect_refusal(t, code(below(I, 128), branch(0x13), ret(), dispatch(I), ret()), {0..<256 = 0x14}, 0x13, .Unlimited)
+	expect_targets(t, code(below(I, 127), branch(0x13), ret(), dispatch(I), ret()), {0..<256 = 0x14}, 0x13, {0x14})
+	// A condition about bits that the target does not use limits nothing.
+	expect_refusal(t, code(do_ops(op(.Extract, reg(C), reg(Q), k(12))), branch(0x13), ret(), do_ops(op(.Copy, reg(I), reg(QL))), dispatch(I), ret()), {0..<256 = 0x15}, 0x14, .Unlimited)
+	// One limited index does not limit the other.
+	both := do_ops(op(.Add, tmp(0), reg(I), reg(J)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(START, 16)), jump_to(tmp(2, 16)))
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), both), {}, 0x13, .Unlimited, filler = 300)
+}
+
+@(test)
+tables_without_a_load :: proc(t: ^testing.T) {
+	// The target is computed, as for a table of jumps.
+	to := do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), k(0x14, 16)), jump_to(tmp(1, 16)))
+	expect_targets(t, code(below(I, 3), branch(0x13), ret(), to), {}, 0x13, {0x14, 0x15, 0x16}, filler = 2)
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), to), {}, 0x13, .Not_Lifted, filler = 2)
+}
+
+// The bits that matter include a sign that is only seen in the copies of it.
+@(test)
+tables_copies_of_the_sign :: proc(t: ^testing.T) {
+	to := []ir.Op{op(.Add, tmp(4, 16), tmp(3, 16), k(0x11, 16)), jump_to(tmp(4, 16))}
+	extended := []ir.Op{op(.SExt, tmp(0, 16), reg(I)), op(.And, tmp(1, 16), tmp(0, 16), k(0x101, 16)), op(.LShr, tmp(2, 16), tmp(1, 16), k(7)), op(.Or, tmp(5, 16), tmp(2, 16), tmp(1, 16)), op(.And, tmp(3, 16), tmp(5, 16), k(3, 16))}
+	program := code(slice.concatenate([][]ir.Op{extended, to}, context.temp_allocator))
+	expect_refusal(t, program, {}, 0x10, .Unlimited, filler = 4) // a mask after a calculation
+	low: Case
+	case_init(&low, program, {}, filler = 4)
+	defer case_destroy(&low)
+	list := find_once(t, &low, 0x10, any_size = true)
+	defer tables.result_destroy(&list)
+	testing.expectf(t, slice.equal(list.targets, []u64{0x11, 0x12, 0x13, 0x14}), "%v", list)
+	// The shift copies bit 7 to bit 5.
+	shifted := []ir.Op{op(.AShr, tmp(0), reg(I), k(3)), op(.And, tmp(1), tmp(0), k(0x22)), op(.LShr, tmp(2), tmp(1), k(1)), op(.ZExt, tmp(3, 16), tmp(2))}
+	c: Case
+	case_init(&c, code(slice.concatenate([][]ir.Op{shifted, to}, context.temp_allocator)), {}, filler = 0x20)
+	defer case_destroy(&c)
+	r := find_once(t, &c, 0x10, any_size = true)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, slice.equal(r.targets, []u64{0x11, 0x12, 0x21, 0x22}), "%v", r)
+}
+
+@(test)
+tables_no_jump_to_look_at :: proc(t: ^testing.T) {
+	expect_refusal(t, simple(), FOUR, 0x12, .No_Jump) // a return
+	expect_refusal(t, simple(), FOUR, 0x11, .No_Jump) // a branch
+	expect_refusal(t, simple(), FOUR, 0x99, .No_Jump)
+	constant := do_ops(op(.Add, tmp(0, 16), k(0x10, 16), k(1, 16)), jump_to(tmp(0, 16)))
+	expect_refusal(t, code(constant, ret()), {}, 0x10, .Not_A_Table)
+	// A branch with a computed target.
+	target := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.ZExt, tmp(1, 16), tmp(0)), ir.Op{code = .Branch, a = reg(C), b = tmp(1, 16)})
+	expect_refusal(t, code(target, ret()), {}, 0x10, .No_Jump)
+
+	// A jump that nothing leads to any more, as after a pass that cuts an edge.
+	c: Case
+	case_init(&c, simple(), FOUR)
+	defer case_destroy(&c)
+	entries := make(map[u64]bool, context.temp_allocator)
+	entries[START] = true
+	rs: facts.Read_Set
+	facts.read_set_init(&rs)
+	fn := functions.build(&c.s, &c.fs, START, entries, &rs)
+	fn.reads = rs
+	defer functions.function_destroy(&fn)
+	f, _ := ssa.build(&c.s, &fn)
+	defer ssa.destroy(f)
+	clear(&f.blocks[0].term.succs)
+	reads: facts.Read_Set
+	facts.read_set_init(&reads)
+	defer facts.read_set_destroy(&reads)
+	r := tables.find(f, &c.s, &c.fs, &reads, 0x13)
+	testing.expect_value(t, r.refusal, tables.Refusal.No_Jump)
+}
+
+@(test)
+tables_index_of_two_registers :: proc(t: ^testing.T) {
+	// if (j:i < 300), as a compare with borrow
+	table := make([]u8, 400, context.temp_allocator)
+	slice.fill(table, 0x15)
+	table[299] = 0x16
+	slice.fill(table[300:], 0)
+	compare := do_ops(op(.Sub, tmp(0), reg(I), k(300 & 0xFF)), op(.Carry, reg(C), tmp(0), k(8)), op(.Sub, tmp(1), reg(J), k(1), reg(C)), op(.Carry, reg(C), tmp(1), k(8)))
+	to := do_ops(op(.Concat, tmp(0, 16), reg(I), reg(J)), op(.Add, tmp(1, 16), tmp(0, 16), k(TABLE, 16)), load(CODE, tmp(2), tmp(1, 16)), op(.ZExt, tmp(3, 16), tmp(2)), jump_to(tmp(3, 16)))
+	expect_targets(t, code(compare, branch(0x13), ret(), to, ret(), nop(), ret()), table, 0x13, {0x15, 0x16})
+	expect_refusal(t, code(compare, nop(), nop(), to, ret(), nop(), ret()), table, 0x13, .Unlimited)
+
+	// One bit more than the limit, and the same with a mask that leaves fewer bits.
+	three :: proc(mask: u64) -> []ir.Op {
+		return do_ops(
+			op(.And, tmp(0), reg(K), k(mask)), op(.Xor, tmp(1), reg(I), reg(J)), op(.Xor, tmp(2), tmp(1), tmp(0)), op(.And, tmp(3), tmp(2), k(0xFF)),
+			op(.ULt, tmp(4, 1), tmp(3), k(4)), op(.ZExt, tmp(5, 16), tmp(4, 1)), op(.Add, tmp(6, 16), tmp(5, 16), k(0x11, 16)), jump_to(tmp(6, 16)),
+		)
+	}
+	expect_refusal(t, code(three(1), ret(), ret()), {}, 0x10, .Too_Many_Unknowns)
+	expect_refusal(t, code(three(0), ret(), ret()), {}, 0x10, .Unlimited)
+}
+
+@(test)
+tables_targets_that_are_wrong :: proc(t: ^testing.T) {
+	expect_refusal(t, simple(), {0x14, 0x14, 0x14, 0x99}, 0x13, .Not_Lifted)
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), dispatch(I), nop(), nil, ret()), FOUR, 0x13, .Not_Lifted)
+	// The file ends inside the table, or starts there.
+	expect_refusal(t, simple(), {0x14, 0x14, 0x14}, 0x13, .Unreadable)
+	c: Case
+	case_init(&c, simple(), {0x14, 0x14, 0x14}, base = TABLE + 1)
+	defer case_destroy(&c)
+	r := find(t, &c, 0x13)
+	testing.expect_value(t, r.refusal, tables.Refusal.Unreadable)
+
+	// The walk goes on behind the table, into the cases.
+	inside: Case
+	case_init(&inside, code(below(I, 4), branch(0x13), ret(), dispatch(I, 0x12), nop(), nop(), ret()), {0x14, 0x14, 0x14, 0x14}, base = 0x12)
+	defer case_destroy(&inside)
+	r = find(t, &inside, 0x13)
+	testing.expect_value(t, r.refusal, tables.Refusal.Reads_Code)
+
+	divide := do_ops(op(.And, tmp(0), reg(I), k(3)), op(.UDiv, tmp(1), k(12), tmp(0)), op(.ZExt, tmp(2, 16), tmp(1)), jump_to(tmp(2, 16)))
+	expect_refusal(t, code(divide), {}, 0x10, .Not_Computed, filler = 20)
+}
+
+@(test)
+tables_too_many_targets :: proc(t: ^testing.T) {
+	direct :: proc(mask: u64) -> [][]ir.Op {
+		return code(do_ops(op(.And, tmp(0, 16), reg(W), k(mask, 16)), op(.Add, tmp(1, 16), tmp(0, 16), k(0x12, 16)), jump_to(tmp(1, 16))))
+	}
+	c: Case
+	case_init(&c, direct(0x0FFF), {}, filler = 0x3000)
+	defer case_destroy(&c)
+	r := find(t, &c, 0x10)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.refusal == .None && len(r.targets) == 4096 && r.targets[0] == 0x12 && r.targets[4095] == 0x1011, "%v, %d", r.refusal, len(r.targets))
+	expect_refusal(t, direct(0x1FFF), {}, 0x10, .Too_Many_Targets, filler = 0x3000)
+}
+
+@(test)
+tables_how_memory_is_read :: proc(t: ^testing.T) {
+	// Two bytes at once, over the end of the space, in both orders.
+	wide := do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Shl, tmp(1, 16), tmp(0, 16), k(1, 16)), op(.Add, tmp(2, 16), tmp(1, 16), k(0xFFFD, 16)), load(CODE, tmp(3, 16), tmp(2, 16)), jump_to(tmp(3, 16)))
+	for big in ([]bool{false, true}) {
+		c: Case
+		case_init(&c, code(below(I, 2), branch(0x13), ret(), wide, nop(), nop(), ret()), big ? {0, 0x14, 0} : {0x14, 0, 0x15}, base = 0xFFFD)
+		defer case_destroy(&c)
+		loader.add_segment(&c.mem, {space = CODE, base = 0, data = slice.clone([]u8{big ? 0x15 : 0}), perms = {.Read}})
+		if big do c.arch.spaces = fake_big_spaces[:]
+		r := find(t, &c, 0x13)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == .None && slice.equal(r.targets, []u64{0x14, 0x15}), "%v", r)
+	}
+
+	// The first contents of data memory are no constants, not even at a constant address.
+	c: Case
+	fixed := do_ops(load(DATA, tmp(0), k(TABLE, 16)), op(.And, tmp(1), tmp(0), k(3)), op(.ZExt, tmp(2, 16), tmp(1)), op(.Add, tmp(3, 16), tmp(2, 16), k(0x11, 16)), jump_to(tmp(3, 16)))
+	case_init(&c, code(fixed, nop(), nop(), nop(), ret()), {})
+	defer case_destroy(&c)
+	loader.add_segment(&c.mem, {space = DATA, base = TABLE, data = slice.clone([]u8{1}), perms = {.Read}})
+	r := find(t, &c, 0x10)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, slice.equal(r.targets, []u64{0x11, 0x12, 0x13, 0x14}), "%v", r)
+}
+
+@(test)
+tables_conditions_that_do_not_count :: proc(t: ^testing.T) {
+	SAME := []u8{0..<256 = 0x16}
+	// Both sides meet before the jump.
+	expect_refusal(t, code(below(I, 4), branch(0x13), nop(), dispatch(I), ret(), ret(), ret()), SAME, 0x13, .Unlimited)
+	// Both sides are the same edge from the start.
+	expect_refusal(t, code(below(I, 4), branch(0x12), dispatch(I), ret(), ret(), ret(), ret()), SAME, 0x12, .Unlimited)
+	// Another way leads to the good side: c is tested first, and goes there without the check.
+	expect_refusal(t, code(branch(0x14), below(I, 4), branch(0x14), ret(), dispatch(I), ret(), ret()), SAME, 0x14, .Unlimited)
+	// It leads there from behind the jump's block, which can only be after the check.
+	expect_targets(t, code(below(I, 4), branch(0x13), ret(), dispatch(I), go(0x13), nop(), ret()), {0x14, 0x15, 0x14, 0x16}, 0x13, {0x14, 0x15, 0x16})
+	// It is about something else.
+	expect_refusal(t, code(below(J, 4), branch(0x13), ret(), dispatch(I), ret(), ret(), ret()), SAME, 0x13, .Unlimited)
+	either := do_ops(op(.Add, tmp(0), reg(I), reg(J)), op(.ULt, reg(C), tmp(0), k(4)))
+	expect_refusal(t, code(either, branch(0x13), ret(), dispatch(I), ret(), ret(), ret()), SAME, 0x13, .Unknown_Condition)
+	// So also with a mask: which of the 4 there are is up to j. If both ways go on, the condition says nothing.
+	only := do_ops(op(.And, tmp(0), reg(I), k(3)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(0x13, 16)), jump_to(tmp(2, 16)))
+	expect_targets(t, code(either, branch(0x12), only, nop(), nop(), nop(), ret()), {}, 0x12, {0x13, 0x14, 0x15, 0x16})
+	expect_refusal(t, code(either, branch(0x13), go(0x18), only, nop(), nop(), nop(), nop(), ret()), {}, 0x13, .Unknown_Condition)
+	// Two together, one after the other.
+	expect_targets(t, code(below(I, 4), branch(0x13), ret(), do_ops(op(.ULt, reg(C), k(1), reg(I))), branch(0x16), ret(), dispatch(I), ret(), ret()), {0x99, 0x99, 0x17, 0x18, 0x99}, 0x16, {0x17, 0x18})
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), do_ops(op(.ULt, reg(C), k(8), reg(I))), branch(0x16), ret(), dispatch(I), ret(), ret()), SAME, 0x16, .No_Values)
+	// Both use one sum.
+	add := do_ops(op(.Add, reg(I), reg(I), k(1)))
+	expect_targets(t, code(add, below(I, 4), branch(0x14), ret(), do_ops(op(.ULt, reg(C), k(1), reg(I))), branch(0x17), ret(), dispatch(I), ret(), ret()), {0x99, 0x99, 0x18, 0x19, 0x99}, 0x17, {0x18, 0x19})
+	// The second one reads the table, too, which only the first one keeps inside the file.
+	looks := do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), k(TABLE, 16)), load(CODE, tmp(2), tmp(1, 16)), op(.ULt, reg(C), tmp(2), k(0x99)))
+	expect_targets(t, code(below(I, 4), branch(0x13), ret(), looks, branch(0x16), ret(), dispatch(I), ret(), ret()), {0x18, 0x99, 0x17, 0x99}, 0x16, {0x17, 0x18})
+}
+
+// if (i < 8) goto *first[i]; and in the case of 2 to 4: goto *second[i - 2]
+@(test)
+tables_case_of_another_switch :: proc(t: ^testing.T) {
+	look :: proc(t: ^testing.T, value: arch.Reg_Id, before: []ir.Op, loc := #caller_location) -> tables.Result {
+		c: Case
+		table := []u8{0x17, 0x17, 0x15, 0x15, 0x15, 0x17, 0x17, 0x17, 0x17, 0x18, 0x19, 0x1A, 0x1A, 0x1A, 0x1A, 0x1A}
+		case_init(&c, code(below(I, 8), branch(0x13), ret(), before, dispatch(value), nop(), dispatch(I, TABLE + 6), ret(), ret(), ret(), ret()), table)
+		defer case_destroy(&c)
+		_, err := facts.add(&c.fs, facts.make_key(.Jump_Targets, facts.code(0x14)), facts.Targets{addrs = {0x15, 0x17}, complete = true}, .Proven)
+		testing.expect_value(t, err, facts.Error.None)
+		return find(t, &c, 0x16, loc = loc)
+	}
+	r := look(t, I, nop())
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.refusal == .None && slice.equal(r.targets, []u64{0x17, 0x18, 0x19}), "%v", r)
+	// goto *first[i ^ v] says something about i, too, but nobody knows v.
+	unknown := look(t, K, do_ops(op(.ZExt, tmp(0), reg(V)), op(.Xor, reg(K), reg(I), tmp(0))))
+	defer tables.result_destroy(&unknown)
+	testing.expect_value(t, unknown.refusal, tables.Refusal.Unknown_Condition)
+	// goto *first[v] has nothing to do with i.
+	other := look(t, K, do_ops(op(.ZExt, reg(K), reg(V))))
+	defer tables.result_destroy(&other)
+	testing.expectf(t, other.refusal == .Not_Lifted || other.refusal == .None && len(other.targets) == 4, "%v", other)
+}
+
+// Conditions on what is made from the index, but not only by calculations.
+@(test)
+tables_conditions_on_derived_values :: proc(t: ^testing.T) {
+	SAME := []u8{0..<256 = 0x18}
+	mask := do_ops(op(.And, tmp(9), reg(I), k(3)), op(.ZExt, tmp(1, 16), tmp(9)), op(.Add, tmp(2, 16), tmp(1, 16), k(TABLE, 16)), load(CODE, tmp(3), tmp(2, 16)), op(.ZExt, tmp(4, 16), tmp(3)), jump_to(tmp(4, 16)))
+	// j is i or i + 1.
+	expect_refusal(t, code(do_ops(op(.Copy, reg(J), reg(I))), branch(0x13), do_ops(op(.Add, reg(J), reg(J), k(1))), below(J, 2), branch(0x16), ret(), mask, ret(), ret()), SAME, 0x16, .Unknown_Condition)
+	// if (known[i] < 2), in data memory
+	expect_refusal(t, code(do_ops(op(.ZExt, tmp(0, 16), reg(I)), load(DATA, reg(J), tmp(0, 16))), nop(), nop(), below(J, 2), branch(0x16), ret(), mask, ret(), ret()), SAME, 0x16, .Unknown_Condition)
+	// What was stored at a fixed address says nothing that is seen: the address is not made from i. A known limit.
+	stored := do_ops({code = .Store, space = DATA, a = k(0x20, 16), b = reg(I)}, load(DATA, reg(J), k(0x20, 16)))
+	expect_targets(t, code(stored, nop(), nop(), below(J, 2), branch(0x16), ret(), mask, ret(), ret()), SAME, 0x16, {0x18})
+	// An outer loop over i with a check, and an inner one that goes on with i. The i of the check is made from the one of an
+	// earlier round of the inner loop, which is not the one that the jump uses.
+	next := do_ops(op(.Add, reg(I), reg(I), k(1)))
+	expect_targets(t, code(below(I, 200), branch(0x13), ret(), mask, next, go(0x13), next, go(0x10)), {0x14, 0x16, 0x12, 0x14}, 0x13, {0x12, 0x14, 0x16})
+	// So is a j that holds the i of the last round.
+	expect_targets(t, code(below(J, 200), branch(0x13), ret(), mask, do_ops(op(.Copy, reg(J), reg(I)), op(.Add, reg(I), reg(I), k(1))), go(0x10)), {0x14, 0x12, 0x12, 0x14}, 0x13, {0x12, 0x14})
+}
+
+@(test)
+tables_index_that_changes :: proc(t: ^testing.T) {
+	SAME := []u8{0..<256 = 0x18}
+	add := do_ops(op(.Add, reg(I), reg(I), k(1)))
+	// On every way: the calculation has it.
+	expect_targets(t, code(below(I, 4), branch(0x13), ret(), add, dispatch(I), ret(), ret(), ret(), ret()), {0x99, 0x15, 0x16, 0x17, 0x18, 0x99}, 0x14, {0x15, 0x16, 0x17, 0x18})
+	// On one way: a phi.
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), branch(0x15, on = C), add, dispatch(I), ret(), ret(), ret()), SAME, 0x15, .Unlimited)
+	// The check is before a loop that counts on.
+	loop := code(below(I, 4), branch(0x13), ret(), add, dispatch(I), ret(), ret(), ret(), go(0x13))
+	expect_refusal(t, code(..slice.concatenate([][][]ir.Op{loop[:4], {branch(0x18, on = C)}, {dispatch(I)}, {ret(), ret(), go(0x13)}}, context.temp_allocator)), SAME, 0x15, .Unlimited)
+	// If only a case leads back, the way is not known before the jump is. So a list has to be checked again in the
+	// form that has its cases.
+	c: Case
+	case_init(&c, loop, SAME)
+	defer case_destroy(&c)
+	without := find_once(t, &c, 0x14)
+	defer tables.result_destroy(&without)
+	testing.expectf(t, slice.equal(without.targets, []u64{0x18}), "%v", without)
+	facts.add(&c.fs, facts.make_key(.Jump_Targets, facts.code(0x14)), facts.Targets{addrs = without.targets, complete = true}, .Proven)
+	with_cases := find_once(t, &c, 0x14)
+	testing.expect_value(t, with_cases.refusal, tables.Refusal.Unlimited)
+	// A check of the last round, with a new value since.
+	fetch := do_ops(load(DATA, reg(I), reg(W)))
+	expect_refusal(t, code(fetch, below(I, 4), branch(0x14), ret(), fetch, dispatch(I), ret(), ret(), go(0x10)), SAME, 0x15, .Unlimited)
+	// The whole switch in a loop, over a new value in each round, and over a phi.
+	LOOP := []u8{0x15, 0x16, 0x17, 0x15, 0x99}
+	expect_targets(t, code(fetch, below(I, 4), branch(0x14), ret(), dispatch(I), ret(), go(0x10), go(0x11)), LOOP, 0x14, {0x15, 0x16, 0x17})
+	expect_targets(t, code(nop(), below(I, 4), branch(0x14), ret(), dispatch(I), ret(), add, go(0x11)), LOOP, 0x14, {0x15, 0x16, 0x17})
+	// Two loads of one place are two unknowns.
+	read_j := do_ops(load(DATA, reg(J), reg(W)))
+	expect_refusal(t, code(fetch, below(I, 4), branch(0x14), ret(), read_j, dispatch(J), ret(), ret(), ret()), SAME, 0x15, .Unlimited)
+}
+
+@(test)
+tables_two_switches :: proc(t: ^testing.T) {
+	c: Case
+	case_init(&c, code(
+		below(I, 2), branch(0x13), ret(), dispatch(I),
+		below(J, 2), branch(0x17), ret(), dispatch(J, TABLE + 0x10), // a case of the first one
+		ret(), ret(),
+	), {0 = 0x14, 1 = 0x18, 0x10 = 0x18, 0x11 = 0x19})
+	defer case_destroy(&c)
+	r := find_once(t, &c, 0x17)
+	testing.expect_value(t, r.refusal, tables.Refusal.No_Jump) // that code is not known yet
+	first := find(t, &c, 0x13)
+	defer tables.result_destroy(&first)
+	testing.expectf(t, slice.equal(first.targets, []u64{0x14, 0x18}), "%v", first)
+	facts.add(&c.fs, facts.make_key(.Jump_Targets, facts.code(0x13)), facts.Targets{addrs = first.targets, complete = true}, .Proven)
+	second := find(t, &c, 0x17)
+	defer tables.result_destroy(&second)
+	testing.expectf(t, slice.equal(second.targets, []u64{0x18, 0x19}), "%v", second)
+
+	// Two that share one jump: the address of the table is a phi.
+	at :: proc(table: u64) -> []ir.Op { return do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, reg(W), tmp(0, 16), k(table, 16))) }
+	shared := do_ops(load(CODE, tmp(0), reg(W)), op(.ZExt, tmp(1, 16), tmp(0)), jump_to(tmp(1, 16)))
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), branch(0x16, on = C), at(TABLE), go(0x17), at(TABLE + 4), shared, ret()), {0..<8 = 0x18}, 0x17, .Unlimited)
+}
+
+@(test)
+tables_x_minus_x :: proc(t: ^testing.T) {
+	// k is not known, and too much together with i and j if it counted.
+	index := do_ops(op(.And, tmp(0), reg(I), k(3)), op(.Concat, tmp(1, 16), reg(J), reg(K)), op(.Concat, tmp(2, 32), tmp(1, 16), tmp(1, 16)))
+	to :: proc(list: []ir.Op, bit: ir.Op, base: u64) -> []ir.Op {
+		tail := []ir.Op{bit, op(.ZExt, tmp(9, 16), tmp(8, 1)), op(.Add, tmp(10, 16), tmp(9, 16), k(base, 16)), jump_to(tmp(10, 16))}
+		return slice.concatenate([][]ir.Op{list, tail}, context.temp_allocator)
+	}
+	borrow := slice.concatenate([][]ir.Op{index, {op(.ULt, tmp(3, 1), tmp(0), k(2)), op(.Sub, tmp(4, 32), tmp(2, 32), tmp(2, 32), tmp(3, 1))}}, context.temp_allocator)
+	expect_targets(t, code(to(borrow, op(.Extract, tmp(8, 1), tmp(4, 32), k(20)), 0x11), ret(), ret()), {}, 0x10, {0x11, 0x12})
+	expect_targets(t, code(to(borrow, op(.Carry, tmp(8, 1), tmp(4, 32), k(32)), 0x11), ret(), ret()), {}, 0x10, {0x11, 0x12})
+	expect_targets(t, code(to(borrow, op(.Carry, tmp(8, 1), tmp(4, 32), k(5)), 0x11), ret(), ret()), {}, 0x10, {0x11, 0x12})
+	expect_targets(t, code(to(borrow, op(.Overflow, tmp(8, 1), tmp(4, 32)), 0x11), ret(), ret()), {}, 0x10, {0x11})
+	plain := do_ops(op(.Concat, tmp(1, 16), reg(J), reg(K)), op(.Xor, tmp(2, 16), tmp(1, 16), tmp(1, 16)), op(.And, tmp(3), reg(I), k(1)), op(.ZExt, tmp(4, 16), tmp(3)),
+		op(.Or, tmp(5, 16), tmp(4, 16), tmp(2, 16)), op(.Add, tmp(6, 16), tmp(5, 16), k(0x11, 16)), jump_to(tmp(6, 16)))
+	expect_targets(t, code(plain, ret(), ret()), {}, 0x10, {0x11, 0x12})
+	// x + x and x - y do depend on x.
+	twice := slice.concatenate([][]ir.Op{index, {op(.Add, tmp(4, 32), tmp(2, 32), tmp(2, 32))}}, context.temp_allocator)
+	expect_refusal(t, code(to(twice, op(.Carry, tmp(8, 1), tmp(4, 32), k(32)), 0x11), ret(), ret()), {}, 0x10, .Unlimited)
+
+	// The claim behind it, for every width and place that can be asked about.
+	for bits in ([]u8{1, 2, 8, 16, 64}) do for c in u64(0) ..= 1 {
+		want := ir.carries(.Sub, 0, 0, -c)
+		for i in 0 ..< 200 {
+			x := (i == 0 ? ~u64(0) : u64(rand.uint64())) & ir.mask(bits)
+			got := ir.carries(.Sub, x, x, x - x - c)
+			testing.expect_value(t, ir.eval_overflow(got, bits), ir.eval_overflow(want, bits))
+			for n in 1 ..= u64(bits) do testing.expect_value(t, ir.eval_carry(got, n), c)
+		}
+	}
+}
+
+// goto *table[i + n:e] for i < 4, where n and e are 0 by convention
+@(private = "file")
+assuming :: proc() -> [][]ir.Op {
+	to := do_ops(op(.Concat, tmp(0, 16), reg(N), reg(E)), op(.ZExt, tmp(1, 16), reg(I)), op(.Add, tmp(2, 16), tmp(0, 16), tmp(1, 16)),
+		op(.Add, tmp(3, 16), tmp(2, 16), k(TABLE, 16)), load(CODE, tmp(4), tmp(3, 16)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
+	return code(below(I, 4), branch(0x13), ret(), to, nop(), nop(), ret())
+}
+
+@(test)
+tables_assumed_zeros :: proc(t: ^testing.T) {
+	Fact :: struct {
+		subject: facts.Subject,
+		value:   u64,
+		source:  facts.Source,
+	}
+	here :: proc(reg: arch.Reg_Id) -> facts.Subject { return facts.function(START, facts.register_loc(reg)) }
+	all :: proc(reg: arch.Reg_Id) -> facts.Subject { return facts.global(facts.register_loc(reg)) }
+	TWO := []u8{0x14, 0x14, 0x14, 0x15, 0x16, 0x16, 0x16, 0x16}
+	cases := []struct {
+		given:   []Fact,
+		refusal: tables.Refusal,
+		targets: []u64,
+		source:  facts.Source,
+		note:    string,
+	}{
+		{{}, .None, {0x14, 0x15}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 0, e = 0"},
+		{{{here(N), 4, .User}}, .None, {0x16}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 4, e = 0"},
+		{{{here(N), 4, .User}, {here(E), 0, .User}}, .None, {0x16}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 4, e = 0"},
+		{{{here(N), 4, .Heuristic}}, .None, {0x16}, .Heuristic, "jump table, assumes its index is limited to its length, n = 4, e = 0"},
+		{{{all(N), 4, .Binary_Metadata}, {all(E), 0, .Proven}}, .None, {0x16}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 4, e = 0"},
+		{{{here(N), 4, .User}, {all(N), 0, .User}}, .None, {0x16}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 4, e = 0"},
+		{{{here(N), 4, .Heuristic}, {all(N), 0, .User}}, .None, {0x14, 0x15}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 0, e = 0"},
+		{{{here(E), 1, .User}}, .Unreadable, {}, .Heuristic, ""},
+		{{{here(N), 0x304, .User}}, .None, {0x16}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 4, e = 0"}, // more than fits
+		// About another function, another register and another time.
+		{{{facts.function(0x14, facts.register_loc(N)), 4, .User}, {here(I), 0, .User}, {facts.code(START, facts.register_loc(N)), 4, .User}}, .None, {0x14, 0x15}, .Calling_Convention, "jump table, assumes its index is limited to its length, n = 0, e = 0"},
+	}
+	for x, i in cases {
+		c: Case
+		case_init(&c, assuming(), TWO)
+		defer case_destroy(&c)
+		for f in x.given {
+			_, err := facts.add(&c.fs, facts.make_key(.Location_Value, f.subject), facts.Const_Value{f.value}, f.source)
+			testing.expect_value(t, err, facts.Error.None)
+		}
+		r := find(t, &c, 0x13)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == x.refusal && slice.equal(r.targets, x.targets), "%d: %v", i, r)
+		if r.refusal != .None do continue
+		sb := strings.builder_make(context.temp_allocator)
+		tables.write_note(&sb, &r, &c.arch)
+		testing.expectf(t, r.source == x.source && strings.to_string(sb) == x.note, "%d: %v, %s", i, r.source, strings.to_string(sb))
+	}
+}
+
+@(test)
+tables_zeros_that_are_not_assumed :: proc(t: ^testing.T) {
+	SAME := []u8{0..<256 = 0x16}
+	// Only a condition needs it: j:i < 4 with n as the upper byte. Without the zero the condition says nothing.
+	c: Case
+	compare := do_ops(op(.Sub, tmp(0), reg(I), k(4)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), k(0), reg(N), tmp(1, 1)), op(.Carry, reg(C), tmp(2), k(8)))
+	case_init(&c, code(compare, branch(0x13), ret(), dispatch(I), nop(), nop(), ret()), FOUR)
+	defer case_destroy(&c)
+	r := find(t, &c, 0x13)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, slice.equal(r.targets, []u64{0x14, 0x15, 0x16}) && r.source == .Calling_Convention && len(r.assumed) == 1 && r.assumed[0].reg == N, "%v", r)
+
+	// A check of a register says that it is not 0. If it is not known yet that e = 0 is needed, that counts for nothing. A check
+	// that holds is no reason to name n.
+	with_e := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.Or, tmp(1), tmp(0), reg(E)), op(.ZExt, tmp(2, 16), tmp(1)), op(.Add, tmp(3, 16), tmp(2, 16), k(0x14, 16)), jump_to(tmp(3, 16)))
+	without_e := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.ZExt, tmp(2, 16), tmp(0)), op(.Add, tmp(3, 16), tmp(2, 16), k(0x14, 16)), jump_to(tmp(3, 16)))
+	for checked in ([]arch.Reg_Id{N, E}) do for how in ([]ir.Op_Code{.Eq, .Ne}) {
+		contradiction: Case
+		case_init(&contradiction, code(do_ops(op(how, reg(C), reg(checked), k(0))), branch(0x13), ret(), with_e, ret(), ret()), {})
+		defer case_destroy(&contradiction)
+		held := find(t, &contradiction, 0x13)
+		defer tables.result_destroy(&held)
+		if how == .Ne do testing.expectf(t, held.refusal == .No_Values, "%v", held)
+		else do testing.expectf(t, slice.equal(held.targets, []u64{0x14, 0x15}) && len(held.assumed) == 1 && held.assumed[0].reg == E, "%v", held)
+		expect_targets(t, code(do_ops(op(how, reg(C), reg(checked), k(0))), branch(0x13), ret(), without_e, ret(), ret()), {}, 0x13, {0x14, 0x15})
+	}
+	// n != 0, with something unknown that gets lost.
+	lost_j := do_ops(op(.And, tmp(0), reg(J), k(0)), op(.Or, tmp(1), tmp(0), reg(N)), op(.Ne, reg(C), tmp(1), k(0)))
+	expect_refusal(t, code(lost_j, branch(0x13), ret(), with_e, ret(), ret()), {}, 0x13, .No_Values)
+	// A check that depends on nothing at all, and does not hold.
+	expect_refusal(t, code(do_ops(op(.Eq, reg(C), k(1), k(2))), branch(0x13), ret(), without_e, ret(), ret()), {}, 0x13, .No_Values)
+
+	// What a call or an instruction has left in it is not 0 by convention.
+	call := do_ops(ir.Op{code = .Jump, a = k(0x16, 16), hint = .Call})
+	index := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.Or, tmp(1), tmp(0), reg(N)), op(.ZExt, tmp(2, 16), tmp(1)), op(.Add, tmp(3, 16), tmp(2, 16), k(TABLE, 16)),
+		load(CODE, tmp(4), tmp(3, 16)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
+	expect_refusal(t, code(call, index, ret(), ret(), ret(), ret(), ret()), SAME, 0x11, .Unlimited)
+	expect_refusal(t, code(do_ops(load(DATA, reg(N), reg(W))), index, ret(), ret(), ret(), ret(), ret()), SAME, 0x11, .Unlimited)
+
+	// A register whose bits get lost on the way was not needed.
+	lost: Case
+	cleared := do_ops(op(.And, tmp(0), reg(N), k(0)), op(.Or, tmp(1), tmp(0), reg(E)), op(.And, tmp(2), reg(I), k(1)), op(.Add, tmp(3), tmp(2), tmp(1)), op(.ZExt, tmp(4, 16), tmp(3)), op(.Add, tmp(5, 16), tmp(4, 16), k(0x11, 16)), jump_to(tmp(5, 16)))
+	case_init(&lost, code(cleared, ret(), ret()), {})
+	defer case_destroy(&lost)
+	one := find(t, &lost, 0x10)
+	defer tables.result_destroy(&one)
+	testing.expectf(t, slice.equal(one.targets, []u64{0x11, 0x12}) && len(one.assumed) == 1 && one.assumed[0].reg == E, "%v", one)
+
+	// Nothing is assumed if it works without, also if such a register is part of it.
+	with_n := do_ops(op(.And, tmp(0), reg(N), k(3)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(0x11, 16)), jump_to(tmp(2, 16)))
+	expect_targets(t, code(with_n, ret(), ret(), ret(), ret()), {}, 0x10, {0x11, 0x12, 0x13, 0x14})
+	// An architecture without such registers.
+	plain: Case
+	case_init(&plain, assuming(), FOUR)
+	defer case_destroy(&plain)
+	plain.arch.zero_at_entry = nil
+	refused := find(t, &plain, 0x13)
+	testing.expect_value(t, refused.refusal, tables.Refusal.Too_Many_Unknowns)
+}
+
+@(test)
+tables_take_little_time :: proc(t: ^testing.T) {
+	// 16 bits, and nearly as many operations as are allowed, all of them needed for every combination.
+	long :: proc(n: int) -> [][]ir.Op {
+		list := make([dynamic]ir.Op, context.temp_allocator)
+		for _ in 0 ..< n do append(&list, op(.Add, reg(W), reg(W), k(0, 16)))
+		append(&list, load(CODE, tmp(0, 16), reg(W)), op(.ZExt, tmp(1, 32), tmp(0, 16)), op(.Extract, tmp(2, 16), tmp(1, 32), k(0)), jump_to(tmp(2, 16)))
+		return code(list[:], ret(), ret())
+	}
+	guard := do_ops(op(.Sub, tmp(0, 16), reg(W), k(0x3000, 16)), op(.ULt, reg(C), tmp(0, 16), k(0x7FFF, 16)))
+	body := long(24)[0]
+	c: Case
+	table := make([]u8, 0x8002, context.temp_allocator)
+	for i in 0 ..< len(table) / 2 do table[2 * i + 1] = 0x20 // 0x2000, and 0x20 between two of them
+	case_init(&c, code(guard, branch(0x13), ret(), body, ret(), ret()), table, base = 0x3000, filler = 0x2000)
+	defer case_destroy(&c)
+	start := time.tick_now()
+	r := find_once(t, &c, 0x13)
+	defer tables.result_destroy(&r)
+	took := time.duration_seconds(time.tick_since(start))
+	log.infof("a search over 2^16 combinations: %v, %.2f s", r.refusal, took)
+	testing.expectf(t, slice.equal(r.targets, []u64{0x20, 0x2000}), "%v, %d", r.refusal, len(r.targets))
+	testing.expectf(t, took < 5, "%.2f s", took) // much more than it takes, for a machine that is busy
+	start = time.tick_now()
+	expect_refusal(t, code(guard, branch(0x13), ret(), long(200)[0], ret(), ret()), {}, 0x13, .Too_Long, filler = 0x2000)
+	log.infof("a search that is too long: %.2f s", time.duration_seconds(time.tick_since(start)))
+}
+
+// The largest table over one byte: less than half of its values, as a check of the sign leaves half. A real switch with more
+// cases is refused, a known limit.
+@(test)
+tables_half_of_a_byte :: proc(t: ^testing.T) {
+	for n in u64(126) ..= 129 {
+		c: Case
+		table: [256]u8
+		for &v, i in table do v = 0x14 + u8(i % 3)
+		// The table is as long as the condition says, and nothing after it could be a target.
+		for &v in table[n:] do v = 0
+		case_init(&c, code(below(I, n), branch(0x13), ret(), dispatch(I), nop(), nop(), ret()), table[:])
+		defer case_destroy(&c)
+		r := find(t, &c, 0x13)
+		defer tables.result_destroy(&r)
+		if n <= 127 do testing.expectf(t, slice.equal(r.targets, []u64{0x14, 0x15, 0x16}), "%d cases: %v", n, r)
+		else do testing.expectf(t, r.refusal == .Unlimited, "%d cases: %v", n, r)
+	}
+}
+
+// The conditions that are used, and those that are not, over the bits of q and of i.
+@(test)
+tables_conditions_on_bits :: proc(t: ^testing.T) {
+	bit :: proc(index: u16, n: u64) -> ir.Op { return op(.Extract, tmp(index, 1), reg(Q), k(n)) }
+	to := do_ops(op(.And, tmp(0), reg(QL), k(3)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(0x16, 16)), jump_to(tmp(2, 16)))
+	tail := [][]ir.Op{nop(), nop(), nop(), ret()}
+	program :: proc(list, tail: [][]ir.Op) -> [][]ir.Op { return slice.concatenate([][][]ir.Op{list, tail}, context.temp_allocator) }
+	// Bit 8 is that of bit 0, and then it is 1. The target depends on bit 0 only, but the second condition matters through the first one.
+	same := do_ops(bit(0, 0), bit(1, 8), op(.Eq, reg(C), tmp(0, 1), tmp(1, 1)))
+	set := do_ops(op(.Extract, reg(C), reg(Q), k(8)))
+	expect_targets(t, program(code(same, branch(0x13), ret(), set, branch(0x16), ret()), program(code(to), tail)), {}, 0x16, {0x17, 0x19})
+	// About other bits of q, and something else: it is left out.
+	other := do_ops(bit(0, 12), op(.Extract, tmp(1, 1), reg(J), k(0)), op(.Eq, reg(C), tmp(0, 1), tmp(1, 1)))
+	expect_targets(t, program(code(nop(), nop(), nop(), other, branch(0x16), ret()), program(code(to), tail)), {}, 0x16, {0x16, 0x17, 0x18, 0x19})
+	// (q & 16 & 15) != 0 never holds.
+	never := do_ops(op(.And, tmp(0), reg(QL), k(16)), op(.And, tmp(1), tmp(0), k(15)), op(.Ne, reg(C), tmp(1), k(0)))
+	expect_refusal(t, program(code(nop(), nop(), nop(), never, branch(0x16), ret()), program(code(to), tail)), {}, 0x16, .No_Values)
+}
+
+// if (i < 4) goto *table[f(i)], where f gives nearly what a table needs
+@(test)
+tables_uneven_indices :: proc(t: ^testing.T) {
+	SAME := []u8{0..<600 = 0x16}
+	wide, half := op(.ZExt, tmp(0, 16), reg(I)), op(.LShr, tmp(1, 16), tmp(0, 16), k(1))
+	// 2 * i + (bit 0 ^ bit 1)
+	uneven := indexed(tmp(5, 16), wide, half, op(.Xor, tmp(2, 16), tmp(0, 16), tmp(1, 16)), op(.And, tmp(3, 16), tmp(2, 16), k(1, 16)), op(.Shl, tmp(4, 16), tmp(0, 16), k(1)), op(.Add, tmp(5, 16), tmp(4, 16), tmp(3, 16)))
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), uneven, nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+	// i | bit 1 of i, which gives 3 for 2 and for 3
+	twice := indexed(tmp(4, 16), wide, half, op(.And, tmp(3, 16), tmp(1, 16), k(1, 16)), op(.Or, tmp(4, 16), tmp(0, 16), tmp(3, 16)))
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), twice, nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+	// -4 <= i < 4, but 252 to 255 are at the end of the table.
+	signed := do_ops(op(.Add, tmp(0), reg(I), k(4)), op(.ULt, reg(C), tmp(0), k(8)))
+	expect_refusal(t, code(signed, branch(0x13), ret(), dispatch(I), nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+}
+
+// An index that goes around the whole space: less than half of it, from any address on, is still a table.
+@(test)
+tables_half_of_the_space :: proc(t: ^testing.T) {
+	table := make([]u8, 0x10000, context.temp_allocator)
+	slice.fill(table, 0x14)
+	for from in ([]u64{0x100, 0x4000, 0x7F00}) do for n in ([]u64{0x7FFF, 0x8000}) {
+		c: Case
+		in_range := do_ops(op(.Sub, tmp(0, 16), reg(W), k(from, 16)), op(.ULt, reg(C), tmp(0, 16), k(n, 16)))
+		case_init(&c, code(in_range, branch(0x13), ret(), do_ops(load(CODE, tmp(0), reg(W)), op(.ZExt, tmp(1, 16), tmp(0)), jump_to(tmp(1, 16))), ret()), table, base = 0)
+		defer case_destroy(&c)
+		r := find(t, &c, 0x13)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == (n == 0x7FFF ? .None : .Unlimited), "from %x, %x: %v", from, n, r)
+	}
+}
+
+// goto *table[index], with the index made by `ops` in a value of 16 bits
+@(private = "file")
+indexed :: proc(index: ir.Operand, ops: ..ir.Op) -> []ir.Op {
+	tail := []ir.Op{op(.Add, tmp(20, 16), index, k(TABLE, 16)), load(CODE, tmp(21), tmp(20, 16)), op(.ZExt, tmp(22, 16), tmp(21)), jump_to(tmp(22, 16))}
+	return slice.concatenate([][]ir.Op{ops, tail}, context.temp_allocator)
+}
+
+@(test)
+tables_masks_that_limit_nothing :: proc(t: ^testing.T) {
+	refused :: proc(t: ^testing.T, d: []ir.Op, loc := #caller_location) {
+		expect_refusal(t, code(nop(), d, ret()), slice.clone([]u8{0..<4096 = 0x12}, context.temp_allocator), 0x11, .Unlimited, loc = loc)
+	}
+	accepted :: proc(t: ^testing.T, d: []ir.Op, loc := #caller_location) {
+		expect_targets(t, code(nop(), d, ret()), slice.clone([]u8{0..<4096 = 0x12}, context.temp_allocator), 0x11, {0x12}, loc = loc)
+	}
+	wide := op(.ZExt, tmp(10, 16), tmp(9))
+	// (i << 1) ^ (i & 1): i also gets there without the mask.
+	refused(t, indexed(tmp(10, 16), op(.Shl, tmp(0), reg(I), k(1)), op(.And, tmp(1), reg(I), k(1)), op(.Xor, tmp(9), tmp(0), tmp(1)), wide))
+	// (i & 15) | (i >> 4 & 15) << 4: two masks that let everything through together, and with one bit less
+	halves :: proc(m: u64) -> []ir.Op {
+		return do_ops(op(.And, tmp(0), reg(I), k(15)), op(.Concat, tmp(1), tmp(4, 4), tmp(5, 4)), op(.And, tmp(2), tmp(1), k(m)), op(.Shl, tmp(3), tmp(2), k(4)), op(.Or, tmp(9), tmp(0), tmp(3)))
+	}
+	swapped := []ir.Op{op(.Extract, tmp(4, 4), reg(I), k(4)), op(.Extract, tmp(5, 4), reg(I), k(0))}
+	refused(t, indexed(tmp(10, 16), ..slice.concatenate([][]ir.Op{swapped, halves(15), {wide}}, context.temp_allocator)))
+	accepted(t, indexed(tmp(10, 16), ..slice.concatenate([][]ir.Op{swapped, halves(7), {wide}}, context.temp_allocator)))
+	// (i & 127) ^ (i with its halves swapped & 127): each clears a bit, but the other lets it through.
+	crossed := []ir.Op{op(.Concat, tmp(1), tmp(4, 4), tmp(5, 4)), op(.And, tmp(2), tmp(1), k(127)), op(.And, tmp(3), reg(I), k(127)), op(.Xor, tmp(9), tmp(2), tmp(3)), wide}
+	refused(t, indexed(tmp(10, 16), ..slice.concatenate([][]ir.Op{swapped, crossed}, context.temp_allocator)))
+	// The low byte of w twice, and only the upper one of them has a mask.
+	refused(t, indexed(tmp(10, 16), op(.Extract, tmp(0), reg(W), k(0)), op(.Concat, tmp(1, 16), tmp(0), tmp(0)), op(.And, tmp(2, 16), tmp(1, 16), k(0x7FFF, 16)), op(.Extract, tmp(9), tmp(2, 16), k(0)), wide))
+	// (i & 0x77) | (bit 7 of i), with a mask for each, is i & 0xF7. The same with + and ^.
+	for join in ([]ir.Op_Code{.Or, .Add, .Xor}) {
+		highest := []ir.Op{op(.LShr, tmp(0), reg(I), k(1)), op(.Concat, tmp(1), tmp(4, 4), tmp(5, 4)), op(.And, tmp(2), tmp(1), k(8)), op(.Shl, tmp(3), tmp(2), k(4)), op(.And, tmp(6), reg(I), k(0x77)), op(join, tmp(9), tmp(6), tmp(3)), wide}
+		refused(t, indexed(tmp(10, 16), ..slice.concatenate([][]ir.Op{swapped, highest}, context.temp_allocator)))
+	}
+	// i & 0x70 with a mask, and i >> 4 below it without.
+	refused(t, indexed(tmp(10, 16), op(.And, tmp(0), reg(I), k(0x70)), op(.LShr, tmp(1), reg(I), k(4)), op(.Or, tmp(9), tmp(0), tmp(1)), wide))
+	// i & 0x7F and 7 bits of i with its halves swapped, all of i in another order. A mask after that is one of a calculation.
+	refused(t, indexed(tmp(10, 16), ..slice.concatenate([][]ir.Op{swapped, crossed[:3], {op(.Xor, tmp(6), tmp(2), tmp(3)), op(.And, tmp(9), tmp(6), k(0xFE)), wide}}, context.temp_allocator)))
+	// The same after a mask of its own that only clears the lowest bit.
+	cleared := []ir.Op{op(.And, tmp(8), reg(I), k(0xFE)), op(.Extract, tmp(4, 4), tmp(8), k(4)), op(.Extract, tmp(5, 4), tmp(8), k(0)), crossed[0], crossed[1], op(.And, tmp(3), tmp(8), k(127)), crossed[3], wide}
+	refused(t, indexed(tmp(10, 16), ..cleared))
+	// (i >> 4) * 256 + (i & 7): the shift has no mask.
+	for shift in ([]ir.Op{op(.Extract, tmp(1), tmp(0, 16), k(4)), op(.LShr, tmp(1), reg(I), k(4))}) {
+		refused(t, indexed(tmp(10, 16), op(.ZExt, tmp(0, 16), reg(I)), shift, op(.And, tmp(2), reg(I), k(7)), op(.Concat, tmp(10, 16), tmp(2), tmp(1))))
+	}
+	// One mask for two unknowns.
+	accepted(t, indexed(tmp(10, 16), op(.Concat, tmp(0, 16), reg(I), reg(J)), op(.And, tmp(10, 16), tmp(0, 16), k(0x707, 16))))
+	// Masks over what cannot be 1 anyway. The first one clears the lowest bit, too.
+	refused(t, indexed(tmp(1, 16), op(.ZExt, tmp(0, 16), reg(I)), op(.And, tmp(1, 16), tmp(0, 16), k(0xFE, 16))))
+	refused(t, indexed(tmp(1, 16), op(.ZExt, tmp(0, 16), reg(I)), op(.And, tmp(1, 16), tmp(0, 16), k(0xFF, 16))))
+	refused(t, indexed(tmp(2, 16), op(.ZExt, tmp(0, 16), reg(I)), op(.Shl, tmp(1, 16), tmp(0, 16), k(1, 16)), op(.And, tmp(2, 16), tmp(1, 16), k(0x1FF, 16))))
+	accepted(t, indexed(tmp(2, 16), op(.ZExt, tmp(0, 16), reg(I)), op(.Shl, tmp(1, 16), tmp(0, 16), k(1, 16)), op(.And, tmp(2, 16), tmp(1, 16), k(0xFF, 16))))
+	refused(t, indexed(tmp(3, 16), op(.LShr, tmp(0), reg(I), k(1)), op(.And, tmp(1), tmp(0), k(0x7F)), op(.ZExt, tmp(3, 16), tmp(1))))
+	// This one clears the highest bit, but the next operation would lose it, too.
+	refused(t, indexed(tmp(3, 16), op(.And, tmp(0), reg(I), k(0x7F)), op(.Extract, tmp(1, 4), tmp(0), k(0)), op(.ZExt, tmp(3, 16), tmp(1, 4))))
+	// Bits that overlap have not only been moved, also if they are of another unknown that has a mask of its own.
+	shifted := op(.LShr, tmp(0), reg(I), k(1))
+	refused(t, indexed(tmp(10, 16), shifted, op(.Or, tmp(1), reg(I), tmp(0)), op(.And, tmp(9), tmp(1), k(0x3F)), wide))
+	low := op(.And, tmp(0), reg(J), k(3))
+	refused(t, indexed(tmp(10, 16), low, op(.Or, tmp(1), reg(I), tmp(0)), op(.And, tmp(9), tmp(1), k(7)), wide))
+	refused(t, indexed(tmp(10, 16), low, op(.Or, tmp(1), tmp(0), reg(I)), op(.And, tmp(9), tmp(1), k(7)), wide))
+	// i & j is no mask.
+	refused(t, indexed(tmp(10, 16), op(.And, tmp(0), reg(I), reg(J)), op(.Extract, tmp(1, 4), tmp(0), k(0)), op(.ZExt, tmp(10, 16), tmp(1, 4))))
+	// Where the bits are after a move: 0:i & 0x7FFE keeps the highest one of i, and what is left of i >> 4 has only 4.
+	refused(t, indexed(tmp(1, 16), op(.Concat, tmp(0, 16), reg(I), k(0)), op(.And, tmp(1, 16), tmp(0, 16), k(0x7FFE, 16))))
+	refused(t, indexed(tmp(10, 16), op(.ZExt, tmp(0, 16), reg(I)), op(.Extract, tmp(1), tmp(0, 16), k(4)), op(.And, tmp(9), tmp(1), k(15)), wide))
+	// A way on which everything gets lost needs no mask.
+	accepted(t, indexed(tmp(10, 16), op(.And, tmp(0), reg(I), k(7)), op(.LShr, tmp(1), reg(I), k(4)), op(.Shl, tmp(2), tmp(1), k(8)), op(.Or, tmp(9), tmp(0), tmp(2)), wide))
+	// One masked, one not, in both orders. Two masked.
+	for first in ([]arch.Reg_Id{I, J}) {
+		second := first == I ? J : I
+		refused(t, indexed(tmp(10, 16), op(.And, tmp(0), reg(first), k(7)), op(.Add, tmp(9), tmp(0), reg(second)), wide))
+		refused(t, indexed(tmp(10, 16), op(.And, tmp(0), reg(first), k(7)), op(.Add, tmp(9), reg(second), tmp(0)), wide))
+		refused(t, indexed(tmp(10, 16), op(.And, tmp(0), reg(first), k(7)), op(.Concat, tmp(10, 16), tmp(0), reg(second))))
+	}
+	accepted(t, indexed(tmp(10, 16), op(.And, tmp(0), reg(I), k(7)), op(.And, tmp(1), reg(J), k(7)), op(.Add, tmp(9), tmp(0), tmp(1)), wide))
+}
+
+// Two unknowns: what a condition says about the one must not count for the other.
+@(test)
+tables_unknowns_do_not_pay_for_each_other :: proc(t: ^testing.T) {
+	// All of the code space, so that no refusal is only for a load that leaves it.
+	table := make([]u8, 0x10000, context.temp_allocator)
+	slice.fill(table, 0x17)
+	refused :: proc(t: ^testing.T, program: [][]ir.Op, table: []u8, jump: u64, loc := #caller_location) {
+		c: Case
+		case_init(&c, program, table, base = 0)
+		defer case_destroy(&c)
+		r := find(t, &c, jump, loc = loc)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == .Unlimited, "%v", r, loc = loc)
+	}
+	SAME := table[:0xF000]
+	Index :: enum {
+		Sum,       // i + j
+		Sum_16,    // 16 * i + j
+		Low_I,     // j:i
+		Low_J,     // i:j
+	}
+	index_of :: proc(i: Index) -> []ir.Op {
+		switch i {
+		case .Sum:    return indexed(tmp(3, 16), op(.Add, tmp(0), reg(I), reg(J)), op(.ZExt, tmp(3, 16), tmp(0)))
+		case .Sum_16: return indexed(tmp(3, 16), op(.ZExt, tmp(0, 16), reg(I)), op(.Shl, tmp(1, 16), tmp(0, 16), k(4, 16)), op(.ZExt, tmp(2, 16), reg(J)), op(.Add, tmp(3, 16), tmp(1, 16), tmp(2, 16)))
+		case .Low_I:  return indexed(tmp(3, 16), op(.Concat, tmp(3, 16), reg(I), reg(J)))
+		case .Low_J:  return indexed(tmp(3, 16), op(.Concat, tmp(3, 16), reg(J), reg(I)))
+		}
+		return nil
+	}
+	Condition :: enum {
+		Differ,  // i != j
+		Sum,     // i + j < 4
+		Xor,     // (i ^ j) < 4
+		Less,    // i < j
+		Both,    // i < 4 && i != j, as one value
+	}
+	condition :: proc(c: Condition) -> []ir.Op {
+		switch c {
+		case .Differ: return do_ops(op(.Ne, reg(C), reg(I), reg(J)))
+		case .Sum:    return do_ops(op(.Add, tmp(0), reg(I), reg(J)), op(.ULt, reg(C), tmp(0), k(4)))
+		case .Xor:    return do_ops(op(.Xor, tmp(0), reg(I), reg(J)), op(.ULt, reg(C), tmp(0), k(4)))
+		case .Less:   return do_ops(op(.ULt, reg(C), reg(I), reg(J)))
+		case .Both:   return do_ops(op(.ULt, tmp(0, 1), reg(I), k(4)), op(.Ne, tmp(1, 1), reg(I), reg(J)), op(.And, reg(C), tmp(0, 1), tmp(1, 1)))
+		}
+		return nil
+	}
+	for c in Condition do for i in Index {
+		// i < 4 && i != j as one value looks at all of i:j, and says that it is below 1024.
+		if c == .Both && i == .Low_J do continue
+		refused(t, code(condition(c), branch(0x13), ret(), index_of(i), nop(), nop(), nop(), ret()), table, 0x13)
+		// The same after i < 4. Two of them can say that j is small, too, but each is about another part of it.
+		refused(t, code(below(I, 4), branch(0x13), ret(), condition(c), branch(0x16), ret(), index_of(i), ret()), table, 0x16)
+	}
+	// i:j is one number, and i < 4 says that it is below 1024, but it could as well be table[i][j] without a check of j.
+	refused(t, code(below(I, 4), branch(0x13), ret(), index_of(.Low_J), nop(), nop(), nop(), ret()), table, 0x13)
+	number := do_ops(op(.Concat, tmp(0, 16), reg(J), reg(I)), op(.ULt, reg(C), tmp(0, 16), k(1024, 16)))
+	expect_targets(t, code(number, branch(0x13), ret(), index_of(.Low_J), nop(), nop(), nop(), ret()), SAME, 0x13, {0x17})
+	refused(t, code(below(I, 4), branch(0x13), ret(), index_of(.Low_I), nop(), nop(), nop(), ret()), table, 0x13)
+	// A row of 8, with a mask for the one part and a check for the other: too much to argue about. With two masks it is fine.
+	row := indexed(tmp(4, 16), op(.And, tmp(0), reg(J), k(7)), op(.Shl, tmp(1), reg(I), k(3)), op(.Or, tmp(2), tmp(0), tmp(1)), op(.ZExt, tmp(4, 16), tmp(2)))
+	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), row, nop(), nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+	expect_targets(t, code(do_ops(op(.And, reg(I), reg(I), k(3))), nop(), nop(), row, nop(), nop(), nop(), ret()), SAME, 0x13, {0x17})
+	expect_refusal(t, code(below(J, 4), branch(0x13), ret(), row, nop(), nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+	// Also with a check of the whole index.
+	whole := do_ops(op(.And, tmp(0), reg(J), k(7)), op(.Shl, tmp(1), reg(I), k(3)), op(.Or, tmp(2), tmp(0), tmp(1)), op(.ULt, reg(C), tmp(2), k(32)))
+	expect_refusal(t, code(whole, branch(0x13), ret(), row, nop(), nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+	// (i < 4 && j < 4) as one value is not about i alone, and i < 8 not about i >> 1 alone.
+	sum := do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), k(TABLE, 16)), load(CODE, tmp(2), tmp(1, 16)), op(.ZExt, tmp(3, 16), reg(J)), op(.Add, tmp(4, 16), tmp(3, 16), k(TABLE, 16)),
+		load(CODE, tmp(5), tmp(4, 16)), op(.And, tmp(6), tmp(2), tmp(5)), op(.ZExt, tmp(7, 16), tmp(6)), jump_to(tmp(7, 16)))
+	as_one := do_ops(op(.ULt, tmp(0, 1), reg(I), k(4)), op(.ULt, tmp(1, 1), reg(J), k(4)), op(.And, reg(C), tmp(0, 1), tmp(1, 1)))
+	expect_refusal(t, code(as_one, branch(0x13), ret(), sum, nop(), nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+	expect_targets(t, code(below(I, 4), branch(0x13), ret(), below(J, 4), branch(0x16), ret(), sum, ret()), SAME, 0x16, {0x17})
+	expect_refusal(t, code(below(I, 8), branch(0x13), ret(), do_ops(op(.LShr, reg(J), reg(I), k(1))), dispatch(J), nop(), nop(), ret()), SAME, 0x14, .Unlimited)
+	// x >= 100 && x <= 200, a range from two conditions
+	expect_targets(t, code(do_ops(op(.ULe, reg(C), k(100), reg(I))), branch(0x13), ret(), do_ops(op(.ULe, reg(C), reg(I), k(200))), branch(0x16), ret(), dispatch(I), ret()), SAME, 0x16, {0x17})
+	// Few values, but over the whole range.
+	expect_refusal(t, code(do_ops(op(.And, tmp(0), reg(I), k(0x81)), op(.Eq, reg(C), tmp(0), k(0x80))), branch(0x13), ret(), do_ops(op(.Xor, reg(I), reg(I), k(0x40)), op(.Mul, reg(I), reg(I), k(3))), dispatch(I), nop(), nop(), ret()), SAME, 0x14, .Unlimited)
+	// The index is also added to what the table gave.
+	twice := do_ops(op(.And, tmp(0), reg(I), k(3)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(TABLE, 16)), load(CODE, tmp(3), tmp(2, 16)), op(.Add, tmp(4), tmp(3), reg(J)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
+	expect_refusal(t, code(twice), SAME, 0x10, .Unlimited, filler = 300)
+	expect_refusal(t, code(below(J, 4), branch(0x13), ret(), twice), SAME, 0x13, .Unlimited, filler = 300)
+	// -3 <= i < 4 around address 0: the range goes over the end of the code space.
+	around: Case
+	signed := do_ops(op(.SExt, tmp(0, 16), reg(I)), load(CODE, tmp(1), tmp(0, 16)), op(.ZExt, tmp(2, 16), tmp(1)), jump_to(tmp(2, 16)))
+	case_init(&around, code(do_ops(op(.Add, tmp(0), reg(I), k(3)), op(.ULt, reg(C), tmp(0), k(7))), branch(0x13), ret(), signed, nop(), nop(), nop(), ret()), table, base = 0)
+	defer case_destroy(&around)
+	circular := find(t, &around, 0x13)
+	defer tables.result_destroy(&circular)
+	testing.expectf(t, slice.equal(circular.targets, []u64{0x17}), "%v", circular)
+	// A table of offsets into a second one.
+	c: Case
+	chain := indexed(tmp(4, 16), op(.And, tmp(0), reg(I), k(3)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(TABLE + 8, 16)), load(CODE, tmp(3), tmp(2, 16)), op(.ZExt, tmp(4, 16), tmp(3)))
+	case_init(&c, code(chain, ret(), ret()), {0x11, 0, 0, 0, 0, 0x12, 0, 0, 0, 5, 5, 0})
+	defer case_destroy(&c)
+	r := find(t, &c, 0x10)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, slice.equal(r.targets, []u64{0x11, 0x12}), "%v", r)
+}
+
+@(test)
+tables_bytes_that_were_read :: proc(t: ^testing.T) {
+	// The value that is loaded is also looked at by a condition.
+	for shared in ([]bool{false, true}) {
+		c: Case
+		looks := do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), k(0x17, 16)), load(CODE, reg(J), tmp(1, 16)), op(.Ne, reg(C), shared ? reg(J) : reg(I), k(0xEE)))
+		case_init(&c, code(below(I, 4), branch(0x13), ret(), looks, branch(0x16), ret(), do_ops(op(.ZExt, tmp(3, 16), reg(J)), jump_to(tmp(3, 16))), nop(), nop(), nop(), nop(), ret()), {0x18, 0x18, 0x18, 0x18}, base = 0x17)
+		defer case_destroy(&c)
+		r := find(t, &c, 0x16)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == .Reads_Code, "shared %v: %v", shared, r)
+	}
+	// What only a refused combination reads does not count: the one with 0x14 at 0x14.
+	c: Case
+	looks := do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), k(0x14, 16)), load(CODE, reg(J), tmp(1, 16)), op(.Ne, reg(C), reg(J), k(0x14)))
+	case_init(&c, code(below(I, 4), branch(0x13), ret(), looks, branch(0x1A), ret(), nop(), nop(), nop(), nop(), do_ops(op(.ZExt, tmp(3, 16), reg(J)), jump_to(tmp(3, 16))), ret()), {0x14, 0x14, 0x14, 0x1B}, base = 0x14)
+	defer case_destroy(&c)
+	r := find(t, &c, 0x1A)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, slice.equal(r.targets, []u64{0x1B}), "%v", r)
+
+	// Only the second byte of the instruction at the target.
+	for wide in ([]u64{0, 0x14}) {
+		second: Case
+		case_init(&second, code(below(I, 1), branch(0x13), ret(), dispatch(I, 0x15), nop(), nop(), ret()), {0x14}, base = 0x15)
+		second.wide = wide
+		defer case_destroy(&second)
+		got := find(t, &second, 0x13)
+		defer tables.result_destroy(&got)
+		testing.expect_value(t, got.refusal, wide == 0 ? tables.Refusal.None : .Reads_Code)
+	}
+}
+
+@(test)
+tables_other_unknown_ways :: proc(t: ^testing.T) {
+	note :: proc(r: ^tables.Result, c: ^Case) -> string {
+		sb := strings.builder_make(context.temp_allocator)
+		tables.write_note(&sb, r, &c.arch)
+		return strings.to_string(sb)
+	}
+	bit := do_ops(op(.Extract, reg(C), reg(Q), k(0)))
+	// Before the check it can go to an unknown address, or to one without code.
+	for way in ([]([]ir.Op){do_ops(jump_to(reg(W))), nil}) {
+		c: Case
+		case_init(&c, code(bit, branch(0x18), below(I, 4), branch(0x15), ret(), dispatch(I), ret(), ret(), way), {0x16, 0x16, 0x17, 0x17})
+		defer case_destroy(&c)
+		r := find(t, &c, 0x15)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, slice.equal(r.targets, []u64{0x16, 0x17}) && r.unknown_ways && r.source == .Calling_Convention, "%v", r)
+		testing.expect_value(t, note(&r, &c), "jump table, assumes its index is limited to its length, no way back from unknown code")
+	}
+	// Behind a case, which is no exit of the switch even if it is its only one.
+	for cases in ([][]u8{{0x14, 0x15}, {0x14, 0x14}}) {
+		both := []u64{u64(cases[0]), u64(cases[1])}
+		c: Case
+		case_init(&c, code(below(I, 2), branch(0x13), ret(), dispatch(I), do_ops(jump_to(reg(W))), ret()), cases)
+		defer case_destroy(&c)
+		_, err := facts.add(&c.fs, facts.make_key(.Jump_Targets, facts.code(0x13)), facts.Targets{addrs = both[:cases[0] == cases[1] ? 1 : 2], complete = true}, .Proven)
+		testing.expect_value(t, err, facts.Error.None)
+		r := find_once(t, &c, 0x13)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == .None && r.unknown_ways && r.source == .Calling_Convention, "%v", r)
+	}
+	// After the registers. A weaker source stays.
+	c: Case
+	case_init(&c, code(bit, branch(0x18), below(I, 4), branch(0x15), ret(), assuming()[3], nop(), ret(), do_ops(jump_to(reg(W)))), {0x16, 0x16, 0x17, 0x17})
+	defer case_destroy(&c)
+	facts.add(&c.fs, facts.make_key(.Location_Value, facts.global(facts.register_loc(E))), facts.Const_Value{0}, .Heuristic)
+	r := find(t, &c, 0x15)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.unknown_ways && r.source == .Heuristic, "%v", r)
+	testing.expect_value(t, note(&r, &c), "jump table, assumes its index is limited to its length, n = 0, e = 0, no way back from unknown code")
+
+	// The jump itself, with a list that is not complete, is no other way.
+	own: Case
+	case_init(&own, simple(), FOUR)
+	defer case_destroy(&own)
+	facts.add(&own.fs, facts.make_key(.Jump_Targets, facts.code(0x13)), facts.Targets{addrs = {0x14}, complete = false}, .User)
+	open := find_once(t, &own, 0x13)
+	defer tables.result_destroy(&open)
+	testing.expectf(t, slice.equal(open.targets, []u64{0x14, 0x15, 0x16}) && !open.unknown_ways && open.source == .Calling_Convention, "%v", open)
+}
+
+// A condition that makes the search too large, by its bits or by its length, is not left out: there is no answer.
+@(test)
+tables_large_conditions :: proc(t: ^testing.T) {
+	to := do_ops(op(.Extract, tmp(0, 3), reg(Q), k(0)), op(.Extract, tmp(1), reg(Q), k(0)), op(.And, tmp(2), tmp(1), k(7)), op(.ZExt, tmp(3, 16), tmp(2)), op(.Add, tmp(4, 16), tmp(3, 16), k(0x20, 16)), jump_to(tmp(4, 16)))
+	// Not 3 in the low bits, about n bits, with `more` operations that change nothing.
+	not_3 :: proc(n: u8, more: int) -> []ir.Op {
+		list := make([dynamic]ir.Op, context.temp_allocator)
+		append(&list, op(.Extract, tmp(0, n), reg(Q), k(0)), op(.Eq, tmp(1, 1), tmp(0, n), k(3, n)), op(.Extract, tmp(2, 3), tmp(0, n), k(0)), op(.Ne, tmp(3, 1), tmp(2, 3), k(3, 3)))
+		append(&list, op(.Not, tmp(4, 1), tmp(1, 1)), op(.And, reg(C), tmp(3, 1), tmp(4, 1)))
+		for _ in 0 ..< more do append(&list, op(.Xor, reg(C), reg(C), k(1, 1)))
+		return list[:]
+	}
+	program :: proc(condition, to: []ir.Op) -> [][]ir.Op {
+		list := slice.clone(code(condition, branch(0x13), ret(), to), context.temp_allocator)
+		return list
+	}
+	without_3 := []u64{0x20, 0x21, 0x22, 0x24, 0x25, 0x26, 0x27}
+	expect_targets(t, program(not_3(16, 0), to), {}, 0x13, without_3, filler = 40)
+	expect_refusal(t, program(not_3(17, 0), to), {}, 0x13, .Too_Many_Unknowns, filler = 40)
+	expect_targets(t, program(not_3(16, 10), to), {}, 0x13, without_3, filler = 40)
+	expect_refusal(t, program(not_3(16, 70), to), {}, 0x13, .Too_Long, filler = 40)
+	// Unless another one refuses most combinations. That nearest to the jump is asked first.
+	first := do_ops(op(.Extract, tmp(0, 16), reg(Q), k(0)), op(.ULt, reg(C), tmp(0, 16), k(20, 16)))
+	expect_targets(t, code(not_3(16, 70), branch(0x13), ret(), first, branch(0x16), ret(), to), {}, 0x16, without_3, filler = 40)
+}
+
+// k = i, then `checks` times `i -= 1; if (i < 0) return`, which never is, and then a switch over k & 3 or, if `other`, j & 3. Every
+// condition is computed from all sums before it. `n`: n is added to that.
+@(private = "file")
+many_checks :: proc(checks: int, other: bool, n := false) -> (program: [][]ir.Op, jump: u64) {
+	list := make([dynamic][]ir.Op, context.temp_allocator)
+	append(&list, do_ops(op(.Copy, reg(K), reg(I))))
+	jump = START + u64(2 * checks + 1)
+	check := do_ops(op(.Sub, reg(I), reg(I), k(1)), op(.ULt, reg(C), reg(I), k(0)))
+	out := branch(jump + 1)
+	for _ in 0 ..< checks do append(&list, check, out)
+	append(&list, do_ops(op(.And, tmp(0), reg(other ? J : K), k(3)), op(.Add, tmp(3), tmp(0), n ? reg(N) : k(0)), op(.ZExt, tmp(1, 16), tmp(3)), op(.Add, tmp(2, 16), tmp(1, 16), k(jump + 1, 16)), jump_to(tmp(2, 16))))
+	return list[:], jump
+}
+
+@(test)
+tables_walk_has_an_end :: proc(t: ^testing.T) {
+	refusal_of :: proc(t: ^testing.T, checks: int, other: bool) -> tables.Refusal {
+		c: Case
+		program, jump := many_checks(checks, other)
+		case_init(&c, program, {}, filler = 5)
+		defer case_destroy(&c)
+		r := find_once(t, &c, jump)
+		defer tables.result_destroy(&r)
+		return r.refusal
+	}
+	// The conditions have to be walked again and again. Nothing is answered without them.
+	testing.expect_value(t, refusal_of(t, WALK_CHECKS, false), tables.Refusal.None)
+	testing.expect_value(t, refusal_of(t, WALK_CHECKS + 1, false), tables.Refusal.Too_Long)
+	// What has nothing to do with the target is walked only once.
+	testing.expect_value(t, refusal_of(t, 5000, true), tables.Refusal.None)
+}
+@(private = "file")
+WALK_CHECKS :: 711
+
+// Random calculations over two registers of 5 bits, in one instruction. The flat IR runs them from every state, and
+// the list must be exactly that, so no bit that matters may be left out. What limits the table is not asked.
+@(test)
+tables_random_calculations :: proc(t: ^testing.T) {
+	found := 0
+	for seed in u64(1) ..= 3000 {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		pool := make([dynamic]ir.Operand, context.temp_allocator)
+		sums := make([dynamic]ir.Operand, context.temp_allocator)
+		append(&pool, reg(U), reg(V), reg(U), reg(V))
+		// One of the pool with as many bits, or a constant.
+		same :: proc(pool: []ir.Operand, bits: u8) -> ir.Operand {
+			if rand.int_max(3) > 0 do for _ in 0 ..< 20 {
+				if o := rand.choice(pool); o.bits == bits do return o
+			}
+			return k(rand.uint64(), bits)
+		}
+		next := u16(0)
+		for len(ops) < 9 {
+			a := rand.choice(pool[:])
+			d := tmp(next, a.bits)
+			o: ir.Op
+			switch rand.int_max(16) {
+			case 0 ..= 2:
+				b := rand.int_max(4) == 0 ? a : same(pool[:], a.bits)
+				o = op(rand.int_max(2) == 0 ? .Add : .Sub, d, a, b, rand.int_max(2) == 0 ? ir.Operand{} : same(pool[:], 1))
+			case 3: o = op(rand.choice([]ir.Op_Code{.Or, .Xor, .Mul}), d, a, same(pool[:], a.bits))
+			case 4: o = op(.And, d, a, k(rand.uint64(), a.bits))
+			case 5: o = op(rand.choice([]ir.Op_Code{.Not, .Neg}), d, a)
+			case 6, 7:
+				by := rand.int_max(8) == 0 ? rand.choice(pool[:]) : k(u64(rand.int_max(int(a.bits) + 1)))
+				o = op(rand.choice([]ir.Op_Code{.Shl, .LShr, .AShr}), d, a, by)
+			case 8:
+				if a.bits >= 64 do continue
+				d.bits += 1 + u8(rand.int_max(int(min(64 - a.bits, 16))))
+				o = op(rand.int_max(2) == 0 ? .SExt : .ZExt, d, a)
+			case 9, 10:
+				d.bits = 1 + u8(rand.int_max(int(a.bits)))
+				o = op(.Extract, d, a, k(u64(rand.int_max(int(a.bits - d.bits) + 1))))
+			case 11, 12:
+				b := rand.choice(pool[:])
+				if a.bits + b.bits > 64 do continue
+				d.bits += b.bits
+				o = op(.Concat, d, a, b)
+			case 13:
+				d.bits = 1
+				o = op(rand.choice([]ir.Op_Code{.Eq, .Ne, .ULt, .ULe, .SLt, .SLe}), d, a, same(pool[:], a.bits))
+			case 14, 15:
+				if len(sums) == 0 do continue
+				sum := rand.choice(sums[:])
+				d.bits = 1
+				if rand.int_max(3) == 0 && sum.bits >= 2 do o = op(.Overflow, d, sum)
+				else do o = op(.Carry, d, sum, k(u64(1 + rand.int_max(int(sum.bits)))))
+			}
+			append(&ops, o)
+			append(&pool, d, d)
+			if o.code == .Add || o.code == .Sub do append(&sums, d)
+			next += 1
+		}
+		last := ops[len(ops) - 1].dst
+		low := tmp(next, min(last.bits, 7))
+		append(&ops, op(.Extract, low, last, k(u64(rand.int_max(int(last.bits - low.bits) + 1)))), op(.ZExt, tmp(next + 1, 16), low),
+			op(.Add, tmp(next + 2, 16), tmp(next + 1, 16), k(START + 1, 16)), jump_to(tmp(next + 2, 16)))
+
+		c: Case
+		case_init(&c, code(ops[:]), {}, filler = 200)
+		defer case_destroy(&c)
+		at, lifted := blocks.get(&c.s, START)
+		if !testing.expectf(t, lifted, "seed %d: %s", seed, blocks.instr(&c.s, at).text) do return
+		r := find_once(t, &c, START, any_size = true)
+		defer tables.result_destroy(&r)
+		if r.refusal != .None {
+			testing.expectf(t, r.refusal == .Not_A_Table, "seed %d: %v", seed, r.refusal)
+			continue
+		}
+		found += 1
+		m: ir.Machine
+		ir.machine_init(&m, &c.arch)
+		defer ir.machine_destroy(&m)
+		seen: [0x100]bool
+		for v in u64(0) ..< 1 << 10 {
+			ir.write_reg(&m, U, v & 31)
+			ir.write_reg(&m, V, v >> 5)
+			to, _ := ir.execute(&m, blocks.instr_ops(&c.s, at), START + 1)
+			seen[to] = true
+		}
+		real := make([dynamic]u64, context.temp_allocator)
+		for s, to in seen do if s do append(&real, u64(to))
+		testing.expectf(t, slice.equal(real[:], r.targets), "seed %d: goes to %x, found %x", seed, real, r.targets)
+	}
+	log.infof("%d of 3000 random calculations have a list", found)
+	testing.expect(t, found > 1500)
+}
+
+// A condition on what a table holds does not say where it ends: the bytes behind it can pass or fail it as well.
+@(test)
+tables_checks_of_what_was_loaded :: proc(t: ^testing.T) {
+	loaded := do_ops(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), k(TABLE, 16)), load(CODE, reg(J), tmp(1, 16)))
+	to := do_ops(op(.ZExt, tmp(3, 16), reg(J)), jump_to(tmp(3, 16)))
+	not_0 := do_ops(op(.Ne, reg(C), reg(J), k(0)))
+	small := do_ops(op(.ULt, reg(C), reg(J), k(0x20)))
+	tail := [][]ir.Op{nop(), nop(), nop(), nop(), nop(), nop(), ret()}
+	program :: proc(list: ..[][]ir.Op) -> [][]ir.Op { return slice.concatenate(list, context.temp_allocator) }
+	table: [256]u8
+	for &v, i in table[:100] do v = i < 4 ? 0x1A : 0x1B + u8(i % 3)
+	expect_refusal(t, program(code(loaded, not_0, branch(0x14), ret(), to), tail), table[:], 0x14, .Unlimited, filler = 0x20)
+	// The same after a check of i that does not limit it, and with a real one, on either side.
+	expect_refusal(t, program(code(do_ops(op(.Ne, reg(C), reg(I), k(0))), branch(0x13), ret(), loaded, not_0, branch(0x17), ret(), to), tail), table[:], 0x17, .Unlimited, filler = 0x20)
+	expect_targets(t, program(code(below(I, 6), branch(0x13), ret(), loaded, not_0, branch(0x17), ret(), to), tail), table[:], 0x17, {0x1A, 0x1C, 0x1D}, filler = 0x20)
+	expect_targets(t, program(code(loaded, not_0, branch(0x14), ret(), below(I, 6), branch(0x17), ret(), to), tail), table[:], 0x17, {0x1A, 0x1C, 0x1D}, filler = 0x20)
+	slice.fill(table[100:], 0xFF)
+	expect_refusal(t, program(code(loaded, small, branch(0x14), ret(), to), tail), table[:], 0x14, .Unlimited, filler = 0x20)
+	// It still takes targets away.
+	table[2] = 0xFF
+	table[3] = 0x1C
+	expect_targets(t, program(code(below(I, 4), branch(0x13), ret(), loaded, small, branch(0x17), ret(), to), tail), table[:], 0x17, {0x1A, 0x1C}, filler = 0x20)
+	// Two of them look at the same load, and the first one must see that of its own combination.
+	table[1] = 0
+	table[2] = 0x1B
+	expect_targets(t, program(code(below(I, 4), branch(0x13), ret(), loaded, not_0, branch(0x17), ret(), small, branch(0x1A), ret(), to), tail), table[:], 0x1A, {0x1A, 0x1B, 0x1C}, filler = 0x20)
+	// A limit that is loaded from a constant address is one.
+	table[200] = 4
+	bound := do_ops(load(CODE, tmp(0), k(TABLE + 200, 16)), op(.ULt, reg(C), reg(I), tmp(0)))
+	expect_targets(t, program(code(bound, branch(0x13), ret(), loaded, not_0, branch(0x17), ret(), to), tail), table[:], 0x17, {0x1A, 0x1B, 0x1C}, filler = 0x20)
+}
+
+// if (j < 4) goto *table[j << shift | i], without a check of i
+@(test)
+tables_rows_with_gaps :: proc(t: ^testing.T) {
+	for shift in u64(8) ..= 10 {
+		table := make([]u8, 0x2000, context.temp_allocator)
+		slice.fill(table, 0x17)
+		for row in 0 ..< u64(4) do slice.fill(table[row << shift:][:4], 0x14)
+		index := indexed(tmp(3, 16), op(.ZExt, tmp(0, 16), reg(J)), op(.Shl, tmp(1, 16), tmp(0, 16), k(shift, 16)), op(.ZExt, tmp(2, 16), reg(I)), op(.Add, tmp(3, 16), tmp(1, 16), tmp(2, 16)))
+		program := code(below(J, 4), branch(0x13), ret(), index, nop(), nop(), nop(), ret())
+		expect_refusal(t, program, table, 0x13, .Unlimited)
+	}
+}
+
+@(test)
+tables_masked_and_doubled :: proc(t: ^testing.T) {
+	table := make([]u8, 0x400, context.temp_allocator)
+	slice.fill(table, 0x11)
+	accepted := []u8{0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12}
+	// andi r24, 0x7F; lsl r24; rol r25: only the carry asks for the bit that the mask clears.
+	word := indexed(tmp(4, 16), op(.And, tmp(0), reg(I), k(0x7F)), op(.Add, tmp(1), tmp(0), tmp(0)), op(.Carry, tmp(2, 1), tmp(1), k(8)), op(.ZExt, tmp(3), tmp(2, 1)), op(.Concat, tmp(4, 16), tmp(1), tmp(3)))
+	expect_targets(t, code(word, ret()), table, 0x10, {0x11})
+	// (i & 3) + (the carry of i + i out of bit 0) * 4: the carry takes bit 0 around the mask.
+	around := indexed(tmp(5, 16), op(.And, tmp(0), reg(I), k(3)), op(.Add, tmp(1), reg(I), reg(I)), op(.Carry, tmp(2, 1), tmp(1), k(1)), op(.ZExt, tmp(3), tmp(2, 1)), op(.Shl, tmp(4), tmp(3), k(2)), op(.Or, tmp(6), tmp(4), tmp(0)), op(.ZExt, tmp(5, 16), tmp(6)))
+	expect_refusal(t, code(around, nop(), ret()), accepted, 0x10, .Unlimited)
+}
+
+@(test)
+tables_limits_of_the_work :: proc(t: ^testing.T) {
+	// The jump itself is one of MAX_SINKS, the others are tables that are added up.
+	for n in ([]int{tables.MAX_SINKS - 1, tables.MAX_SINKS}) {
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		append(&ops, op(.And, tmp(0), reg(I), k(3)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Copy, reg(J), k(0x11)))
+		for x in 0 ..< u16(n) do append(&ops, op(.Add, tmp(2 * x + 4, 16), tmp(1, 16), k(TABLE + u64(4 * x), 16)), load(CODE, tmp(2 * x + 5), tmp(2 * x + 4, 16)), op(.Add, reg(J), reg(J), tmp(2 * x + 5)))
+		append(&ops, op(.ZExt, tmp(2, 16), reg(J)), jump_to(tmp(2, 16)))
+		table: [64]u8
+		if n < tables.MAX_SINKS do expect_targets(t, code(ops[:], ret()), table[:], 0x10, {0x11})
+		else do expect_refusal(t, code(ops[:], ret()), table[:], 0x10, .Too_Long)
+	}
+
+	// Both attempts share the budgets. The first one fails for n, at the end. Alone, each would be short enough.
+	for checks in ([]int{WALK_CHECKS * 6 / 10, WALK_CHECKS * 8 / 10}) {
+		program, jump := many_checks(checks, false, n = true)
+		c: Case
+		case_init(&c, program, {}, filler = 5)
+		defer case_destroy(&c)
+		r := find_once(t, &c, jump)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == (checks < WALK_CHECKS * 7 / 10 ? .None : .Too_Long), "%d checks: %v", checks, r.refusal)
+	}
+	// 2^16 combinations, 2^15 with n = 0. MAX_WORK is 64 operations for each of the first.
+	for more in ([]int{14, 44}) {
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		append(&ops, op(.And, reg(W), reg(W), k(0x7FFF, 16)))
+		for _ in 0 ..< more do append(&ops, op(.Add, reg(W), reg(W), k(0, 16)))
+		append(&ops, op(.LShr, tmp(7, 16), reg(W), k(8)), op(.And, tmp(8, 16), reg(W), k(0xFF, 16)), op(.Xor, tmp(1, 16), tmp(7, 16), tmp(8, 16)), op(.And, tmp(2), reg(N), k(1)), op(.ZExt, tmp(3, 16), tmp(2)), op(.Mul, tmp(4, 16), tmp(3, 16), k(0x8000, 16)))
+		append(&ops, op(.Add, tmp(5, 16), tmp(1, 16), tmp(4, 16)), op(.Add, tmp(6, 16), tmp(5, 16), k(0x11, 16)), jump_to(tmp(6, 16)))
+		c: Case
+		case_init(&c, code(ops[:]), {}, filler = 0x100)
+		defer case_destroy(&c)
+		r := find_once(t, &c, 0x10)
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal == (more == 14 ? .None : .Too_Long), "%d more operations: %v", more, r.refusal)
+	}
+
+	// 2^15 combinations: 128 operations for each. Without noting what its 7 loads read, it would be 124 with 96 more.
+	for more in ([]int{80, 96}) {
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		append(&ops, op(.And, reg(W), reg(W), k(0x7FFF, 16)), op(.Copy, reg(J), k(0)))
+		for _ in 0 ..< more do append(&ops, op(.Add, reg(W), reg(W), k(0, 16)))
+		append(&ops, op(.LShr, tmp(0, 16), reg(W), k(8)), op(.And, tmp(1, 16), reg(W), k(0xFF, 16)), op(.Xor, tmp(2, 16), tmp(0, 16), tmp(1, 16)))
+		for x in 0 ..< u16(7) do append(&ops, op(.Add, tmp(2 * x + 5, 16), tmp(2, 16), k(TABLE + u64(x), 16)), load(CODE, tmp(2 * x + 6), tmp(2 * x + 5, 16)), op(.Or, reg(J), reg(J), tmp(2 * x + 6)))
+		append(&ops, op(.ZExt, tmp(3, 16), reg(J)), op(.Add, tmp(4, 16), tmp(3, 16), k(0x11, 16)), jump_to(tmp(4, 16)))
+		table := make([]u8, 0x200, context.temp_allocator)
+		if more == 80 do expect_targets(t, code(ops[:], ret()), table, 0x10, {0x11})
+		else do expect_refusal(t, code(ops[:], ret()), table, 0x10, .Too_Long)
+	}
+
+	// Loads from constant addresses are done and noted once. Otherwise these take 7 s.
+	many := make([dynamic]ir.Op, context.temp_allocator)
+	append(&many, op(.Copy, reg(J), k(0)))
+	for x in 0 ..< 4000 do append(&many, load(CODE, reg(K), k(TABLE + u64(x), 16)), op(.Or, reg(J), reg(J), reg(K)))
+	append(&many, op(.And, tmp(0, 16), reg(W), k(0x7FFF, 16)), op(.LShr, tmp(5, 16), tmp(0, 16), k(8)), op(.And, tmp(6, 16), tmp(0, 16), k(0xFF, 16)), op(.Xor, tmp(1, 16), tmp(5, 16), tmp(6, 16)), op(.ZExt, tmp(2, 16), reg(J)), op(.Add, tmp(3, 16), tmp(1, 16), tmp(2, 16)), op(.Add, tmp(4, 16), tmp(3, 16), k(0x11, 16)), jump_to(tmp(4, 16)))
+	c: Case
+	case_init(&c, code(many[:]), make([]u8, 4000, context.temp_allocator), filler = 0x100)
+	defer case_destroy(&c)
+	start := time.tick_now()
+	r := find_once(t, &c, 0x10)
+	defer tables.result_destroy(&r)
+	took := time.duration_seconds(time.tick_since(start))
+	log.infof("4000 constant loads and 2^15 combinations: %v, %.2f s", r.refusal, took)
+	testing.expectf(t, r.refusal == .None && took < 3, "%v, %.2f s", r.refusal, took)
+	// One of them is noted at all: it reads the byte that is the target.
+	expect_refusal(t, code(do_ops(load(CODE, tmp(0), k(TABLE, 16)), op(.And, tmp(1), reg(I), k(3)), op(.ZExt, tmp(2, 16), tmp(1)), op(.ZExt, tmp(3, 16), tmp(0)), op(.Add, tmp(4, 16), tmp(2, 16), tmp(3, 16)), op(.Add, tmp(5, 16), tmp(4, 16), k(TABLE - 2, 16)), jump_to(tmp(5, 16)))), {0}, 0x10, .Reads_Code, filler = TABLE)
+}
+
+// --- tables of a known length ---------------------------------------------------------------------
+
+// What a check looks at.
+@(private = "file")
+On :: enum {
+	Raw, // the register of a part
+	Part,
+	Index,
+	Loaded,
+	Other, // a register that has nothing to do with it
+}
+@(private = "file")
+Check :: struct {
+	on:      On,
+	part:    int,
+	code:    ir.Op_Code, // .ULt, .ULe (n <= x), .Ne or .SLe (0 <= x)
+	n:       u64,
+	invert:  bool, // the branch goes away from the jump
+	skipped: bool, // both ways go on
+}
+// One digit of an index: ((x - minus) & mask) >> shift, of 5 or 8 bits
+@(private = "file")
+Digit :: struct {
+	reg:   arch.Reg_Id,
+	bits:  u8,
+	minus: u64,
+	mask:  u64,
+	shift: u64,
+}
+// goto *table[digit 0 + stride * digit 1], after the checks. It is run here in plain Odin, so what it does is known without the IR.
+@(private = "file")
+Table_Program :: struct {
+	digits: []Digit,
+	stride: u64,
+	size:   u64, // of an entry
+	checks: []Check,
+}
+
+@(private = "file")
+digit_of :: proc(d: Digit, x: u64) -> u64 { return ((x - d.minus) & d.mask & ir.mask(d.bits)) >> d.shift }
+@(private = "file")
+highest :: proc(d: Digit) -> (r: u64) {
+	for x in u64(0) ..= ir.mask(d.bits) do r = max(r, digit_of(d, x))
+	return
+}
+@(private = "file")
+index_from :: proc(p: ^Table_Program, x: [2]u64) -> (index: u64) {
+	for d, i in p.digits do index += digit_of(d, x[i]) * (i == 0 ? 1 : p.stride)
+	return
+}
+@(private = "file")
+passes :: proc(p: ^Table_Program, c: Check, x: [2]u64, loaded: u64) -> bool {
+	v, sign: u64
+	switch c.on {
+	case .Raw:    v, sign = x[c.part], 1 << (p.digits[c.part].bits - 1)
+	case .Part:   v, sign = digit_of(p.digits[c.part], x[c.part]), 1 << (p.digits[c.part].bits - 1)
+	case .Index:  v = index_from(p, x)
+	case .Loaded: v = loaded
+	case .Other:  return true
+	}
+	if c.skipped do return true
+	#partial switch c.code {
+	case .ULt: return v < c.n
+	case .ULe: return c.n <= v
+	case .SLe: return v < sign
+	}
+	return v != c.n
+}
+
+// Whether something in the program says where the table ends.
+@(private = "file")
+has_a_limit :: proc(p: ^Table_Program) -> bool {
+	limited: [2]bool
+	all := u64(0)
+	for d, i in p.digits {
+		all += highest(d) * (i == 0 ? 1 : p.stride)
+		top := u64(1) << (d.bits - 1)
+		if d.mask & top == 0 do limited[i] = true
+	}
+	for c in p.checks {
+		if c.skipped || (c.code != .ULt && c.code != .SLe) do continue
+		#partial switch c.on {
+		case .Raw:   limited[c.part] = true
+		case .Part:  if c.code == .SLe ? highest(p.digits[c.part]) >> (p.digits[c.part].bits - 1) != 0 : c.n <= highest(p.digits[c.part]) do limited[c.part] = true
+		case .Index: if c.n <= all do return true
+		}
+	}
+	if len(p.digits) == 1 do return limited[0]
+	return limited[0] && limited[1]
+}
+
+@(private = "file")
+random_table_program :: proc() -> (p: Table_Program) {
+	one_in :: proc(n: int) -> bool { return rand.int_max(n) == 0 }
+	two := !one_in(3)
+	p.digits = make([]Digit, two ? 2 : 1, context.temp_allocator)
+	checks := make([dynamic]Check, context.temp_allocator)
+	p.size = one_in(3) ? 2 : 1
+	for &d, i in p.digits {
+		d = {reg = i == 0 ? U : V, bits = 5, mask = 31}
+		if !two && one_in(2) do d = {reg = I, bits = 8, mask = 255}
+		half := u64(1) << (d.bits - 1)
+		if one_in(4) do d.minus = 1 + u64(rand.int_max(5))
+		if one_in(5) do d.shift = 1
+		if one_in(3) do d.mask = rand.choice([]u64{half - 1, half / 2 - 1, half / 4 - 1})
+		else if one_in(6) do d.mask &~= 1 << d.shift
+		if one_in(2) {
+			c := Check{on = one_in(2) ? .Raw : .Part, part = i, code = one_in(6) ? .SLe : .ULt, n = 1 + u64(rand.int_max(int(half)))}
+			if one_in(8) do c.n += half - 1
+			append(&checks, c)
+		}
+		if one_in(4) do append(&checks, Check{on = one_in(2) ? .Raw : .Part, part = i, code = one_in(2) ? .Ne : .ULe, n = u64(rand.int_max(4))})
+	}
+	p.stride = 32
+	if two {
+		p.stride = rand.choice([]u64{1, 4, 8, 16, 32, 32, 33, 40, 64})
+		if one_in(2) do p.stride = highest(p.digits[0]) + 1
+	}
+	if one_in(two ? 2 : 5) do append(&checks, Check{on = .Index, code = .ULt, n = 1 + u64(rand.int_max(two ? 600 : 20))})
+	if one_in(3) do append(&checks, Check{on = .Loaded, code = .Ne, n = 0})
+	if one_in(4) do append(&checks, Check{on = .Loaded, code = .ULt, n = 0x100})
+	if one_in(5) do append(&checks, Check{on = .Other, code = .ULt, n = 4})
+	for &c in checks {
+		c.invert = one_in(2)
+		c.skipped = one_in(10)
+	}
+	rand.shuffle(checks[:])
+	p.checks = checks[:]
+	return
+}
+
+// The registers: the index goes into Q, the entry into W, and then come the checks, three instructions each.
+@(private = "file")
+code_of :: proc(p: ^Table_Program) -> [][]ir.Op {
+	digit_ops :: proc(ops: ^[dynamic]ir.Op, d: Digit, first: u16) -> ir.Operand {
+		append(ops, op(.Sub, tmp(first, d.bits), reg(d.reg), k(d.minus, d.bits)), op(.And, tmp(first + 1, d.bits), tmp(first, d.bits), k(d.mask, d.bits)), op(.LShr, tmp(first + 2, d.bits), tmp(first + 1, d.bits), k(d.shift)))
+		return tmp(first + 2, d.bits)
+	}
+	list := make([dynamic][]ir.Op, context.temp_allocator)
+	ops := make([dynamic]ir.Op, context.temp_allocator)
+	index := tmp(10, 16)
+	append(&ops, op(.ZExt, index, digit_ops(&ops, p.digits[0], 0)))
+	if len(p.digits) == 2 {
+		append(&ops, op(.ZExt, tmp(11, 16), digit_ops(&ops, p.digits[1], 3)), op(.Mul, tmp(12, 16), tmp(11, 16), k(p.stride, 16)), op(.Add, tmp(16, 16), tmp(12, 16), index))
+		index = tmp(16, 16)
+	}
+	append(&ops, op(.ZExt, reg(Q), index), op(.Mul, tmp(13, 16), index, k(p.size, 16)), op(.Add, tmp(14, 16), tmp(13, 16), k(TABLE, 16)))
+	if p.size == 2 do append(&ops, load(CODE, reg(W), tmp(14, 16)))
+	else do append(&ops, load(CODE, tmp(15), tmp(14, 16)), op(.ZExt, reg(W), tmp(15)))
+	append(&list, ops[:])
+	for c in p.checks {
+		check := make([dynamic]ir.Op, context.temp_allocator)
+		v: ir.Operand
+		switch c.on {
+		case .Raw:    v = reg(p.digits[c.part].reg)
+		case .Part:   v = digit_ops(&check, p.digits[c.part], 0)
+		case .Index:  v = reg(Q)
+		case .Loaded: v = reg(W)
+		case .Other:  v = reg(K)
+		}
+		n := k(c.n, v.bits)
+		#partial switch c.code {
+		case .ULt: append(&check, op(.ULt, tmp(10, 1), v, n))
+		case .ULe: append(&check, op(.ULe, tmp(10, 1), n, v))
+		case .SLe: append(&check, op(.SLe, tmp(10, 1), k(0, v.bits), v))
+		case .Ne:  append(&check, op(.Ne, tmp(10, 1), v, n))
+		}
+		append(&check, op(.Xor, reg(C), tmp(10, 1), k(c.invert ? 1 : 0, 1)))
+		here := START + u64(len(list))
+		append(&list, check[:])
+		if c.skipped do append(&list, branch(here + 3), nop())
+		else if c.invert do append(&list, branch(OUT), nop())
+		else do append(&list, branch(here + 3), go(OUT))
+	}
+	append(&list, do_ops(jump_to(reg(W))))
+	for START + u64(len(list)) < OUT do append(&list, ret())
+	return list[:]
+}
+@(private = "file")
+OUT :: START + 0x40
+
+// Programs whose table has a known end, and behind it entries that look as good. A list has to have exactly the real ones, and
+// without anything that limits the index there must be none. A refusal is always allowed.
+@(test)
+tables_with_a_known_end :: proc(t: ^testing.T) {
+	SEEDS :: u64(#config(TABLES_END_SEEDS, 2500))
+	REAL :: OUT + 0x10 // 8 targets
+	BEHIND :: OUT + 0x18
+	with_limit, without, lists, lists_of_two, lists_with_loaded: int
+	for seed in 1 ..= SEEDS {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		p := random_table_program()
+		limited := has_a_limit(&p)
+		if limited do with_limit += 1
+		else do without += 1
+
+		// Entries behind the end that a check of the loaded value refuses, from somewhere on.
+		image: [0x1200]u8
+		loaded_check := ir.Op_Code.Copy
+		for c in p.checks do if c.on == .Loaded && !c.skipped do loaded_check = c.code
+		stop := u64(rand.int_max(200))
+		if len(p.digits) == 2 do stop *= 8
+		set :: proc(image: []u8, size, slot, v: u64) {
+			image[slot * size] = u8(v)
+			if size == 2 do image[slot * size + 1] = u8(v >> 8)
+		}
+		for slot in 0 ..< u64(len(image)) / p.size {
+			v := BEHIND + u64(rand.int_max(16))
+			if slot >= stop && loaded_check != .Copy do v = loaded_check == .Ne || p.size == 1 ? 0 : 0xFFFF
+			set(image[:], p.size, slot, v)
+		}
+		// Every index that the checks on the index let through has a real entry. Without a limit, a few of the first ones.
+		all_x := make([dynamic][2]u64, context.temp_allocator)
+		for a in u64(0) ..= ir.mask(p.digits[0].bits) do for b in u64(0) ..= (len(p.digits) == 2 ? 31 : 0) do append(&all_x, [2]u64{a, b})
+		combinations: for x in all_x {
+			for c in p.checks do if c.on != .Loaded && !passes(&p, c, x, 0) do continue combinations
+			index := index_from(&p, x)
+			if limited || index < 4 do set(image[:], p.size, index, loaded_check != .Copy && rand.int_max(6) == 0 ? 0 : REAL + u64(rand.int_max(8)))
+		}
+		expected: [0x100]bool
+		others: for x in all_x {
+			at := index_from(&p, x) * p.size
+			v := u64(image[at])
+			if p.size == 2 do v |= u64(image[at + 1]) << 8
+			for c in p.checks do if !passes(&p, c, x, v) do continue others
+			expected[v & 0xFF] = true
+		}
+		want := make([dynamic]u64, context.temp_allocator)
+		for e, to in expected do if e do append(&want, u64(to))
+
+		c: Case
+		case_init(&c, code_of(&p), image[:], filler = 0x40)
+		defer case_destroy(&c)
+		r := find_once(t, &c, START + 1 + 3 * u64(len(p.checks)))
+		defer tables.result_destroy(&r)
+		testing.expectf(t, r.refusal != .No_Jump, "seed %d: no jump", seed)
+		if r.refusal != .None do continue
+		lists += 1
+		if len(p.digits) == 2 do lists_of_two += 1
+		if loaded_check != .Copy do lists_with_loaded += 1
+		testing.expectf(t, limited, "seed %d: %x without a limit: %v", seed, r.targets, p)
+		testing.expectf(t, slice.equal(r.targets, want[:]), "seed %d: %x, but goes to %x: %v", seed, r.targets, want, p)
+	}
+	log.infof("%d tables with an end, %d without, %d lists, %d of two registers, %d with a check of the entry", with_limit, without, lists, lists_of_two, lists_with_loaded)
+	testing.expect(t, without > 500 && lists > 200 && lists_of_two > 60 && lists_with_loaded > 80)
+}
+
+// Random programs with two unknown registers, run in the flat IR from many states: every target that a run gets
+// to must be in the list, if there is one.
+@(test)
+tables_random_programs :: proc(t: ^testing.T) {
+	found, runs := 0, 0
+	for seed in u64(1) ..= 600 {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		LENGTH :: 14 // then the jump, and cases
+		STEPS :: 60 // of one run, which can be in an endless loop
+		list := make([][]ir.Op, LENGTH + 1, context.temp_allocator)
+		some :: proc() -> ir.Operand {
+			return rand.int_max(3) == 0 ? k(u64(rand.int_max(256))) : reg(rand.choice([]arch.Reg_Id{I, J, K}))
+		}
+		for &ops, i in list[:LENGTH] {
+			dst := reg(rand.choice([]arch.Reg_Id{I, J, K}))
+			a, b := some(), some()
+			if a.kind == .Const do a = reg(I)
+			codes := []ir.Op_Code{.Add, .Sub, .And, .Or, .Xor, .Shl, .LShr, .Mul, .AShr}
+			forward := START + u64(i + 1 + rand.int_max(LENGTH - i))
+			if rand.int_max(5) == 0 do forward = START + u64(rand.int_max(i + 1)) // a loop
+			switch rand.int_max(13) {
+			case 12:      ops = do_ops(load(DATA, dst, reg(W)), op(.Add, reg(W), reg(W), k(1, 16))) // a new value each time
+			case 0 ..= 2: ops = do_ops(op(rand.choice(codes), dst, a, b))
+			case 3:       ops = do_ops(op(.And, dst, a, k(u64(rand.int_max(16)))))
+			case 4:       ops = do_ops(op(.Sub, tmp(0), a, a, reg(C)), op(rand.int_max(2) == 0 ? .Carry : .Overflow, reg(C), tmp(0), k(8)), op(.Copy, dst, tmp(0)))
+			case 5:       ops = do_ops(op(.Add, tmp(0), a, b, reg(C)), op(.Carry, reg(C), tmp(0), k(u64(1 + rand.int_max(8)))), op(.Copy, dst, tmp(0)))
+			case 6:       ops = do_ops(op(.Concat, tmp(0, 16), a, reg(J)), op(.Extract, dst, tmp(0, 16), k(u64(rand.int_max(9)))))
+			case 7:       ops = do_ops(op(.SExt, tmp(0, 16), a), op(.Extract, dst, tmp(0, 16), k(u64(rand.int_max(9)))))
+			case 8:       ops = do_ops(op(.ZExt, tmp(0, 16), a), op(.Add, tmp(1, 16), tmp(0, 16), k(TABLE, 16)), load(CODE, dst, tmp(1, 16)))
+			case 9, 10:   ops = do_ops(op(.ULt, reg(C), a, k(u64(rand.int_max(40)))), ir.Op{code = .Branch, a = reg(C), b = k(forward, 16)})
+			case 11:      ops = do_ops(op(.Sub, tmp(0), a, b), op(.Overflow, reg(C), tmp(0)), ir.Op{code = .Branch, a = reg(C), b = k(forward, 16)})
+			}
+		}
+		list[LENGTH] = do_ops(op(.And, tmp(0), reg(I), k(rand.int_max(2) == 0 ? 0x3F : 0xFF)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(START + LENGTH + 1, 16)), jump_to(tmp(2, 16)))
+		table: [256]u8
+		for &v in table do v = u8(rand.int_max(256))
+
+		c: Case
+		case_init(&c, list, table[:], filler = 300)
+		defer case_destroy(&c)
+		jump := START + LENGTH
+		result := find_once(t, &c, jump)
+		defer tables.result_destroy(&result)
+		if result.refusal != .None do continue
+		found += 1
+		m: ir.Machine
+		ir.machine_init(&m, &c.arch)
+		defer ir.machine_destroy(&m)
+		m.backing, m.backing_user = loader.memory_reader, &c.mem
+		for i in u64(0) ..< 512 {
+			ir.write_reg(&m, I, i)
+			ir.write_reg(&m, J, u64(rand.int_max(i < 256 ? 256 : 8)))
+			ir.write_reg(&m, K, u64(rand.int_max(256)))
+			ir.write_reg(&m, C, u64(rand.int_max(2)))
+			ir.write_reg(&m, W, 0)
+			for at in u64(0) ..< STEPS do ir.write_byte(&m, DATA, at, u8(rand.int_max(at % 2 == 0 ? 256 : 8)))
+			pc := START
+			for _ in 0 ..< STEPS {
+				at, _ := blocks.get(&c.s, pc)
+				next, err := ir.execute(&m, blocks.instr_ops(&c.s, at), pc + 1)
+				if !testing.expect_value(t, err, ir.Exec_Error.None) do return
+				if pc == jump {
+					_, listed := slice.binary_search(result.targets, next)
+					testing.expectf(t, listed, "seed %d: 0x%x is not in %x", seed, next, result.targets)
+					runs += 1
+					break
+				}
+				pc = next
+			}
+		}
+	}
+	log.infof("%d of 600 random programs have a list, %d runs", found, runs)
+	testing.expect(t, found > 100 && runs > 10000)
+}
+
+// An edge dominates a block if the block cannot be reached without it.
+@(test)
+tables_dominating_edges :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	total := 0
+	for seed in u64(1) ..= 400 {
+		defer virtual.arena_free_all(&arena)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		f: ssa.Function
+		n := 2 + rand.int_max(9)
+		f.blocks = make([dynamic]ssa.Block, n)
+		for from in 0 ..< n {
+			for slot in 0 ..< rand.int_max(3) {
+				to := 1 + rand.int_max(n - 1) // never the first block. Both edges can go to the same one.
+				append(&f.blocks[from].term.succs, ssa.Block_Id(to))
+				append(&f.blocks[to].preds, ssa.Pred{ssa.Block_Id(from), u32(slot)})
+			}
+		}
+		reaches :: proc(f: ^ssa.Function, to: int, without: ssa.Pred) -> bool {
+			seen := make([]bool, len(f.blocks))
+			work := make([dynamic]int)
+			append(&work, 0)
+			for len(work) > 0 {
+				at := pop(&work)
+				if at == to do return true
+				if seen[at] do continue
+				seen[at] = true
+				for next, slot in f.blocks[at].term.succs do if (ssa.Pred{ssa.Block_Id(at), u32(slot)}) != without do append(&work, int(next))
+			}
+			return false
+		}
+		doms := ssa.find_dominators(&f)
+		for to in 0 ..< n {
+			NOTHING := ssa.Pred{block = ssa.NO_BLOCK}
+			testing.expect_value(t, ssa.is_reachable(&doms, ssa.Block_Id(to)), reaches(&f, to, NOTHING))
+			if !ssa.is_reachable(&doms, ssa.Block_Id(to)) do continue
+			got := ssa.dominating_edges(&f, &doms, ssa.Block_Id(to))
+			want := 0
+			for from in 0 ..< n do for _, slot in f.blocks[from].term.succs {
+				e := ssa.Pred{ssa.Block_Id(from), u32(slot)}
+				dominates := !reaches(&f, to, e)
+				if dominates do want += 1
+				testing.expectf(t, slice.contains(got, e) == dominates, "seed %d, block %d: %v in %v", seed, to, e, got)
+			}
+			testing.expect_value(t, len(got), want)
+			// The last one first: without an edge, those before it in the list cannot be reached.
+			for e, i in got do for other in got[:i] do testing.expect(t, !reaches(&f, int(other.block), e))
+			total += want
+		}
+	}
+	testing.expect(t, total > 500)
+}
+
+// The switch over 300 cases that avr-gcc makes of an int, with __tablejump2__ in place: the corpus has only
+// indices of one byte.
+@(test)
+tables_avr_switch_over_16_bits :: proc(t: ^testing.T) {
+	head := []u16{
+		enc_ri(CPI, 24, 300 & 0xFF), enc_ri(LDI, 18, 300 >> 8), enc_rr(CPC, 25, 18), 0xF008, 0x9508, // brcs .+2; ret
+		enc_ri(SUBI, 24, 0x70), enc_ri(0x4000, 25, 0xFF), 0x01FC, // sbci; movw r30, r24: the word address 0x90 of the table is added
+		enc_rr(ADD, 30, 30), enc_rr(ADC, 31, 31), 0x9005, 0x91F4, 0x2DE0, 0x9409, // lpm r0, Z+; lpm r31, Z; mov r30, r0; ijmp
+		0x9508, 0x9508,
+	}
+	words := make([]u16, len(head) + 310, context.temp_allocator)
+	copy(words, head)
+	for &w, i in words[len(head):] do w = i < 299 ? 0x8E : i == 299 ? 0x8F : 0xFFFF
+	x: Fixture
+	fixture_init(&x, words)
+	defer fixture_destroy(&x)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	entries := make(map[u64]bool, context.temp_allocator)
+	entries[BASE] = true
+	rs, reads: facts.Read_Set
+	facts.read_set_init(&rs)
+	facts.read_set_init(&reads)
+	defer facts.read_set_destroy(&reads)
+	fn := functions.build(&x.store, &fs, BASE, entries, &rs)
+	fn.reads = rs
+	defer functions.function_destroy(&fn)
+	f, err := ssa.build(&x.store, &fn)
+	if !testing.expectf(t, err.kind == .None, "%v", err) do return
+	defer ssa.destroy(f)
+	r := tables.find(f, &x.store, &fs, &reads, BASE + 26)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, slice.equal(r.targets, []u64{0x11C, 0x11E}) && r.source == .Calling_Convention, "%v", r)
+}
+
+// --- the corpus ---------------------------------------------------------------------------------
+
+// The 20 cases of `dense` in switch_dense, as the listing has them: the table follows right after the last
+// instruction before it, a jump. With `jmp` to __tablejump2__ (or that code in place) it has word addresses, on the
+// attiny85 it is a table of rjmp, which are the targets themselves.
+@(private = "file")
+listed_targets :: proc(t: ^testing.T, path: string, small: bool) -> (targets: [dynamic]u64, ok: bool) {
+	CASES :: 20
+	targets = make([dynamic]u64, context.temp_allocator)
+	text := corpus_read(t, path) or_return
+	defer delete(text)
+	inside, table := false, false
+	carry: Maybe(u8)
+	rest := text
+	line_no := 0
+	for raw in strings.split_lines_iterator(&rest) {
+		line_no += 1
+		l, kind := objdump_parse_line(raw, line_no)
+		if kind == .Label {
+			if strings.contains(raw, "<dense>") do inside = true
+			else if inside do break
+			continue
+		}
+		if kind != .Line || !inside do continue
+		if table {
+			if small do append(&targets, l.addr)
+			else do for b in l.bytes[:l.n] {
+				if low, half := carry.?; half {
+					append(&targets, 2 * (u64(low) | u64(b) << 8))
+					carry = nil
+				} else do carry = b
+			}
+			if len(targets) >= CASES do break
+			continue
+		}
+		mnemonic := strings.fields(l.code, context.temp_allocator)[0]
+		table = mnemonic == "ijmp" || mnemonic == "eijmp" || strings.contains(l.comment, "<__tablejump2__>")
+	}
+	testing.expectf(t, len(targets) >= CASES, "%s: no table", path) or_return
+	resize(&targets, CASES)
+	slice.sort(targets[:])
+	resize(&targets, len(slice.unique(targets[:])))
+	return targets, true
+}
+
+@(test)
+tables_of_the_corpus :: proc(t: ^testing.T) {
+	if !os.is_dir(CORPUS_OUT) {
+		log.infof("skipped: %s is absent; build it with corpus/build.sh (Linux or WSL)", CORPUS_OUT)
+		return
+	}
+	found, refused := 0, 0
+	for mcu, dev in corpus_device_names do for program in ([]string{"switch_dense", "fnptr"}) do for level in corpus_levels {
+		path := fmt.tprintf("%s/%s/%s-%s.elf", CORPUS_OUT, mcu, program, level)
+		data, readable := corpus_read(t, path)
+		if !readable do continue
+		defer delete(data)
+		cfg, known := oracle_device_config(mcu)
+		if !testing.expect(t, known) do return
+		x: Fixture
+		if !testing.expect(t, fixture_init_elf(&x, transmute([]u8)data, cfg), path) do return
+		defer fixture_destroy(&x)
+		fs: facts.Store
+		facts.store_init(&fs)
+		defer facts.store_destroy(&fs)
+		testing.expect_value(t, session.add_seeds(&fs, &x.bin, &x.cfg), facts.Error.None)
+		a: functions.Analysis
+		functions.analysis_init(&a, &fs)
+		defer functions.analysis_destroy(&a)
+		// With its cases `dense` has no unknown exit any more, and then __tablejump2__ would be taken for a function
+		// that it tail-calls, at -O2 and -O3 on two devices. The jump would be in there, without the check.
+		a.no_guesses = true
+
+		first: tables.Result
+		defer tables.result_destroy(&first)
+		// First with the jump as it is, then with what was found as a fact.
+		for round in 0 ..< 2 {
+			err := functions.update(&a, &x.store, &fs)
+			testing.expectf(t, err.kind == .None, "%s: %v", path, err)
+			for &fn in a.fns.list {
+				f, build_err := ssa.build(&x.store, &fn)
+				if !testing.expectf(t, build_err.kind == .None, "%s: %v", path, build_err) do continue
+				defer ssa.destroy(f)
+				for b in f.blocks {
+					if b.kind == .Exit || !(b.term.kind == .Switch || b.term.exit == .Unknown_Jump) do continue
+					rs: facts.Read_Set
+					facts.read_set_init(&rs)
+					defer facts.read_set_destroy(&rs)
+					r := tables.find(f, &x.store, &fs, &rs, b.term.addr)
+					if program != "switch_dense" {
+						defer tables.result_destroy(&r)
+						testing.expectf(t, r.refusal != .None, "%s, 0x%x: %v", path, b.term.addr, r)
+						if round == 0 do refused += 1
+						continue
+					}
+					if round == 1 {
+						defer tables.result_destroy(&r)
+						testing.expectf(t, slice.equal(r.targets, first.targets) && slice.equal(r.assumed, first.assumed), "%s: %v, then %v", path, first, r)
+						continue
+					}
+					testing.expectf(t, first.refusal == .None && first.targets == nil, "%s: two jumps", path)
+					first = r
+					want, ok := listed_targets(t, fmt.tprintf("%s/%s/%s-%s.lst", CORPUS_OUT, mcu, program, level), dev == .Attiny85)
+					if !ok do continue
+					testing.expectf(t, r.refusal == .None && slice.equal(r.targets, want[:]), "%s: %v, listed: %x", path, r, want)
+					sb := strings.builder_make(context.temp_allocator)
+					tables.write_note(&sb, &r, f.arch)
+					// EIND is part of every target on the atmega2560, and at -O0 the check of the index has r1.
+					note := "jump table, assumes its index is limited to its length"
+					if level == "O0" do note = dev == .Atmega2560 ? "jump table, assumes its index is limited to its length, r1 = 0, eind = 0" : "jump table, assumes its index is limited to its length, r1 = 0"
+					else if dev == .Atmega2560 do note = "jump table, assumes its index is limited to its length, eind = 0"
+					testing.expect_value(t, strings.to_string(sb), note)
+					testing.expect_value(t, r.source, facts.Source.Calling_Convention)
+					log.infof("%s: 0x%x has %d targets, %v (%s)", path, b.term.addr, len(r.targets), r.source, note)
+					facts.add(&fs, facts.make_key(.Jump_Targets, facts.code(b.term.addr)), facts.Targets{addrs = r.targets, complete = true}, r.source)
+					found += 1
+				}
+			}
+			if program != "switch_dense" do break
+		}
+	}
+	log.infof("%d tables, %d other jumps refused", found, refused)
+	testing.expect_value(t, found, 14)
+	testing.expect(t, refused > 0)
+	testing.expect_value(t, avr.architecture().zero_at_entry[0], arch.Reg_Id(1))
+}
+
+// Jumps that are no jump tables, in files of other origin: they must stay unknown.
+@(test)
+tables_other_files :: proc(t: ^testing.T) {
+	files := []struct {
+		name: string,
+		data: []u8,
+		elf:  bool,
+	}{
+		{"fibrec.elf", #load("../workingdir/fibrec.elf"), true}, // __prologue_saves__ and __epilogue_restores__
+		{"media_unit_fw.hex", #load("../workingdir/media_unit_fw.hex"), false},
+		{"inetsec-challenge.ino.hex", #load("../workingdir/inetsec-challenge.ino.hex"), false},
+	}
+	for file in files {
+		x: Fixture
+		defer fixture_destroy(&x)
+		if file.elf do testing.expect(t, fixture_init_elf(&x, file.data), file.name)
+		else do testing.expect(t, fixture_init_hex(&x, string(file.data)), file.name)
+		fs: facts.Store
+		facts.store_init(&fs)
+		defer facts.store_destroy(&fs)
+		testing.expect_value(t, session.add_seeds(&fs, &x.bin, &x.cfg), facts.Error.None)
+		a: functions.Analysis
+		functions.analysis_init(&a, &fs)
+		defer functions.analysis_destroy(&a)
+		err := functions.update(&a, &x.store, &fs)
+		testing.expectf(t, err.kind == .None, "%s: %v", file.name, err)
+		jumps: [tables.Refusal]int
+		for &fn in a.fns.list {
+			if !fn.unknown_exit do continue
+			f, build_err := ssa.build(&x.store, &fn)
+			if !testing.expectf(t, build_err.kind == .None, "%s: %v", file.name, build_err) do continue
+			defer ssa.destroy(f)
+			for b in f.blocks {
+				if b.kind == .Exit || b.term.exit != .Unknown_Jump do continue
+				rs: facts.Read_Set
+				facts.read_set_init(&rs)
+				defer facts.read_set_destroy(&rs)
+				r := tables.find(f, &x.store, &fs, &rs, b.term.addr)
+				defer tables.result_destroy(&r)
+				testing.expectf(t, r.refusal != .None, "%s, 0x%x in 0x%x: %v", file.name, b.term.addr, fn.entry, r)
+				jumps[r.refusal] += 1
+			}
+		}
+		if file.elf do testing.expect(t, jumps[.Not_A_Table] > 0, "the jump behind __prologue_saves__ was not looked at")
+	}
+}

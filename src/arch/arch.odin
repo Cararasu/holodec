@@ -70,6 +70,9 @@ Architecture :: struct {
 	// REG_NONE if the architecture has none. Always set it: the zero value is register 0, not
 	// REG_NONE. The stack grows down: a push lowers the register.
 	stack_pointer: Reg_Id,
+	// Root registers that compiled code expects to be 0 at every function entry. That is a convention of the
+	// compiler, not of the processor: hand-written code need not follow it.
+	zero_at_entry: []Reg_Id,
 	// Names of opaque operations (sleep, watchdog reset, ...) used by ir.Op_Code.Intrinsic.
 	intrinsics: []string,
 }
