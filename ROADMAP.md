@@ -486,6 +486,12 @@ Steps 1 to 6 are done. Next is phase 3.
   revisit with an ABI or heuristic producer (`abort`, `exit`).
 - **Copies of shared code:** each function builds its own blocks for the code it shares. The
   vector slots of one table often share their target's code, so there is a copy per slot.
+- **Wrong frames in the SSA interpreter (from phase 4 on):** which waiting frame goes on after a return is a
+  heuristic by return address and stack pointer. It changes no result today, as every value after a call comes
+  from the machine. Once contracts let forms keep values over calls, a program can get those of another frame,
+  e.g. in a recursion that saves its return address and takes arguments off, or after a register call that returned
+  elsewhere (more examples in `src/README.md`, "Running it"). So phase 4 needs a rule of its own first. Idea:
+  compare the kept registers with the machine when a frame goes on.
 - **Self-modifying code / `spm`:** out of scope; `spm` is an opaque intrinsic and the output
   should say so.
 - **simavr 1.6 as the oracle:** old (2018), but it is what Ubuntu 24.04 ships; not built from

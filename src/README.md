@@ -1,8 +1,8 @@
 # holodec (Odin rewrite)
 
 Layered decompiler. Layers 0 to 2 exist for classic AVR; layer 2 is the fact store and function
-composition. Of layer 3 there is the construction of the SSA form and its validator, which nothing
-uses yet.
+composition. Of layer 3 there is the construction of the SSA form, its validator and its interpreter,
+which only the tests use yet.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -24,8 +24,9 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              can write
     web      the website: requests and answers as plain data, and the server that
              carries them
-L3  ssa      one function in SSA form: values, places in the program, printer
-L3+          SSA interpreter, simplification, signatures, AST: not written yet
+L3  ssa      one function in SSA form: values, places in the program, printer,
+             validator, interpreter
+L3+          simplification, signatures, AST: not written yet
 ```
 
 `src/main.odin` is `holodec.exe`, the command line tool on top of `session`. It parses the
@@ -592,6 +593,49 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   (`-ssa=all`) has the flag at every call and exit, but no line for a constant written to it: a `cli` whose
   flag is written again before the next call or exit is not there either.
 
+**Running it.** `run` runs the program from an address until it comes to a `Stop`: an address, and
+the stack pointer there if it matters. With the return address as the stop that is one call of a function.
+It works on an `ir.Machine`, does its values with `ir.eval` and its accesses with `ir.load_value` and
+`ir.store_value`, like the flat interpreter, and compares nothing.
+
+* The caller gives a `Lookup` from an entry address to an `ssa.Function`, or nil. It is asked at every call and
+  every jump out of a function, so it can build functions when they are needed. It is not asked if that ends the run at
+  the `Stop`, lets a waiting frame go on, or leads to where a form says that there is no code. A call or jump of the flat IR
+  to the next instruction does not ask, it just goes on; the `Stop` is looked at there, too. What has none runs from the
+  flat IR, up to the next jump to a function or back to a caller that waits. `flat_steps` counts that.
+* The machine's registers are up to date only where a function is left: at a call and at an exit. A
+  run that ends inside a function (step limit, an error in an operation) leaves older ones. Memory is always right.
+  An error in the flat IR leaves what the instruction had written before it.
+* Every call leaves its frame waiting, on a stack of its own and not the native one. The frame goes on when
+  control comes to the instruction after the call **with the stack pointer above what the call left it at**.
+  The address alone is not enough, as recursion comes there deeper in the stack first. If the call does not
+  move the stack pointer (a return address in a register), the same stack pointer will do. While a frame waits,
+  the calls that the flat IR makes wait, too, so that their returns are not taken for that of the frame.
+* A tail call leaves no frame, so the callee returns to the first caller. A callee that returns elsewhere, or a
+  jump like that of `longjmp`, drops the frames of the functions it has left; what remains of those
+  runs from the flat IR. If a call returns that should not, by a fact, its caller goes on in the flat IR, too.
+* **Which waiting frame goes on is a heuristic**: the return address and the stack pointer do not say for sure whose
+  return it is. Today that changes no result, since after a call the form takes all registers and memory from the
+  machine, and a dropped frame costs nothing but flat steps. Before forms keep values over calls (contracts,
+  phase 4), this needs a rule of its own: the frame of another call has other values, and dropping a frame whose
+  callee is still active can give its return to a frame further out. Examples, not all cases:
+  * a callee that takes its return address off first, pushes arguments, calls itself, and at the end takes its own
+    arguments off and jumps to the saved address: the inner return is above both frames, so the outer one goes on;
+  * a call through a register whose callee returns one instruction too far: its frame still waits, and a later
+    return with arguments taken off skips to the next frame outside;
+  * a switch to another task with a higher stack, or a stack pointer that wraps around 0;
+  * with return addresses in registers, a `longjmp` to an outer call of a recursion, or a jump to the address after
+    the innermost call that is no return;
+  * a frame whose call is over without being noticed, as the flat IR ran on into the return address or a function
+    has the code there itself; recursion without a call instruction (`push` and `jmp`).
+* Calls through a register that never return and do not move the stack pointer (`lr = 0x11`, call 0x12, and there a jump
+  back to 0x10) cannot be told from recursion. In SSA form their frames pile up until the run ends with `Too_Deep`.
+  In the flat IR there is no such end: without room it drops all frames and goes on.
+* A switch whose facts say that all targets are known ends the run with `Unlisted_Target` if the jump goes elsewhere:
+  the form has no registers for that.
+* Steps are values, terminators and flat instructions. The limit is looked at once per block. In SSA form
+  a step is not an instruction, so the count cannot be compared with that of the flat IR.
+
 ## Session library
 
 Package `session` is what other programs link against: a binary with its facts and results in
@@ -1079,6 +1123,20 @@ Package `session` decides which file that is.
   whole corpus is built and validated, those of the first also after random replaces. For every rule of
   the validator there are functions damaged in one place, with the exact error expected, and its
   dominance is compared with plain reachability on random graphs.
+* `ssa_run_*` (`tests/ssa_interp_test.odin`): the SSA interpreter against the flat IR, from the same state. The
+  end, its address, the registers, all written memory, and the loads and stores with their order and values
+  must agree (`ir.Machine.observer` records them). If a run ends in the middle of a function's form, the
+  registers are left out, and at the step limit only the accesses so far are compared.
+  * Small programs for every way to leave a function and to come back, with the number of instructions
+    that had to run from the flat IR, which shows whether frames went on. For the right one there are forms in
+    which a value from before a call is used after it, as contracts will make them.
+  * `ssa_run_random_calls_that_keep_a_register`: 500 random groups of functions that call each other in several
+    ways and restore a register, which the forms keep over calls (`-define:HOLODEC_SSA_CALLS=N`).
+  * `ssa_run_random_programs`: 600 random programs of up to 16 instructions, 4 states each.
+    `-define:HOLODEC_SSA_PROGRAMS=N` and `-define:HOLODEC_SSA_FIRST_PROGRAM=N` run others; a failure prints the
+    program and its seed.
+  * `ssa_run_avr_functions`: every function of `media_unit_fw.hex` and of some corpus builds, called with
+    random registers and memory. `ssa_run_fibonacci_*`: the Fibonacci functions, with nothing left to the flat IR.
 * `decode_matches_thesis_*`: disassembly matches the listings from the thesis, which came from
   an independent disassembler.
 * Per-instruction tests with flag values from the AVR instruction set manual.

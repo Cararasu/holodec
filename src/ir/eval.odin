@@ -9,6 +9,17 @@ Eval_Error :: enum u8 {
 	Not_A_Value_Op,
 }
 
+// Any operation whose result depends only on the values of its operands, with the carry into an Add or
+// Sub. For Extract, y is the offset. The interpreters of the flat IR and of SSA form both use this.
+eval :: proc(code: Op_Code, x, y, carry_in: u64, bits: u8) -> (u64, Eval_Error) {
+	#partial switch code {
+	case .Add: return x + y + carry_in, .None
+	case .Sub: return x - y - carry_in, .None
+	case .Copy, .ZExt, .SExt, .Not, .Neg, .Extract: return eval_unary(code, x, bits, y)
+	}
+	return eval_binary(code, x, y, bits)
+}
+
 // x and y are already masked to their widths. `bits` is the width of x (and of y for
 // arithmetic); the result is masked to the destination width by the caller.
 eval_binary :: proc(code: Op_Code, x, y: u64, bits: u8) -> (u64, Eval_Error) {

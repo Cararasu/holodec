@@ -10,6 +10,16 @@ Mem_Key :: struct {
 	addr:  u64,
 }
 
+// One Load or Store that was executed.
+Access :: struct {
+	write: bool,
+	space: arch.Space_Id,
+	bytes: int,
+	addr:  u64,
+	value: u64,
+}
+Access_Observer :: #type proc(user: rawptr, access: Access)
+
 // A reference interpreter for the flat IR. It is deliberately simple: values are at most
 // 64 bits, registers are stored per root register, and memory is a sparse byte map layered
 // over the loaded binary.
@@ -21,6 +31,9 @@ Machine :: struct {
 	backing_user: rawptr,
 	// Number of Intrinsic ops executed. They have no modelled effect.
 	intrinsics:   int,
+	// Told every Load and Store after it was done, in order, by all interpreters. May be nil.
+	observer:      Access_Observer,
+	observer_user: rawptr,
 }
 
 Exec_Error :: enum u8 {
@@ -70,9 +83,38 @@ write_byte :: proc(m: ^Machine, space: arch.Space_Id, addr: u64, v: u8) {
 	m.written[Mem_Key{space, addr}] = v
 }
 
+// A Load of a whole value. An address after the last one of the space goes on at 0.
+load_value :: proc(m: ^Machine, space: arch.Space_Id, addr: u64, bytes: int) -> (v: u64, err: Exec_Error) {
+	s := m.arch.spaces[space]
+	for i in 0 ..< bytes {
+		byte, ok := read_byte(m, space, (addr + u64(i)) & mask(s.addr_bits))
+		if !ok do return 0, .Unreadable_Memory
+		shift := s.big_endian ? uint(bytes - 1 - i) * 8 : uint(i) * 8
+		v |= u64(byte) << shift
+	}
+	if m.observer != nil do m.observer(m.observer_user, {space = space, bytes = bytes, addr = addr, value = v})
+	return
+}
+
+store_value :: proc(m: ^Machine, space: arch.Space_Id, addr: u64, bytes: int, v: u64) {
+	s := m.arch.spaces[space]
+	for i in 0 ..< bytes {
+		shift := s.big_endian ? uint(bytes - 1 - i) * 8 : uint(i) * 8
+		write_byte(m, space, (addr + u64(i)) & mask(s.addr_bits), u8(v >> shift))
+	}
+	if m.observer != nil do m.observer(m.observer_user, {write = true, space = space, bytes = bytes, addr = addr, value = v})
+}
+
 // Executes the ops of one instruction. Returns the code address execution continues at:
 // a jump or taken branch target, otherwise `fallthrough_addr`.
 execute :: proc(m: ^Machine, ops: []Op, fallthrough_addr: u64) -> (next: u64, err: Exec_Error) {
+	next, _, err = execute_ops(m, ops, fallthrough_addr)
+	return
+}
+
+// The same, and which of the ops made the jump, or len(ops). An instruction can have several, and its
+// target alone does not tell them apart. Without a meaning after an error.
+execute_ops :: proc(m: ^Machine, ops: []Op, fallthrough_addr: u64) -> (next: u64, by: int, err: Exec_Error) {
 	temps: [MAX_TEMPS]u64
 	carried: [MAX_TEMPS]u64 = --- // `carries` of the temporaries that an Add or Sub made
 
@@ -92,65 +134,39 @@ execute :: proc(m: ^Machine, ops: []Op, fallthrough_addr: u64) -> (next: u64, er
 		}
 	}
 
-	for op in ops {
+	for op, i in ops {
 		x := value(m, &temps, op.a)
 		y := value(m, &temps, op.b)
 		#partial switch op.code {
 		case .Invalid:
-			return 0, .Bad_Op
+			return 0, i, .Bad_Op
 		case .Load:
-			bytes := int(op.dst.bits / 8)
-			big := m.arch.spaces[op.space].big_endian
-			v: u64
-			for i in 0 ..< bytes {
-				byte, ok := read_byte(m, op.space, (x + u64(i)) & mask(op.a.bits))
-				if !ok do return 0, .Unreadable_Memory
-				shift := big ? uint(bytes - 1 - i) * 8 : uint(i) * 8
-				v |= u64(byte) << shift
-			}
+			v := load_value(m, op.space, x, int(op.dst.bits / 8)) or_return
 			set(m, &temps, op.dst, v)
 		case .Store:
-			bytes := int(op.b.bits / 8)
-			big := m.arch.spaces[op.space].big_endian
-			for i in 0 ..< bytes {
-				shift := big ? uint(bytes - 1 - i) * 8 : uint(i) * 8
-				write_byte(m, op.space, (x + u64(i)) & mask(op.a.bits), u8(y >> shift))
-			}
+			store_value(m, op.space, x, int(op.b.bits / 8), y)
 		case .Branch:
-			if x != 0 do return y, .None
+			if x != 0 do return y, i, .None
 		case .Jump:
-			return x, .None
+			return x, i, .None
 		case .Intrinsic:
 			m.intrinsics += 1
 		case .Undefined:
 			set(m, &temps, op.dst, 0)
-		case .Add, .Sub:
-			cin := value(m, &temps, op.c)
-			v := op.code == .Add ? x + y + cin : x - y - cin
-			if op.dst.kind == .Temp do carried[op.dst.index] = carries(op.code, x, y, v)
-			set(m, &temps, op.dst, v)
 		case .Carry:
 			set(m, &temps, op.dst, eval_carry(carried[op.a.index], y))
 		case .Overflow:
 			set(m, &temps, op.dst, eval_overflow(carried[op.a.index], op.a.bits))
-		case .Concat:
-			v, _ := eval_binary(.Concat, x, y, op.a.bits)
-			set(m, &temps, op.dst, v)
 		case:
-			v: u64
-			e: Eval_Error
-			if is_binary(op.code) {
-				v, e = eval_binary(op.code, x, y, op.a.bits)
-			} else {
-				v, e = eval_unary(op.code, x, op.a.bits, y)
-			}
+			v, e := eval(op.code, x, y, value(m, &temps, op.c), op.a.bits)
 			switch e {
 			case .None:
-			case .Division_By_Zero: return 0, .Division_By_Zero
-			case .Not_A_Value_Op:   return 0, .Bad_Op
+			case .Division_By_Zero: return 0, i, .Division_By_Zero
+			case .Not_A_Value_Op:   return 0, i, .Bad_Op
 			}
+			if op.dst.kind == .Temp && (op.code == .Add || op.code == .Sub) do carried[op.dst.index] = carries(op.code, x, y, v)
 			set(m, &temps, op.dst, v)
 		}
 	}
-	return fallthrough_addr, .None
+	return fallthrough_addr, len(ops), .None
 }
