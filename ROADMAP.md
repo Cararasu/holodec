@@ -329,6 +329,18 @@ still pass the corpus tests.
 byte-split noise, with assumptions on; with assumptions off it is correct but longer.
 Both variants pass the corpus execution tests.
 
+### 5.3 Possible values (after 5.1 and 5.2)
+- [ ] Value range analysis on the simplified SSA: for every value its lowest and highest value, the step
+      between them and the bits that are known. It is computed, not tried out, so it also works for 32 and
+      64 bits. Behind a check a value has fewer possible values, so the result belongs to a place, not only
+      to the variable.
+- [ ] Each result says what it rests on (proven, or the assumptions it needs) and which check narrowed it. It
+      is computed again when needed and never saved. It is part of the JSON export.
+- [ ] Computed jumps that phase 3 does not recognise use it.
+
+**Exit (5.3):** in the corpus execution tests, no value ever lies outside its computed range; for 8-bit
+values, the ranges agree with trying all inputs.
+
 ---
 
 ## Phase 6: Leaving SSA and building the AST (layer 4)
@@ -362,6 +374,8 @@ AST interpreter agrees with the binary on the corpus, and the goto count is repo
       or highlight naming the assumption).
 - [ ] CLI commands: `list`, `show <function>`, `fact set/unset ...`; each re-runs only what is
       dirty.
+- [ ] Hovering over a value or variable in the website shows which values it can have at this place and why
+      (from 5.3).
 - [ ] Complete the JSON export started in 2.4 (contracts, SSA, AST), for external tools and
       for diffing outputs between versions.
 - [ ] Editing in the website (2.4): facts first, then whatever each phase adds (signatures,
@@ -406,6 +420,8 @@ Start only after phase 6 works for AVR.
 - [ ] Loaders: ELF64 and PE.
 - [ ] Calling conventions: SysV x86-64, Microsoft x64, cdecl/stdcall.
 - [ ] Stack-pointer delta analysis becomes essential (x86 `ret` is just a load and a jump).
+- [ ] Jump tables with 32-bit and 64-bit indexes: package `tables` tries all values of an index, which only
+      works for small ones. It has to use the ranges of 5.3 instead.
 
 **Exit:** x86-64 corpus (gcc and clang, -O0..-O2) passes the same layer-by-layer execution tests.
 
@@ -416,7 +432,7 @@ Start only after phase 6 works for AVR.
 - [ ] Benchmark report generated from the corpus: function boundary F1, signature accuracy,
       execution equivalence, readability (lines, gotos, variable count), per optimisation level.
 - [ ] Comparison with Ghidra (which supports AVR8) on the same corpus and metrics.
-- [ ] Computed jumps that phase 3 does not recognise: value-set analysis on SSA.
+- [ ] Computed jumps that neither phase 3 nor the ranges of 5.3 recognise: full value-set analysis on SSA.
 - [ ] Type recovery (structs, pointers, arrays), in the spirit of TIE / Mycroft.
 - [ ] Scripting or plugin interface for custom passes and facts.
 
