@@ -229,8 +229,8 @@ export_document :: proc(t: ^testing.T) {
 	doc, _ = exported(t, s, {ir = true})
 	expect_same_parts(t, s, doc, {ir = true})
 	ret := json_list(json_field(doc, "instructions"))[3]
-	testing.expect_value(t, len(json_list(json_field(ret, "ir"))), 10)
-	testing.expect_value(t, json_texts(json_field(ret, "ir"))[9], "goto t7  (return)")
+	testing.expect_value(t, len(json_list(json_field(ret, "ir"))), 8)
+	testing.expect_value(t, json_texts(json_field(ret, "ir"))[7], "goto t5  (return)")
 }
 
 // What the parts say is what the document says at the same place.

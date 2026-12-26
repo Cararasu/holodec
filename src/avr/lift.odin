@@ -3,28 +3,25 @@ package avr
 import "../arch"
 import "../ir"
 
-// Rule for every helper here: compute everything from the *old* register values first, then
-// write registers. The IR reads registers when each op executes, so writing Rd or a flag too
-// early would change the inputs of later ops.
+// The IR reads registers when each op executes. So a register may only be written once nothing
+// needs its old value any more. `ir.carry` and `ir.overflow` may come later, they ask about an operation.
 
 @(private) R :: proc(n: u8) -> ir.Operand { return ir.reg(arch.Reg_Id(n), 8) }
 @(private) F :: proc(f: Flag) -> ir.Operand { return ir.reg(flag_reg(f), 1) }
 @(private) SP_OP :: proc() -> ir.Operand { return ir.reg(SP, 16) }
 @(private) k8 :: proc(v: i32) -> ir.Operand { return ir.imm(u64(v), 8) }
 @(private) code_addr :: proc(v: u64) -> ir.Operand { return ir.imm(v, CODE_BITS) }
-@(private) ZERO1 :: proc() -> ir.Operand { return ir.imm(0, 1) }
 
 @(private)
 pair :: proc(b: ^ir.Builder, lo: u8) -> ir.Operand {
 	return ir.concat(b, R(lo), R(lo + 1))
 }
 
+// v must be a temporary, not a register that this changes.
 @(private)
 write_pair :: proc(b: ^ir.Builder, lo: u8, v: ir.Operand) {
-	l := ir.extract(b, v, 0, 8)
-	h := ir.extract(b, v, 8, 8)
-	ir.write(b, R(lo), l)
-	ir.write(b, R(lo + 1), h)
+	ir.write(b, R(lo), ir.extract(b, v, 0, 8))
+	ir.write(b, R(lo + 1), ir.extract(b, v, 8, 8))
 }
 
 @(private)
@@ -36,89 +33,38 @@ ptr_base :: proc(p: Ptr) -> u8 {
 	return 30
 }
 
-Flag_Values :: struct {
-	c, z, n, v, s, h: ir.Operand,
-}
-
-// N, Z, S from result r and overflow v.
+// The flags of the add_carry or sub_borrow that made r. With keep_z (sbc, sbci, cpc) Z is only kept
+// set, never newly set, so a chain of cp/cpc compares a multi-byte value. Returns r, which the
+// caller writes.
 @(private)
-nzs :: proc(b: ^ir.Builder, r: ir.Operand, v: ir.Operand) -> (n, z, s: ir.Operand) {
-	n = ir.bit(b, r, r.bits - 1)
-	z = ir.eq(b, r, ir.imm(0, r.bits))
-	s = ir.bxor(b, n, v)
-	return
-}
-
-@(private)
-write_flags :: proc(b: ^ir.Builder, f: Flag_Values) {
-	if f.c.kind != .None do ir.write(b, F(.C), f.c)
-	if f.z.kind != .None do ir.write(b, F(.Z), f.z)
-	if f.n.kind != .None do ir.write(b, F(.N), f.n)
-	if f.v.kind != .None do ir.write(b, F(.V), f.v)
-	if f.s.kind != .None do ir.write(b, F(.S), f.s)
-	if f.h.kind != .None do ir.write(b, F(.H), f.h)
-}
-
-// x + y + cin. Carries are computed by widening, so they read exactly like the manual's text:
-// "C: set if there was a carry from the MSB", "H: set if there was a carry from bit 3".
-@(private)
-add_flags :: proc(b: ^ir.Builder, x, y, cin: ir.Operand, with_h: bool) -> ir.Operand {
-	n := x.bits
-	wide := ir.add(b, ir.add(b, ir.zext(b, x, n + 1), ir.zext(b, y, n + 1)), ir.zext(b, cin, n + 1))
-	r := ir.extract(b, wide, 0, n)
-	f: Flag_Values
-	f.c = ir.bit(b, wide, n)
-	if with_h {
-		lo := ir.add(b, ir.add(b, ir.zext(b, ir.extract(b, x, 0, 4), 5), ir.zext(b, ir.extract(b, y, 0, 4), 5)), ir.zext(b, cin, 5))
-		f.h = ir.bit(b, lo, 4)
-	}
-	// overflow: both inputs have the same sign and the result's sign differs
-	f.v = ir.bit(b, ir.band(b, ir.bxor(b, x, r), ir.bxor(b, y, r)), n - 1)
-	f.n, f.z, f.s = nzs(b, r, f.v)
-	write_flags(b, f)
+arith_flags :: proc(b: ^ir.Builder, r: ir.Operand, keep_z := false, with_h := true) -> ir.Operand {
+	ir.write(b, F(.C), ir.carry(b, r, r.bits))
+	if with_h do ir.write(b, F(.H), ir.carry(b, r, 4))
+	ir.write(b, F(.V), ir.overflow(b, r))
+	ir.write(b, F(.N), ir.bit(b, r, r.bits - 1))
+	z := ir.eq(b, r, ir.imm(0, r.bits))
+	if keep_z do z = ir.band(b, z, F(.Z))
+	ir.write(b, F(.Z), z)
+	ir.write(b, F(.S), ir.bxor(b, F(.N), F(.V)))
 	return r
 }
 
-// x - y - cin. With keep_z (sbc, sbci, cpc) Z is only kept set, never newly set, so a chain
-// of cp/cpc compares a multi-byte value.
-@(private)
-sub_flags :: proc(b: ^ir.Builder, x, y, cin: ir.Operand, keep_z: bool, with_h := true) -> ir.Operand {
-	n := x.bits
-	wide := ir.sub(b, ir.sub(b, ir.zext(b, x, n + 1), ir.zext(b, y, n + 1)), ir.zext(b, cin, n + 1))
-	r := ir.extract(b, wide, 0, n)
-	f: Flag_Values
-	f.c = ir.bit(b, wide, n) // borrow
-	if with_h {
-		lo := ir.sub(b, ir.sub(b, ir.zext(b, ir.extract(b, x, 0, 4), 5), ir.zext(b, ir.extract(b, y, 0, 4), 5)), ir.zext(b, cin, 5))
-		f.h = ir.bit(b, lo, 4)
-	}
-	// overflow: the inputs have different signs and the result's sign differs from x
-	f.v = ir.bit(b, ir.band(b, ir.bxor(b, x, y), ir.bxor(b, x, r)), n - 1)
-	f.n, f.z, f.s = nzs(b, r, f.v)
-	if keep_z do f.z = ir.band(b, f.z, F(.Z))
-	write_flags(b, f)
-	return r
-}
-
-// and, or, eor, com: V cleared, S = N
+// and, or, eor, com: V cleared, so S = N. The result is in Rd already.
 @(private)
 logic_flags :: proc(b: ^ir.Builder, r: ir.Operand) {
-	f: Flag_Values
-	f.v = ZERO1()
-	f.n, f.z, f.s = nzs(b, r, f.v)
-	write_flags(b, f)
+	ir.write(b, F(.V), ir.imm(0, 1))
+	ir.write(b, F(.N), ir.bit(b, r, 7))
+	ir.write(b, F(.Z), ir.eq(b, r, ir.imm(0, 8)))
+	ir.write(b, F(.S), F(.N))
 }
 
-// Shifts and rotates right: C = bit 0 of the input, V = N ^ C.
+// Shifts and rotates right: V = N ^ C. The result is in Rd already and C is written.
 @(private)
-shift_right_flags :: proc(b: ^ir.Builder, x, r: ir.Operand) {
-	f: Flag_Values
-	f.c = ir.bit(b, x, 0)
-	f.n = ir.bit(b, r, 7)
-	f.v = ir.bxor(b, f.n, f.c)
-	f.s = ir.bxor(b, f.n, f.v)
-	f.z = ir.eq(b, r, ir.imm(0, 8))
-	write_flags(b, f)
+shift_right_flags :: proc(b: ^ir.Builder, r: ir.Operand) {
+	ir.write(b, F(.N), ir.bit(b, r, 7))
+	ir.write(b, F(.V), ir.bxor(b, F(.N), F(.C)))
+	ir.write(b, F(.Z), ir.eq(b, r, ir.imm(0, 8)))
+	ir.write(b, F(.S), ir.bxor(b, F(.N), F(.V)))
 }
 
 // True if `addr` is the data address of I/O register `io` and the profile has that register.
@@ -184,14 +130,18 @@ push_return :: proc(b: ^ir.Builder, cfg: ^Config, ret_bytes: u64) {
 // Pops a return address and returns it as a byte address.
 @(private)
 pop_return :: proc(b: ^ir.Builder, cfg: ^Config) -> ir.Operand {
-	n := u8(cfg.profile.pc_bytes)
-	// lowest byte is deepest: at SP + n
-	value := ir.load(b, DMEM, ir.add(b, SP_OP(), ir.imm(u64(n), 16)), 8)
-	for i in 1 ..< n {
-		byte := ir.load(b, DMEM, ir.add(b, SP_OP(), ir.imm(u64(n - i), 16)), 8)
-		value = ir.concat(b, value, byte)
+	n := u64(cfg.profile.pc_bytes)
+	// the highest byte is at SP + 1, the lowest at SP + n
+	value: ir.Operand
+	for i in 1 ..= n {
+		addr := ir.add(b, SP_OP(), ir.imm(i, 16))
+		if i == n {
+			ir.write(b, SP_OP(), addr)
+			addr = SP_OP()
+		}
+		byte := ir.load(b, DMEM, addr, 8)
+		value = i == 1 ? byte : ir.concat(b, byte, value)
 	}
-	ir.write(b, SP_OP(), ir.add(b, SP_OP(), ir.imm(u64(n), 16)))
 	return ir.shl(b, ir.fit(b, value, CODE_BITS), ir.imm(1, CODE_BITS))
 }
 
@@ -215,35 +165,35 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 
 	// --- arithmetic --------------------------------------------------------------------
 	case .Add:
-		ir.write(b, R(d), add_flags(b, R(d), R(r), ZERO1(), true))
+		ir.write(b, R(d), arith_flags(b, ir.add_carry(b, R(d), R(r))))
 	case .Adc:
-		ir.write(b, R(d), add_flags(b, R(d), R(r), F(.C), true))
+		ir.write(b, R(d), arith_flags(b, ir.add_carry(b, R(d), R(r), F(.C))))
 	case .Sub:
-		ir.write(b, R(d), sub_flags(b, R(d), R(r), ZERO1(), false))
+		ir.write(b, R(d), arith_flags(b, ir.sub_borrow(b, R(d), R(r))))
 	case .Subi:
-		ir.write(b, R(d), sub_flags(b, R(d), k8(inst.k), ZERO1(), false))
+		ir.write(b, R(d), arith_flags(b, ir.sub_borrow(b, R(d), k8(inst.k))))
 	case .Sbc:
-		ir.write(b, R(d), sub_flags(b, R(d), R(r), F(.C), true))
+		ir.write(b, R(d), arith_flags(b, ir.sub_borrow(b, R(d), R(r), F(.C)), keep_z = true))
 	case .Sbci:
-		ir.write(b, R(d), sub_flags(b, R(d), k8(inst.k), F(.C), true))
+		ir.write(b, R(d), arith_flags(b, ir.sub_borrow(b, R(d), k8(inst.k), F(.C)), keep_z = true))
 	case .Cp:
-		sub_flags(b, R(d), R(r), ZERO1(), false)
+		arith_flags(b, ir.sub_borrow(b, R(d), R(r)))
 	case .Cpc:
-		sub_flags(b, R(d), R(r), F(.C), true)
+		arith_flags(b, ir.sub_borrow(b, R(d), R(r), F(.C)), keep_z = true)
 	case .Cpi:
-		sub_flags(b, R(d), k8(inst.k), ZERO1(), false)
+		arith_flags(b, ir.sub_borrow(b, R(d), k8(inst.k)))
 	case .Neg:
-		ir.write(b, R(d), sub_flags(b, ir.imm(0, 8), R(d), ZERO1(), false))
+		ir.write(b, R(d), arith_flags(b, ir.sub_borrow(b, ir.imm(0, 8), R(d))))
 	case .Adiw:
-		write_pair(b, d, add_flags(b, pair(b, d), ir.imm(u64(inst.k), 16), ZERO1(), false))
+		write_pair(b, d, arith_flags(b, ir.add_carry(b, pair(b, d), ir.imm(u64(inst.k), 16)), with_h = false))
 	case .Sbiw:
-		write_pair(b, d, sub_flags(b, pair(b, d), ir.imm(u64(inst.k), 16), ZERO1(), false, false))
-	case .Inc, .Dec:
-		res := inst.mnemonic == .Inc ? ir.add(b, R(d), ir.imm(1, 8)) : ir.sub(b, R(d), ir.imm(1, 8))
-		f: Flag_Values
-		f.v = ir.eq(b, res, ir.imm(inst.mnemonic == .Inc ? 0x80 : 0x7F, 8))
-		f.n, f.z, f.s = nzs(b, res, f.v)
-		write_flags(b, f)
+		write_pair(b, d, arith_flags(b, ir.sub_borrow(b, pair(b, d), ir.imm(u64(inst.k), 16)), with_h = false))
+	case .Inc, .Dec: // C and H stay as they are
+		res := inst.mnemonic == .Inc ? ir.add_carry(b, R(d), ir.imm(1, 8)) : ir.sub_borrow(b, R(d), ir.imm(1, 8))
+		ir.write(b, F(.V), ir.overflow(b, res))
+		ir.write(b, F(.N), ir.bit(b, res, 7))
+		ir.write(b, F(.Z), ir.eq(b, res, ir.imm(0, 8)))
+		ir.write(b, F(.S), ir.bxor(b, F(.N), F(.V)))
 		ir.write(b, R(d), res)
 	case .Mul, .Muls, .Mulsu, .Fmul, .Fmuls, .Fmulsu:
 		signed_d := inst.mnemonic == .Muls || inst.mnemonic == .Mulsu || inst.mnemonic == .Fmuls || inst.mnemonic == .Fmulsu
@@ -251,13 +201,11 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 		x := signed_d ? ir.sext(b, R(d), 16) : ir.zext(b, R(d), 16)
 		y := signed_r ? ir.sext(b, R(r), 16) : ir.zext(b, R(r), 16)
 		p := ir.mul(b, x, y)
-		f: Flag_Values
-		f.c = ir.bit(b, p, 15)
+		ir.write(b, F(.C), ir.bit(b, p, 15))
 		if inst.mnemonic == .Fmul || inst.mnemonic == .Fmuls || inst.mnemonic == .Fmulsu {
 			p = ir.shl(b, p, ir.imm(1, 16))
 		}
-		f.z = ir.eq(b, p, ir.imm(0, 16))
-		write_flags(b, f)
+		ir.write(b, F(.Z), ir.eq(b, p, ir.imm(0, 16)))
 		write_pair(b, 0, p)
 
 	// --- logic -------------------------------------------------------------------------
@@ -269,25 +217,21 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 		case .Or, .Ori:   res = ir.bor(b, R(d), y)
 		case .Eor:        res = ir.bxor(b, R(d), y)
 		}
-		logic_flags(b, res)
 		ir.write(b, R(d), res)
+		logic_flags(b, R(d))
 	case .Com:
-		res := ir.bnot(b, R(d))
-		logic_flags(b, res)
+		ir.write(b, R(d), ir.bnot(b, R(d)))
 		ir.write(b, F(.C), ir.imm(1, 1))
-		ir.write(b, R(d), res)
-	case .Lsr:
-		res := ir.lshr(b, R(d), ir.imm(1, 8))
-		shift_right_flags(b, R(d), res)
-		ir.write(b, R(d), res)
-	case .Asr:
-		res := ir.ashr(b, R(d), ir.imm(1, 8))
-		shift_right_flags(b, R(d), res)
-		ir.write(b, R(d), res)
+		logic_flags(b, R(d))
+	case .Lsr, .Asr:
+		ir.write(b, F(.C), ir.bit(b, R(d), 0))
+		ir.write(b, R(d), inst.mnemonic == .Lsr ? ir.lshr(b, R(d), ir.imm(1, 8)) : ir.ashr(b, R(d), ir.imm(1, 8)))
+		shift_right_flags(b, R(d))
 	case .Ror:
-		res := ir.concat(b, ir.extract(b, R(d), 1, 7), F(.C))
-		shift_right_flags(b, R(d), res)
+		res := ir.concat(b, ir.extract(b, R(d), 1, 7), F(.C)) // with the old C
+		ir.write(b, F(.C), ir.bit(b, R(d), 0))
 		ir.write(b, R(d), res)
+		shift_right_flags(b, R(d))
 	case .Swap:
 		ir.write(b, R(d), ir.concat(b, ir.extract(b, R(d), 4, 4), ir.extract(b, R(d), 0, 4)))
 	case .Bst:
@@ -325,16 +269,14 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 		case .Disp:    addr = ir.add(b, p, ir.imm(u64(inst.k), 16))
 		}
 		is_load := inst.mnemonic == .Ld || inst.mnemonic == .Ldd
-		// The manual leaves `ld r26, X+` and friends undefined; this order lets the loaded
-		// value win over the pointer update.
-		value: ir.Operand
-		if is_load do value = ir.load(b, DMEM, addr, 8)
-		else do ir.store(b, DMEM, addr, R(r))
+		// The manual leaves `ld r26, X+` and `st X+, r26` and friends undefined. This order lets
+		// the loaded value win over the pointer update, and stores the old one.
+		if !is_load do ir.store(b, DMEM, addr, R(r))
 		#partial switch inst.mode {
 		case .Pre_Dec:  write_pair(b, base, addr)
 		case .Post_Inc: write_pair(b, base, ir.add(b, p, ir.imm(1, 16)))
 		}
-		if is_load do ir.write(b, R(d), value)
+		if is_load do ir.write(b, R(d), ir.load(b, DMEM, addr, 8))
 	case .Lpm, .Elpm:
 		p := pair(b, 30)
 		addr := inst.mnemonic == .Elpm ? ir.concat(b, p, ir.reg(RAMPZ, 8)) : ir.zext(b, p, CODE_BITS)
@@ -351,9 +293,8 @@ lift :: proc(cfg: ^Config, inst: Instruction, addr: u64, next_size: u8, b: ^ir.B
 		ir.store(b, DMEM, SP_OP(), R(r))
 		ir.write(b, SP_OP(), ir.sub(b, SP_OP(), ir.imm(1, 16)))
 	case .Pop:
-		sp := ir.add(b, SP_OP(), ir.imm(1, 16))
-		ir.write(b, SP_OP(), sp)
-		ir.write(b, R(d), ir.load(b, DMEM, sp, 8))
+		ir.write(b, SP_OP(), ir.add(b, SP_OP(), ir.imm(1, 16)))
+		ir.write(b, R(d), ir.load(b, DMEM, SP_OP(), 8))
 	case .Cbi, .Sbi:
 		io := cfg.profile.io_base + u16(inst.io)
 		v := data_read(b, cfg, io)

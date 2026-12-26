@@ -177,8 +177,7 @@ block_0100:
             store dmem[sp] = 0x81:8
             t0:16 = sub sp, 0x1:16
             store dmem[t0] = 0x0:8
-            t1:16 = sub sp, 0x2:16
-            sp = t1
+            sp = sub sp, 0x2:16
             goto 0x110:24  (call)
   -> Call_Return 0x0102, call 0x0110
 
@@ -207,8 +206,7 @@ block_010a:
             store dmem[sp] = 0x86:8
             t3:16 = sub sp, 0x1:16
             store dmem[t3] = 0x0:8
-            t4:16 = sub sp, 0x2:16
-            sp = t4
+            sp = sub sp, 0x2:16
             goto t2  (call)
   -> Call_Return 0x010c, call 0x0100, call 0x0110 (indirect target unresolved)
 
@@ -232,8 +230,7 @@ block_0112:
 
 block_0114:
   0114  lds r24, 0x9508
-            t0:8 = load dmem[0x9508:16]
-            r24 = t0
+            r24 = load dmem[0x9508:16]
   0118  ret
             <ret>
   -> return
@@ -252,16 +249,14 @@ block_011a:    ; shared by 0x0100, 0x0110
 `
 
 @(private = "file")
-RET_IR :: `            t0:16 = add sp, 0x2:16
+RET_IR :: `            t0:16 = add sp, 0x1:16
             t1:8 = load dmem[t0]
-            t2:16 = add sp, 0x1:16
-            t3:8 = load dmem[t2]
-            t4:16 = concat t1, t3
-            t5:16 = add sp, 0x2:16
-            sp = t5
-            t6:24 = zext t4
-            t7:24 = shl t6, 0x1:24
-            goto t7  (return)
+            sp = add sp, 0x2:16
+            t2:8 = load dmem[sp]
+            t3:16 = concat t2, t1
+            t4:24 = zext t3
+            t5:24 = shl t4, 0x1:24
+            goto t5  (return)
 `
 
 @(test)

@@ -182,6 +182,13 @@ functions beyond that is described at the end of "Functions".
   Nothing from analysis flows in, so the result can be cached and tested on its own.
 * The flat IR names registers explicitly and is **not** SSA. Temporaries are local to one
   instruction. Flags are separate 1-bit registers.
+* Flags are asked from the operation that sets them. `t0 = sub r24, r22, cf` takes the borrow in as a
+  third operand, `carry t0, 8` is the carry or borrow out of its low 8 bits (`carry t0, 4` is AVR's H)
+  and `overflow t0` its signed overflow. Both need a temporary that an `add` or `sub` of the same
+  instruction made, which `ir.validate` checks; it does not matter if the inputs are overwritten by
+  then. For the same reason a rewrite of such an `add` or `sub` in a later layer has to look at the
+  `carry` and `overflow` that ask about it. `ir.write` lets the last operation write the register
+  itself, so a copy is only there if the value is needed after the register changed.
 * Control flow (block boundaries, call targets) is read from the lifted IR, not from the decoder.
   `Flow_Hint.Call` is only a hint; "a call returns to the next instruction" is recorded as an
   assumed edge (`Call_Return`). `flow_of` is a pure function of the lifted IR.

@@ -71,7 +71,8 @@ get :: proc(s: ^Store, addr: u64) -> (idx: u32, ok: bool) {
 			lifted = false
 		}
 	}
-	if !lifted do resize(&s.ops, int(first))
+	if lifted do ir.renumber(s.ops[first:])
+	else do resize(&s.ops, int(first))
 
 	idx = u32(len(s.instrs))
 	append(&s.instrs, Instr{

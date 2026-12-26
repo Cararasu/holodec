@@ -33,6 +33,35 @@ binary :: proc(b: ^Builder, code: Op_Code, x, y: Operand) -> Operand {
 	return dst
 }
 
+// x + y + cin and x - y - cin; without `cin` there is no carry in. Never folded to a constant, so
+// that `carry` and `overflow` can ask about the result.
+add_carry :: proc(b: ^Builder, x, y: Operand, cin := Operand{}) -> Operand { return with_carry(b, .Add, x, y, cin) }
+sub_borrow :: proc(b: ^Builder, x, y: Operand, cin := Operand{}) -> Operand { return with_carry(b, .Sub, x, y, cin) }
+
+@(private = "file")
+with_carry :: proc(b: ^Builder, code: Op_Code, x, y, cin: Operand) -> Operand {
+	assert(x.bits == y.bits, "operand widths differ")
+	assert(cin.kind == .None || cin.bits == 1, "carry in must be 1 bit")
+	dst := temp(b, x.bits)
+	emit(b, Op{code = code, dst = dst, a = x, b = y, c = cin})
+	return dst
+}
+
+// The carry (borrow) out of the low n bits of the add_carry (sub_borrow) that returned r.
+carry :: proc(b: ^Builder, r: Operand, n: u8) -> Operand {
+	assert(r.kind == .Temp && n >= 1 && n <= r.bits)
+	dst := temp(b, 1)
+	emit(b, Op{code = .Carry, dst = dst, a = r, b = imm(u64(n), 8)})
+	return dst
+}
+
+overflow :: proc(b: ^Builder, r: Operand) -> Operand {
+	assert(r.kind == .Temp && r.bits >= 2)
+	dst := temp(b, 1)
+	emit(b, Op{code = .Overflow, dst = dst, a = r})
+	return dst
+}
+
 unary :: proc(b: ^Builder, code: Op_Code, x: Operand, out_bits: u8, offset: u64 = 0) -> Operand {
 	if is_const(x) {
 		if v, err := eval_unary(code, x.value, x.bits, offset); err == .None {
@@ -102,9 +131,19 @@ concat :: proc(b: ^Builder, lo, hi: Operand) -> Operand {
 	return dst
 }
 
+// Writes a register. If the last op made `value`, it writes the register itself, without a copy, and
+// the temporary is gone: read the register after that. `validate` finds a use of the temporary,
+// because its number is not given out again; `renumber` closes the gap afterwards.
 write :: proc(b: ^Builder, dst: Operand, value: Operand) {
 	assert(dst.kind == .Reg)
 	assert(dst.bits == value.bits, "write width mismatch")
+	if value.kind == .Temp && len(b.ops) > 0 {
+		last := &b.ops[len(b.ops) - 1]
+		if last.dst.kind == .Temp && last.dst.index == value.index {
+			last.dst = dst
+			return
+		}
+	}
 	emit(b, Op{code = .Copy, dst = dst, a = value})
 }
 
@@ -129,4 +168,19 @@ jump :: proc(b: ^Builder, target: Operand, hint := Flow_Hint.None) {
 
 intrinsic :: proc(b: ^Builder, id: int) {
 	emit(b, Op{code = .Intrinsic, a = imm(u64(id), 16)})
+}
+
+// Numbers the temporaries of one valid instruction from 0 in the order they are made.
+renumber :: proc(ops: []Op) {
+	index: [MAX_TEMPS]u16 = ---
+	next: u16
+	for &op in ops {
+		for o in ([]^Operand{&op.a, &op.b, &op.c}) {
+			if o.kind == .Temp do o.index = index[o.index]
+		}
+		if op.dst.kind != .Temp do continue
+		index[op.dst.index] = next
+		op.dst.index = next
+		next += 1
+	}
 }

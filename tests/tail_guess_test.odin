@@ -751,6 +751,7 @@ stack_effect_of_other_shapes :: proc(t: ^testing.T) {
 		{"minus itself", {{code = .Sub, dst = SP, a = n(4), b = SP}}, 0, false},
 		{"minus a register", {{code = .Sub, dst = SP, a = SP, b = FP}}, 0, false},
 		{"plus a register", {{code = .Add, dst = SP, a = SP, b = FP}}, 0, false},
+		{"plus a constant and a carry", {{code = .Add, dst = SP, a = SP, b = n(4), c = ir.imm(1, 1)}}, 0, false},
 		{"aligned", {{code = .And, dst = SP, a = SP, b = n(-16)}}, 0, false},
 		{"undefined", {{code = .Undefined, dst = SP}}, 0, false},
 		{"a part", {{code = .Copy, dst = SPL, a = ir.imm(0, 16)}}, 0, false},

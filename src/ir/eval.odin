@@ -68,6 +68,17 @@ eval_unary :: proc(code: Op_Code, x: u64, bits: u8, offset: u64 = 0) -> (u64, Ev
 	return 0, .Not_A_Value_Op
 }
 
+// The carries out of every bit of the Add or Sub that made r from x and y (borrows for Sub): bit i
+// is the carry out of bit i. A carry into the operation shows in r, so it is not needed here.
+carries :: proc(code: Op_Code, x, y, r: u64) -> u64 {
+	if code == .Sub do return (~x & y) | ((~x | y) & r)
+	return (x & y) | ((x | y) & ~r)
+}
+
+// The value of Carry (out of the low n bits) and Overflow, from `carries` of a `bits` wide operation.
+eval_carry :: proc(c: u64, n: u64) -> u64 { return (c >> uint(n - 1)) & 1 }
+eval_overflow :: proc(c: u64, bits: u8) -> u64 { return ((c >> uint(bits - 1)) ~ (c >> uint(bits - 2))) & 1 }
+
 is_compare :: proc(code: Op_Code) -> bool {
 	#partial switch code {
 	case .Eq, .Ne, .ULt, .ULe, .SLt, .SLe: return true

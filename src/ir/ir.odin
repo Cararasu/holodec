@@ -3,7 +3,7 @@
 // It is NOT in SSA form: operands name architecture registers directly, and temporaries are
 // local to one instruction. Each instruction lifts to a short list of Ops executed in order.
 // This IR is the semantic ground truth that every later layer is built from, so it is kept
-// literal and verbose: no simplification happens here beyond folding constant-only operations.
+// literal: no simplification happens here beyond folding constant-only operations.
 package ir
 
 import "../arch"
@@ -28,7 +28,8 @@ Op_Code :: enum u8 {
 
 	Copy, // dst = a
 
-	// dst = a <op> b, all three of equal width
+	// dst = a <op> b, all three of equal width. Add and Sub take an optional third operand c of
+	// 1 bit, the carry or borrow into them: a + b + c, a - b - c.
 	Add, Sub, Mul,
 	UDiv, URem, SDiv, SRem,
 	And, Or, Xor,
@@ -41,6 +42,11 @@ Op_Code :: enum u8 {
 
 	// dst (1 bit) = a <cmp> b
 	Eq, Ne, ULt, ULe, SLt, SLe,
+
+	// About the operation that made a, not only about its value: a must be a temporary made by an
+	// Add or Sub of the same instruction. That the inputs may be overwritten since does not matter.
+	Carry,    // dst (1 bit) = the carry (Add) or borrow (Sub) out of its low b bits; b is a constant
+	Overflow, // dst (1 bit) = whether it overflowed as a signed operation
 
 	ZExt,    // dst = a zero-extended to dst.bits
 	SExt,    // dst = a sign-extended to dst.bits
@@ -72,6 +78,7 @@ Op :: struct {
 	dst:   Operand,
 	a:     Operand,
 	b:     Operand,
+	c:     Operand, // only Add and Sub, may be None
 }
 
 mask :: #force_inline proc "contextless" (bits: u8) -> u64 {

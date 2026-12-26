@@ -74,6 +74,7 @@ write_byte :: proc(m: ^Machine, space: arch.Space_Id, addr: u64, v: u8) {
 // a jump or taken branch target, otherwise `fallthrough_addr`.
 execute :: proc(m: ^Machine, ops: []Op, fallthrough_addr: u64) -> (next: u64, err: Exec_Error) {
 	temps: [MAX_TEMPS]u64
+	carried: [MAX_TEMPS]u64 = --- // `carries` of the temporaries that an Add or Sub made
 
 	value :: proc(m: ^Machine, temps: ^[MAX_TEMPS]u64, o: Operand) -> u64 {
 		switch o.kind {
@@ -123,6 +124,15 @@ execute :: proc(m: ^Machine, ops: []Op, fallthrough_addr: u64) -> (next: u64, er
 			m.intrinsics += 1
 		case .Undefined:
 			set(m, &temps, op.dst, 0)
+		case .Add, .Sub:
+			cin := value(m, &temps, op.c)
+			v := op.code == .Add ? x + y + cin : x - y - cin
+			if op.dst.kind == .Temp do carried[op.dst.index] = carries(op.code, x, y, v)
+			set(m, &temps, op.dst, v)
+		case .Carry:
+			set(m, &temps, op.dst, eval_carry(carried[op.a.index], y))
+		case .Overflow:
+			set(m, &temps, op.dst, eval_overflow(carried[op.a.index], op.a.bits))
 		case .Concat:
 			v, _ := eval_binary(.Concat, x, y, op.a.bits)
 			set(m, &temps, op.dst, v)

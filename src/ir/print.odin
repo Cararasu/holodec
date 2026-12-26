@@ -42,6 +42,7 @@ op_name :: proc(code: Op_Code) -> string {
 	case .ZExt:  return "zext"
 	case .SExt:  return "sext"
 	case .Concat: return "concat"
+	case .Overflow: return "overflow"
 	}
 	return "?"
 }
@@ -59,6 +60,11 @@ write_op :: proc(sb: ^strings.Builder, a: ^arch.Architecture, op: Op) {
 		dst(sb, a, op)
 		write_operand(sb, a, op.a)
 		fmt.sbprintf(sb, "[%d:%d]", op.b.value, op.dst.bits)
+	case .Carry:
+		dst(sb, a, op)
+		strings.write_string(sb, "carry ")
+		write_operand(sb, a, op.a)
+		fmt.sbprintf(sb, ", %d", op.b.value)
 	case .Load:
 		dst(sb, a, op)
 		fmt.sbprintf(sb, "load %s[", a.spaces[op.space].name)
@@ -97,6 +103,10 @@ write_op :: proc(sb: ^strings.Builder, a: ^arch.Architecture, op: Op) {
 		if op.b.kind != .None {
 			strings.write_string(sb, ", ")
 			write_operand(sb, a, op.b)
+		}
+		if op.c.kind != .None {
+			strings.write_string(sb, ", ")
+			write_operand(sb, a, op.c)
 		}
 	}
 }

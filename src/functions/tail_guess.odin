@@ -251,6 +251,7 @@ stack_offset :: proc(a: ^arch.Architecture, ops: []ir.Op, o: ir.Operand) -> (off
 		} else if op.dst.kind != .Temp || op.dst.index != o.index {
 			continue
 		}
+		if op.c.kind != .None do return 0, false // plus a carry
 		#partial switch op.code {
 		case .Copy:
 			return stack_offset(a, ops[:i], op.a)

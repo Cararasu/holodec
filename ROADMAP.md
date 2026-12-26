@@ -240,9 +240,9 @@ rejected (test).
 
 ## Phase 3: SSA construction (layer 3)
 
-- [ ] First: a simpler IR per instruction. `add` and `sub` take an optional carry-in, `carry t, n` and
+- [x] First: a simpler IR per instruction. `add` and `sub` take an optional carry-in, `carry t, n` and
       `overflow t` give the flags of the operation that made `t`, and results go straight into
-      registers. Today `cpi` lifts to 23 operations, then to 7. Checked against simavr as before.
+      registers. `cpi` went from 23 operations to 7, the whole corpus to less than half.
 - [ ] SSA data structure: per function, an arena (`virtual.Arena`) so rebuilding means
       `free_all`. Blocks with phis listed separately and terminators on the block, as the
       `main2` sketch already had.
