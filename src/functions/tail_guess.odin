@@ -39,6 +39,10 @@ Guess :: struct {
 //    unless that is T: `rjmp test; body: ..; test: ..; brne body` is a loop.
 // 8. No path from T in R releases stack that R did not push itself, see releases_stack. Else
 //    T is an epilogue that restores the registers this function saved.
+// 9. R has no computed jump, even one whose targets the facts give. `ijmp` belongs to a switch, and
+//    the check of its index and the default code to the function that jumps there: libgcc's
+//    __tablejump2__ would take the cases away from it. This reads no fact: R is part of W, whose
+//    walk is in `rs`, and whether a jump is computed is a matter of its lifted code.
 //
 // The result changes only with
 // - the facts recorded in `rs`: those the walk of W reads, as all other code looked at is part
@@ -55,8 +59,9 @@ Guess :: struct {
 //
 // Cost: walking W once, then searches in it that take no more memory. The code reached without
 // the jumps still to be decided grows with every decision, so all these steps together are one
-// walk. It rejects most jumps inside a function. Each jump it does not reject costs a walk of R
-// and one of W - J, so a function made of n tail calls in a chain takes time quadratic in n.
+// walk, and a jump that it has come to is decided first. It rejects most jumps inside a function.
+// Each jump it does not reject costs a walk of R and one of W - J, so a function made of n tail
+// calls in a chain takes time quadratic in n.
 // Two more bounds that only made-up code comes near: after each decision the undecided jumps are
 // looked at again, which is quadratic in their number. And rule 8 visits a node of R again each
 // time its depth drops, so up to the size of R times the deepest push: 4 s for 48000 words
@@ -145,15 +150,27 @@ propose :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64
 		}
 		if len(pending) == 0 do break
 
-		cand := pending[0]
-		ordered_remove(&pending, 0)
-		if is_tail_call(&c, cand.site, cand.target, common.span, &reached, &rest) && !releases_stack(&c, &reached, depth, &work) {
+		// One that `common` has reached, so that `common` grows by all that is behind it. There always is one, as W is
+		// reached from the entry. Which one comes first changes only the work: the answers are about W, not `common`.
+		next := 0
+		for cand, i in pending do if common.has[cand.site] {
+			next = i
+			break
+		}
+		cand := pending[next]
+		ordered_remove(&pending, next)
+		if is_tail_call(&c, cand.site, cand.target, common.span, &reached, &rest) && !has_computed_jump(&c, &reached) && !releases_stack(&c, &reached, depth, &work) {
 			append(&guesses, Guess{site = code_instr(&c, cand.site).addr, target = code_instr(&c, cand.target).addr})
 		}
 		decided(&common, cand, left_out, jumped_to)
 	}
+	slice.sort_by(guesses[:], proc(a, b: Guess) -> bool { return a.site < b.site })
 	return
 }
+
+// Counts the nodes that is_tail_call has walked in this thread, in test builds only.
+@(thread_local)
+tail_call_steps: int
 
 // Rules 5 to 7 for the jump at node `site` to node `target`. `known` is the span of a part of
 // W - J, to give up early. `rest` is scratch, and so is `reached`, but if the result is true it
@@ -175,6 +192,7 @@ is_tail_call :: proc(c: ^Code, site, target: u32, known: [2]u64, reached, rest: 
 			part_add(reached, n.to)
 		}
 	}
+	when ODIN_TEST do tail_call_steps += len(reached.nodes)
 
 	part_clear(rest)
 	part_add(rest, 0)
@@ -185,10 +203,18 @@ is_tail_call :: proc(c: ^Code, site, target: u32, known: [2]u64, reached, rest: 
 			part_add(rest, n.to)
 		}
 	}
+	when ODIN_TEST do tail_call_steps += len(rest.nodes)
 	// Rule 7, and with it rules 5 and 6: all bytes of an instruction in W - J are in its span.
 	// If rule 7 is ever relaxed, the other two need checks of their own.
 	for node in reached.nodes do if in_span(code_instr(c, node), rest.span) do return false
 	return true
+}
+
+// Rule 9.
+@(private = "file")
+has_computed_jump :: proc(c: ^Code, reached: ^Part) -> bool {
+	for node in reached.nodes do if .Jump in blocks.flow_of(c.s, c.instrs[node]).computed do return true
+	return false
 }
 
 // Rule 8 for the code in `reached`, whose first node is where it is entered. True if some path

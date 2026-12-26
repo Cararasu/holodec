@@ -1451,6 +1451,29 @@ tail_guess_wrong_ones_go_one_by_one :: proc(t: ^testing.T) {
 	testing.expect_value(t, x.a.discoveries, before + LINKS + 1)
 }
 
+// Rule 9: the code behind the jump goes on to a switch, whose targets are known. The same with a return is a guess.
+@(test)
+tail_guess_not_a_switch :: proc(t: ^testing.T) {
+	// 0x100  nop
+	// 0x102  rjmp 0x108
+	// 0x108  ijmp, or a nop before it; or ret
+	// 0x10c  ret, a case
+	// 0x10e  ret, a case
+	for code in ([][2]u16{{0x9409, 0xFFFF}, {0x0000, 0x9409}, {0x9508, 0xFFFF}}) {
+		x: Claim_Prog
+		claim_prog_init(t, &x, {0x0000, 0xC002, 0xFFFF, 0xFFFF, code[0], code[1], 0x9508, 0x9508}, {0x100})
+		defer claim_prog_destroy(&x)
+		is_switch := code[0] != 0x9508
+		for word, i in code do if word == 0x9409 {
+			_, err := facts.set_user(&x.fs, facts.make_key(.Jump_Targets, facts.code(0x108 + 2 * u64(i))), facts.Targets{addrs = {0x10c, 0x10e}, complete = true})
+			testing.expect_value(t, err, facts.Error.None)
+		}
+		settle(t, &x)
+		expect_guess_facts(t, &x, is_switch ? {} : {{0x108, "tail call from 0x0102"}})
+		testing.expect(t, !x.a.fns.list[0].unknown_exit)
+	}
+}
+
 // Asking every function again on every update would give the same results, so only the count
 // shows it.
 @(test)
