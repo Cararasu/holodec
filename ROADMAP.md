@@ -256,6 +256,12 @@ rejected (test).
       Calls are executed by interpreting the callee's SSA (or by falling back to flat IR).
 - [ ] SSA validator: dominance of definitions, phi argument count equals predecessor count,
       widths.
+- [ ] **Places:** a table from every register write (instruction, register), function entry and
+      call result to its SSA value, also for copies and constants, and for every value the
+      instructions it comes from. Passes change values only through one `replace` that carries
+      this along; the validator checks that no place is lost.
+- [ ] `-ssa` in the CLI. The website shows SSA only once it is simplified (phase 5).
+- [ ] Jump tables: recognised on SSA, they give `Jump_Targets` facts, which flow back into L2.
 
 **Exit:** every corpus test program gives identical results when executed from SSA as from
 flat IR.
@@ -329,8 +335,14 @@ Both variants pass the corpus execution tests.
       that use them; real type recovery comes later).
 - [ ] Expression simplification on the AST (not while printing).
 - [ ] **AST interpreter**, same corpus tests again.
+- [ ] Variables: groups of SSA values joined by phis, through spill slots and through calls that
+      preserve the register, with pieces for multi-byte ones. One register can hold several, and
+      one can move between registers.
 - [ ] Variable naming: parameters `arg_N`, return `result`, locals by role; user renames are
-      facts.
+      facts. A name or type is saved with the places the variable is written at (function,
+      instruction, register, bits), never with a value number. A name at one place applies to all
+      connected ones, unless the user splits them. Functions that share code have their own names.
+      A copy `b = a` comes back if both are named or live at the same time.
 
 **Exit:** both Fibonacci functions print as code a reader recognises as the C source, the
 AST interpreter agrees with the binary on the corpus, and the goto count is reported.
@@ -392,8 +404,7 @@ Start only after phase 6 works for AVR.
 - [ ] Benchmark report generated from the corpus: function boundary F1, signature accuracy,
       execution equivalence, readability (lines, gotos, variable count), per optimisation level.
 - [ ] Comparison with Ghidra (which supports AVR8) on the same corpus and metrics.
-- [ ] Jump tables and switch recovery: value-set analysis on SSA produces `Jump_Targets` facts,
-      which flow back into L2.
+- [ ] Computed jumps that phase 3 does not recognise: value-set analysis on SSA.
 - [ ] Type recovery (structs, pointers, arrays), in the spirit of TIE / Mycroft.
 - [ ] Scripting or plugin interface for custom passes and facts.
 
