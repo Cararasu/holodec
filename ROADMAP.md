@@ -375,7 +375,11 @@ Start only after phase 6 works for AVR.
 
 - [ ] Prerequisite: operands wider than 64 bits (SSE/AVX). Replace `u64` values with a wide
       value type in IR, interpreter and folding (`core:math/big` or a fixed 512-bit type).
-- [ ] Decision point: how to write the semantics.
+- [ ] **Requirement: instructions are data, loaded at run time.** Fixing or adding an instruction
+      (decoding and semantics) needs no recompile, and users can add their own, e.g. for custom
+      chips. Loaded descriptions are checked like all input: a mistake is an error with its
+      place in the file, never wrong IR. A project must notice when the descriptions changed.
+- [ ] Decision point: how to write the semantics. The requirement rules out (c) as the only way.
       Options: (a) capstone for decoding plus semantics in our own spec language;
       (b) Ghidra SLEIGH specs through a C shim around libsla (Odin can't call C++);
       (c) hand-written Odin builder code as for AVR.
@@ -383,7 +387,8 @@ Start only after phase 6 works for AVR.
       Whichever is chosen, it is checked against **Unicorn**, the same way phase 1 checks AVR
       against simavr.
 - [ ] If (a): the spec language. It produces exactly the `ir.Builder` calls the AVR lifter makes
-      today; port AVR to it as the first test, and check the generated IR is identical.
+      today; port AVR to it as the first test, and check the generated IR is identical. Measure
+      lifting speed against the Odin code.
 - [ ] Sub-registers with `zero_extends_parent` (already in `arch.Register`), flags as separate
       registers, segment registers.
 - [ ] Builtins: named operations with declared inputs, outputs and memory effects and their own
