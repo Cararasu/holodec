@@ -196,6 +196,11 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 		count += 1
 		all := make([dynamic]u64, context.temp_allocator)
 		source := facts.Source.Calling_Convention
+		Number :: struct {
+			reg:   arch.Reg_Id,
+			value: u64,
+		}
+		places := make(map[Number]bit_set[tables.Assumed_Place], context.temp_allocator)
 		for m in functions.owners(&s.analysis.fns, jump) {
 			fn := &s.analysis.fns.list[m.fn]
 			f, err := ssa.build(&s.code, fn)
@@ -207,11 +212,15 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 			testing.expectf(t, r.refusal == .None, "%s: 0x%x in the function at 0x%x has a fact, but %v", name, jump, fn.entry, r.refusal, loc = loc)
 			append(&all, ..r.targets)
 			source = min(source, r.source)
-			for x in r.assumed {
-				text := fmt.tprintf("%s = ", s.fe.arch.registers[x.reg].name)
-				testing.expectf(t, strings.contains(fact.note, text), "%s: %s does not name %s", name, fact.note, text, loc = loc)
-			}
+			for x in r.assumed do places[{x.reg, x.value}] += x.places
 			testing.expect(t, !r.unknown_ways || strings.contains(fact.note, "no way back"), fact.note, loc = loc)
+		}
+		// The note names each number once, with all places where one of them needs it.
+		testing.expectf(t, strings.count(fact.note, " = ") == len(places), "%s: %s, but it is %v", name, fact.note, places, loc = loc)
+		for number, at in places {
+			where_ := at == {.Entry} ? "" : at == {.After_Calls} ? " after calls" : " also after calls"
+			text := fmt.tprintf(", %s = %d%s,", s.fe.arch.registers[number.reg].name, number.value, where_)
+			testing.expectf(t, strings.contains(fmt.tprintf("%s,", fact.note), text), "%s: %s does not say %s", name, fact.note, text, loc = loc)
 		}
 		slice.sort(all[:])
 		list := slice.unique(all[:])
@@ -723,6 +732,117 @@ tables_session_shared_jump :: proc(t: ^testing.T) {
 	_, ok = found_fact(with_all, b.labels["jump"])
 	testing.expect(t, !ok, "a list without the entries of the third function")
 	expect_reported(t, with_all, b.labels["jump"])
+}
+
+// Functions that share a jump and need r1 in different places. The note has every number once, in one order.
+@(test)
+tables_session_shared_jump_after_calls :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	r1_of :: proc(entry: u64) -> facts.Key { return facts.make_key(.Location_Value, facts.function(entry, facts.register_loc(R1))) }
+	// The first function calls something before its switch, the other one does not. In both orders.
+	for calls_first in ([]bool{true, false}) {
+		a := asm_make()
+		call(&a, "f")
+		call(&a, "g")
+		put(&a, RET)
+		for name, i in ([]string{"f", "g"}) {
+			mark(&a, name)
+			if (i == 0) == calls_first do call(&a, "end")
+			fetch(&a)
+			check(&a, 2, "end")
+			point(&a, "t", zero = true)
+			go(&a, "jump")
+		}
+		mark(&a, "jump")
+		put(&a, IJMP)
+		entries(&a, "t", "end", "a")
+		mark(&a, "a")
+		put(&a, INC)
+		mark(&a, "end")
+		put(&a, RET)
+		for len(a.words) < int(a.labels["t"] / 2) + 0x100 do put(&a, RET)
+		entries(&a, "with_1", "a", "end", "end") // what t is with r1 = 1
+		s := start(t, &a)
+		if s == nil do return
+		defer session.close(s)
+		jump := a.labels["jump"]
+		look :: proc(t: ^testing.T, s: ^session.Session, a: ^Asm, jump: u64, note: string, list: []Entries, source := facts.Source.Calling_Convention, loc := #caller_location) {
+			f, ok := found_fact(s, jump)
+			if !testing.expect(t, ok, "no fact", loc = loc) do return
+			expect_entries(t, f, a, list, loc)
+			testing.expect_value(t, f.note, note, loc = loc)
+			testing.expect_value(t, f.source, source, loc = loc)
+		}
+		testing.expect_value(t, len(functions.owners(&s.analysis.fns, jump)), 2)
+		look(t, s, &a, jump, NOTE + ", r1 = 0 also after calls", {{"t", 2}})
+		known := all_text(t, s)
+
+		after, before := a.labels[calls_first ? "f" : "g"], a.labels[calls_first ? "g" : "f"]
+		// The one that needs its entry value has another: both numbers are named, the one for the entry first.
+		testing.expect_value(t, session.set_fact(s, r1_of(before), facts.Const_Value{1}, "test"), facts.Error.None)
+		settle(t, s)
+		look(t, s, &a, jump, NOTE + ", r1 = 1, r1 = 0 after calls", {{"t", 2}, {"with_1", 2}})
+		expect_like_fresh(t, s, hex_of(asm_words(&a)), "two numbers")
+		testing.expect_value(t, session.remove_fact(s, r1_of(before)), facts.Error.None)
+		// The one that calls has another at its entry: it does not follow the convention, and one refusal is enough.
+		testing.expect_value(t, session.set_fact(s, r1_of(after), facts.Const_Value{1}), facts.Error.None)
+		settle(t, s)
+		_, ok := found_fact(s, jump)
+		testing.expect(t, !ok, "nobody knows what a call leaves there")
+		expect_reported(t, s, jump)
+		testing.expect_value(t, session.remove_fact(s, r1_of(after)), facts.Error.None)
+		// 0 at its entry, by a weak fact, says nothing about calls. The other one gets the weak source.
+		for entry in ([]u64{after, before}) {
+			id, err := facts.add(&s.fs, r1_of(entry), facts.Const_Value{0}, .Heuristic)
+			testing.expect_value(t, err, facts.Error.None)
+			settle(t, s)
+			look(t, s, &a, jump, NOTE + ", r1 = 0 also after calls", {{"t", 2}}, entry == after ? .Calling_Convention : .Heuristic)
+			facts.retract(&s.fs, id)
+		}
+		// A global one is about both.
+		all_r1 := facts.make_key(.Location_Value, facts.global(facts.register_loc(R1)))
+		testing.expect_value(t, session.set_fact(s, all_r1, facts.Const_Value{1}), facts.Error.None)
+		settle(t, s)
+		look(t, s, &a, jump, NOTE + ", r1 = 1 also after calls", {{"with_1", 2}})
+		testing.expect_value(t, session.remove_fact(s, all_r1), facts.Error.None)
+		settle(t, s)
+		expect_same(t, all_text(t, s), known, "without facts about r1")
+	}
+}
+
+// A case that leads back to before the switch, over a call or over a change of r1. The first form does not know that way.
+@(test)
+tables_session_zeros_on_the_way_back :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	mul, clear := enc_rr(MUL, 22, 23), enc_rr(EOR, 1, 1)
+	for way in 0 ..< 4 {
+		a := asm_make()
+		put(&a, INC) // else the way back would be a tail call
+		mark(&a, "back")
+		fetch(&a)
+		check(&a, 2, "end")
+		dispatch(&a, "t", zero = true)
+		entries(&a, "t", "end", "a")
+		mark(&a, "a")
+		switch way {
+		case 0: call(&a, "end")
+		case 1: put(&a, mul, clear)
+		case 2: put(&a, mul)
+		case 3:
+			put(&a, mul)
+			call(&a, "end")
+		}
+		go(&a, "back")
+		mark(&a, "end")
+		put(&a, RET)
+		s := start(t, &a)
+		if s == nil do return
+		defer session.close(s)
+		testing.expect(t, s.tables.runs > (way == 2 ? 2 : 1), "there was no answer at first")
+		if way == 2 do expect_unknown(t, s, &a, "t")
+		else do expect_table(t, s, &a, "t", 2, way == 1 ? NOTE + ", r1 = 0" : NOTE + ", r1 = 0 also after calls")
+		expect_like_fresh(t, s, hex_of(asm_words(&a)), "way back")
+	}
 }
 
 // The only way for a source to change: g needs r1 = 0, which here only a weak fact says, and what that gives is switched

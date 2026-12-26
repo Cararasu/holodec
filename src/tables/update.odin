@@ -108,8 +108,8 @@ Loop :: struct {
 // - get a longer list with all the old targets, at most MAX_TARGETS times;
 // - change in another way, MAX_REVISIONS times: a list that is not longer (code is gone, as a function turned out never
 //   to return), or another source of which one is switched off and one is not, so that the fact starts or stops to count.
-//   The source is Calling_Convention, and changes only if an answer starts or stops to need a register for which there is a
-//   Location_Value fact with a weaker source;
+//   The source is Calling_Convention, and changes only if an answer starts or stops to need a register, at the entry or after a
+//   call, for which there is a Location_Value fact with a weaker source;
 // - be dropped for the rest of the update, if there is no answer any more, or at one such change too many. What
 //   is dropped does not come back, or two jumps could take turns: with one of them known, the other has no answer,
 //   and the first one had it only without the second;
@@ -347,20 +347,16 @@ answer_of :: proc(l: ^Loop, jump: u64) -> (all: Result) {
 		append(&targets, ..r.targets)
 		all.source = min(all.source, r.source)
 		all.unknown_ways ||= r.unknown_ways
-		new: for x in r.assumed {
-			for y in found do if x.reg == y.reg && x.value == y.value do continue new
-			append(&found, x)
-		}
+		for x in r.assumed do add_assumption(&found, x)
 	}
 	if len(targets) == 0 do return {refusal = .No_Jump}
 	slice.sort(targets[:])
 	all.targets = slice.unique(targets[:])
 	if len(all.targets) > MAX_TARGETS do return {refusal = .Too_Many_Targets}
-	// As in the answer of one function. Two functions can have facts with different values for a register.
-	slice.sort_by(found[:], proc(x, y: Assumption) -> bool { return x.value < y.value })
-	assumed := make([dynamic]Assumption, 0, len(found), context.temp_allocator)
-	for reg in l.s.fe.arch.zero_at_entry do for x in found do if x.reg == reg do append(&assumed, x)
-	all.assumed = assumed[:]
+	// As in the answer of one function. Two functions can have facts with different values for a register, and one can need it at its
+	// entry and the other after a call.
+	sort_assumed(found[:], l.s.fe.arch)
+	all.assumed = found[:]
 	return
 }
 

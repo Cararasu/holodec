@@ -684,12 +684,8 @@ tables_zeros_that_are_not_assumed :: proc(t: ^testing.T) {
 	// A check that depends on nothing at all, and does not hold.
 	expect_refusal(t, code(do_ops(op(.Eq, reg(C), k(1), k(2))), branch(0x13), ret(), without_e, ret(), ret()), {}, 0x13, .No_Values)
 
-	// What a call or an instruction has left in it is not 0 by convention.
-	call := do_ops(ir.Op{code = .Jump, a = k(0x16, 16), hint = .Call})
-	index := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.Or, tmp(1), tmp(0), reg(N)), op(.ZExt, tmp(2, 16), tmp(1)), op(.Add, tmp(3, 16), tmp(2, 16), k(TABLE, 16)),
-		load(CODE, tmp(4), tmp(3, 16)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
-	expect_refusal(t, code(call, index, ret(), ret(), ret(), ret(), ret()), SAME, 0x11, .Unlimited)
-	expect_refusal(t, code(do_ops(load(DATA, reg(N), reg(W))), index, ret(), ret(), ret(), ret(), ret()), SAME, 0x11, .Unlimited)
+	// What an instruction has left in it is not 0 by convention. For a call see tables_zeros_after_calls.
+	expect_refusal(t, code(do_ops(load(DATA, reg(N), reg(W))), or_n(), ret(), ret(), ret(), ret(), ret()), SAME, 0x11, .Unlimited)
 
 	// A register whose bits get lost on the way was not needed.
 	lost: Case
@@ -710,6 +706,259 @@ tables_zeros_that_are_not_assumed :: proc(t: ^testing.T) {
 	plain.arch.zero_at_entry = nil
 	refused := find(t, &plain, 0x13)
 	testing.expect_value(t, refused.refusal, tables.Refusal.Too_Many_Unknowns)
+}
+
+// goto *table[(i & 1) | n]
+@(private = "file")
+or_n :: proc() -> []ir.Op {
+	return do_ops(op(.And, tmp(0), reg(I), k(1)), op(.Or, tmp(1), tmp(0), reg(N)), op(.ZExt, tmp(2, 16), tmp(1)), op(.Add, tmp(3, 16), tmp(2, 16), k(TABLE, 16)),
+		load(CODE, tmp(4), tmp(3, 16)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
+}
+
+// What `or_n` gives with n = 0, for programs of up to 0x40 instructions with a call of 0x50. `note` is without its first part.
+@(private = "file")
+expect_zeros :: proc(t: ^testing.T, program: [][]ir.Op, note: string, refusal := tables.Refusal.None, targets := []u64{0x60, 0x61}, source := facts.Source.Calling_Convention, given: []Given = {}, ordered := false, loc := #caller_location) {
+	c: Case
+	table: [256]u8
+	for &v, i in table do v = u8(0x60 + i % 8)
+	case_init(&c, program, table[:], filler = 0x60)
+	defer case_destroy(&c)
+	registers := fake_registers
+	registers[N].write_orders_memory = ordered
+	c.arch.registers = registers[:]
+	for f in given {
+		_, err := facts.add(&c.fs, facts.make_key(.Location_Value, f.subject), facts.Const_Value{f.value}, f.source)
+		testing.expect_value(t, err, facts.Error.None, loc = loc)
+	}
+	jump := START + u64(len(program) - 1)
+	r := find(t, &c, jump, loc = loc)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.refusal == refusal, "%v, want %v", r, refusal, loc = loc)
+	if r.refusal != .None || refusal != .None do return
+	sb := strings.builder_make(context.temp_allocator)
+	tables.write_note(&sb, &r, &c.arch)
+	got := strings.trim_prefix(strings.to_string(sb), "jump table, assumes its index is limited to its length")
+	weakest := facts.Source.Calling_Convention
+	for a in r.assumed do weakest = min(weakest, a.source)
+	testing.expectf(t, slice.equal(r.targets, targets) && r.source == source && weakest == source && got == note, "%v (%s)", r, got, loc = loc)
+}
+@(private = "file")
+Given :: struct {
+	subject: facts.Subject,
+	value:   u64,
+	source:  facts.Source,
+}
+@(private = "file")
+AT_ENTRY :: ", n = 0"
+@(private = "file")
+AFTER :: ", n = 0 after calls"
+@(private = "file")
+BOTH :: ", n = 0 also after calls"
+@(private = "file")
+call_far :: proc() -> []ir.Op { return do_ops(ir.Op{code = .Jump, a = k(0x50, 16), hint = .Call}) }
+@(private = "file")
+set_n :: proc(v: u64) -> []ir.Op { return do_ops(op(.Copy, reg(N), k(v))) }
+@(private = "file")
+n_op :: proc(c: ir.Op_Code, b: ir.Operand) -> []ir.Op { return do_ops(op(c, reg(N), reg(N), b)) }
+
+@(test)
+tables_zeros_after_calls :: proc(t: ^testing.T) {
+	call, to := call_far(), or_n()
+	fetch := do_ops(load(DATA, reg(N), reg(W)))
+	expect_zeros(t, code(call, to), AFTER)
+	expect_zeros(t, code(nop(), to), AT_ENTRY)
+	// What changes it before the call does not matter. What does so after it is not taken to be 0, but can be computed.
+	expect_zeros(t, code(fetch, call, to), AFTER)
+	expect_zeros(t, code(call, fetch, to), "", .Unlimited)
+	expect_zeros(t, code(call, n_op(.Add, k(2)), to), AFTER, targets = {0x62, 0x63})
+	// Another register that a call leaves has no such number.
+	expect_zeros(t, code(call, do_ops(op(.Copy, reg(N), reg(J))), to), "", .Unlimited)
+	// The result of an ordered write is an unknown, whatever was written.
+	expect_zeros(t, code(set_n(0), to), "")
+	expect_zeros(t, code(set_n(0), to), "", .Unlimited, ordered = true)
+	expect_zeros(t, code(set_n(0), call, to), AFTER, ordered = true)
+
+	// Only a condition needs it: i < 4, with n as the upper byte.
+	compare := do_ops(op(.Sub, tmp(0), reg(I), k(4)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), k(0), reg(N), tmp(1, 1)), op(.Carry, reg(C), tmp(2), k(8)))
+	expect_zeros(t, code(call, compare, branch(0x14), ret(), dispatch(I)), AFTER, targets = {0x60, 0x61, 0x62, 0x63})
+	// The program says that it is not 0.
+	expect_zeros(t, code(call, do_ops(op(.Ne, reg(C), reg(N), k(0))), branch(0x14), ret(), to), "", .No_Values)
+}
+
+@(test)
+tables_zeros_that_meet :: proc(t: ^testing.T) {
+	call, to := call_far(), or_n()
+	clear := n_op(.Xor, reg(N))
+	// if (c) x
+	either :: proc(x, to: []ir.Op) -> [][]ir.Op { return code(branch(0x12), x, to) }
+	expect_zeros(t, either(call, to), BOTH)
+	expect_zeros(t, either(set_n(0), to), AT_ENTRY)
+	expect_zeros(t, either(clear, to), AT_ENTRY)
+	expect_zeros(t, either(n_op(.Or, reg(N)), to), AT_ENTRY)
+	expect_zeros(t, either(set_n(1), to), "", .Unlimited)
+	expect_zeros(t, either(n_op(.Add, k(1)), to), "", .Unlimited)
+	expect_zeros(t, either(do_ops(load(DATA, reg(N), reg(W))), to), "", .Unlimited)
+	expect_zeros(t, either(do_ops(op(.Copy, reg(N), reg(J))), to), "", .Unlimited)
+	expect_zeros(t, either(set_n(0), to), "", .Unlimited, ordered = true)
+	// 0 / 0 is no number, and a load from the file is not taken for one, although this gives 0.
+	expect_zeros(t, either(n_op(.UDiv, reg(N)), to), "", .Unlimited)
+	expect_zeros(t, either(do_ops(load(CODE, reg(N), k(TABLE + 0x80, 16)), op(.Sub, reg(N), reg(N), k(0x60))), to), "", .Unlimited)
+
+	// Only numbers: nothing is assumed. x ^ x is one whatever x is.
+	two :: proc(x, y, to: []ir.Op) -> [][]ir.Op { return code(branch(0x13), x, go(0x14), y, to) }
+	expect_zeros(t, two(set_n(0), clear, to), "")
+	expect_zeros(t, two(set_n(2), do_ops(op(.Xor, reg(N), reg(N), reg(N)), op(.Add, reg(N), reg(N), k(2))), to), "", targets = {0x62, 0x63})
+	expect_zeros(t, two(set_n(0), set_n(1), to), "", .Unlimited)
+	expect_zeros(t, two(call, clear, to), AFTER)
+	expect_zeros(t, two(call, set_n(1), to), "", .Unlimited)
+	// A carry of numbers is one, and one of x - x, too.
+	carry := do_ops(op(.Sub, tmp(0), reg(J), reg(J)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), k(1), k(2)), op(.Carry, tmp(3, 1), tmp(2), k(8)), op(.Concat, tmp(4, 2), tmp(1, 1), tmp(3, 1)), op(.ZExt, reg(N), tmp(4, 2)))
+	expect_zeros(t, two(set_n(2), carry, to), "", targets = {0x62, 0x63})
+	// Of two such registers only the one that is needed is named.
+	from_e := do_ops(op(.Copy, reg(N), reg(E)))
+	expect_zeros(t, two(from_e, clear, to), ", e = 0")
+	expect_zeros(t, code(branch(0x13), call, go(0x14), from_e, to), ", n = 0 after calls, e = 0")
+
+	// n + j + 2, where nothing is known about j yet when n is, and the other way round. j comes from two ways, too.
+	for sum in ([]ir.Op{op(.Add, reg(N), reg(N), reg(J)), op(.Add, reg(N), reg(J), reg(N))}) {
+		n_or_j := code(branch(0x13), do_ops(op(.Or, reg(J), reg(N), reg(N))), go(0x14), do_ops(op(.Add, reg(J), reg(N), k(0))),
+			branch(0x17), set_n(2), go(0x18), do_ops(sum, op(.Add, reg(N), reg(N), k(2))), to)
+		expect_zeros(t, n_or_j, AT_ENTRY, targets = {0x62, 0x63})
+		n_or_j[7] = do_ops(op(.Or, reg(K), reg(N), k(2)), op(.Or, reg(N), reg(K), reg(J)))
+		expect_zeros(t, n_or_j, AT_ENTRY, targets = {0x62, 0x63})
+	}
+	// Two phis of the same values.
+	expect_zeros(t, code(do_ops(op(.Copy, reg(K), reg(N))), branch(0x13), do_ops(op(.Copy, reg(K), k(0)), op(.Copy, reg(N), k(0))), do_ops(op(.Or, reg(N), reg(N), reg(K))), to), AT_ENTRY)
+
+	// Loops, where a phi depends on itself. The last instruction before the jump leads back.
+	loop :: proc(first, body, to: []ir.Op) -> [][]ir.Op { return code(first, nop(), body, branch(0x11), to) }
+	expect_zeros(t, loop(nop(), do_ops(op(.Copy, reg(K), reg(I))), to), AT_ENTRY) // no phi
+	expect_zeros(t, loop(nop(), call, to), AFTER) // it is on every way
+	head :: proc(first, body, to: []ir.Op) -> [][]ir.Op { return code(first, branch(0x14), body, go(0x11), to) }
+	expect_zeros(t, head(nop(), call, to), BOTH)
+	expect_zeros(t, head(call, call, to), AFTER)
+	expect_zeros(t, head(nop(), n_op(.Or, reg(N)), to), AT_ENTRY)
+	expect_zeros(t, head(set_n(0), n_op(.Add, reg(N)), to), "")
+	expect_zeros(t, head(set_n(0), n_op(.Add, k(1)), to), "", .Unlimited)
+	expect_zeros(t, head(call, n_op(.Add, k(1)), to), "", .Unlimited)
+	expect_zeros(t, head(set_n(3), n_op(.Sub, k(1)), to), "", .Unlimited)
+	// n = 2, or n = 0 and then n + 2 in a loop. The sum is 2 as long as only the first way into the loop has been looked at, and it has
+	// to be taken back with n, or the phi behind the loop would be 2. The same with a sum that a call is part of.
+	after_loop :: proc(other, first, body, to: []ir.Op) -> [][]ir.Op { return code(other, branch(0x15), first, body, branch(0x13), to) }
+	expect_zeros(t, after_loop(set_n(2), set_n(0), n_op(.Add, k(2)), to), "", .Unlimited)
+	expect_zeros(t, after_loop(set_n(2), call, n_op(.Add, k(2)), to), "", .Unlimited)
+	expect_zeros(t, after_loop(set_n(2), set_n(2), n_op(.Or, k(2)), to), "", targets = {0x62, 0x63})
+	// Two loops, one in the other, and what the inner one does to n gets to the outer one.
+	nested :: proc(inner, to: []ir.Op) -> [][]ir.Op { return code(nop(), branch(0x16), branch(0x15), inner, go(0x12), go(0x11), to) }
+	expect_zeros(t, nested(call, to), BOTH)
+	expect_zeros(t, nested(clear, to), AT_ENTRY)
+	expect_zeros(t, nested(n_op(.Add, k(1)), to), "", .Unlimited)
+
+	// A condition on such a phi, and one on a phi that is nothing.
+	compare := do_ops(op(.Sub, tmp(0), reg(I), k(4)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), k(0), reg(N), tmp(1, 1)), op(.Carry, reg(C), tmp(2), k(8)))
+	FIRST_FOUR := []u64{0x60, 0x61, 0x62, 0x63}
+	expect_zeros(t, code(branch(0x12), call, compare, branch(0x15), ret(), dispatch(I)), BOTH, targets = FIRST_FOUR)
+	expect_zeros(t, code(branch(0x12), clear, compare, branch(0x15), ret(), dispatch(I)), AT_ENTRY, targets = FIRST_FOUR)
+	expect_zeros(t, code(branch(0x12), set_n(1), compare, branch(0x15), ret(), dispatch(I)), "", .Unknown_Condition)
+	// n is made from the index, but it is 0 all the same: no condition on something derived.
+	cleared_i := do_ops(op(.Xor, reg(N), reg(I), reg(I)))
+	expect_zeros(t, code(branch(0x12), cleared_i, compare, branch(0x15), ret(), dispatch(I)), AT_ENTRY, targets = FIRST_FOUR)
+	// A check that always holds is no reason to name it.
+	expect_zeros(t, code(branch(0x12), call, do_ops(op(.Eq, reg(C), reg(N), k(0))), branch(0x15), ret(), do_ops(op(.Copy, reg(N), k(0))), to), "")
+}
+
+@(test)
+tables_zeros_after_calls_by_facts :: proc(t: ^testing.T) {
+	here := facts.function(START, facts.register_loc(N))
+	all := facts.global(facts.register_loc(N))
+	after := code(call_far(), or_n())
+	either := code(branch(0x12), call_far(), or_n())
+	TWO := []u64{0x62, 0x63}
+	// A global fact is about every place.
+	expect_zeros(t, after, ", n = 2 after calls", targets = TWO, given = {{all, 2, .User}})
+	expect_zeros(t, either, ", n = 2 also after calls", targets = TWO, given = {{all, 2, .User}})
+	expect_zeros(t, after, AFTER, source = .Heuristic, given = {{all, 0, .Heuristic}})
+	expect_zeros(t, after, ", n = 2 after calls", targets = TWO, given = {{all, 0x102, .User}}) // more than fits
+	expect_zeros(t, after, ", n = 2 after calls", targets = TWO, given = {{all, 2, .User}, {here, 5, .User}})
+	// One about this function is about its entry. A call leaves 0 only if it does not say something else.
+	expect_zeros(t, after, "", .Unlimited, given = {{here, 2, .User}})
+	expect_zeros(t, after, "", .Unlimited, given = {{here, 2, .Heuristic}})
+	expect_zeros(t, either, "", .Unlimited, given = {{here, 2, .User}})
+	expect_zeros(t, after, AFTER, given = {{here, 0, .Heuristic}})
+	expect_zeros(t, after, AFTER, given = {{here, 0x100, .User}})
+	expect_zeros(t, after, AFTER, given = {{facts.function(0x50, facts.register_loc(N)), 2, .User}, {facts.function(START, facts.register_loc(E)), 2, .User}})
+	// The entry has the weaker source, and only the answer that needs it gets it.
+	expect_zeros(t, either, BOTH, source = .Heuristic, given = {{here, 0, .Heuristic}})
+	expect_zeros(t, code(nop(), or_n()), AT_ENTRY, source = .Heuristic, given = {{here, 0, .Heuristic}})
+	expect_zeros(t, either, BOTH, source = .Heuristic, given = {{all, 0, .Heuristic}, {here, 0, .User}})
+	// Two numbers: they make no phi, unless one is changed.
+	expect_zeros(t, either, "", .Unlimited, given = {{here, 2, .User}, {all, 0, .User}})
+	changed := code(branch(0x13), call_far(), go(0x14), n_op(.Sub, k(2)), or_n())
+	expect_zeros(t, changed, ", n = 2, n = 0 after calls", given = {{here, 2, .User}, {all, 0, .User}})
+	changed = code(branch(0x13), call_far(), go(0x14), n_op(.Add, k(2)), or_n())
+	expect_zeros(t, changed, ", n = 0, n = 2 after calls", targets = TWO, source = .Heuristic, given = {{here, 0, .User}, {all, 2, .Heuristic}})
+}
+
+// The walk through phis is not part of MAX_WALK, and an attempt walks every value only once. The other walks are.
+@(test)
+tables_walk_through_phis :: proc(t: ^testing.T) {
+	look :: proc(t: ^testing.T, program: [][]ir.Op) -> tables.Refusal {
+		c: Case
+		case_init(&c, program, {0..<256 = u8(START)})
+		defer case_destroy(&c)
+		r := find_once(t, &c, START + u64(len(program) - 1))
+		defer tables.result_destroy(&r)
+		return r.refusal
+	}
+	long := make([dynamic]ir.Op, context.temp_allocator)
+	append(&long, op(.Copy, reg(N), k(0)))
+	for _ in 0 ..< 40_000 do append(&long, op(.Add, reg(N), reg(N), k(0)))
+	testing.expect_value(t, look(t, code(branch(0x12), long[:], or_n())), tables.Refusal.None)
+	// n is 0 at first in the loop, and all that is made from it is taken back when it comes around as 1.
+	long[0] = op(.Add, reg(N), reg(N), k(1))
+	testing.expect_value(t, look(t, code(set_n(0), branch(0x14), long[:], go(0x11), or_n())), tables.Refusal.Unlimited)
+	// The same calculation in the index itself is too long.
+	testing.expect_value(t, look(t, code(long[:], or_n())), tables.Refusal.Too_Long)
+	// Each phi is made from the one before, and the target needs all of them, the last one first.
+	DIAMONDS :: 1500
+	list := make([dynamic][]ir.Op, context.temp_allocator)
+	for i in 0 ..< DIAMONDS {
+		append(&list, branch(START + u64(3 * i) + 2), n_op(.Or, reg(N)), do_ops(op(.Or, reg(J), reg(N), i == 0 ? k(0) : reg(J))))
+	}
+	index := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.Or, tmp(1), tmp(0), reg(J)), op(.ZExt, tmp(2, 16), tmp(1)), op(.Add, tmp(3, 16), tmp(2, 16), k(TABLE, 16)),
+		load(CODE, tmp(4), tmp(3, 16)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
+	append(&list, index)
+	testing.expect_value(t, look(t, list[:]), tables.Refusal.None)
+}
+
+// A loop with a switch, as in a state machine. Every case calculates new values from all registers, so the index is a phi that
+// is made from the whole function.
+@(test)
+tables_loop_over_a_large_switch :: proc(t: ^testing.T) {
+	CASES :: 100
+	registers := [?]arch.Reg_Id{I, J, K}
+	list := make([dynamic][]ir.Op, context.temp_allocator)
+	append(&list, below(I, CASES), branch(0x13), ret(), dispatch(I))
+	table: [CASES]u8
+	targets: [CASES]u64
+	for i in 0 ..< CASES {
+		targets[i] = START + u64(len(list))
+		table[i] = u8(targets[i])
+		body := make([dynamic]ir.Op, context.temp_allocator)
+		for n in 0 ..< 900 {
+			to, from := registers[(i + n) % 3], registers[(i + n + 1 + n / 3 % 2) % 3]
+			append(&body, op(n % 2 == 0 ? .Add : .Xor, reg(to), reg(to), reg(from)))
+		}
+		append(&list, body[:], go(START))
+	}
+	c: Case
+	case_init(&c, list[:], table[:])
+	defer case_destroy(&c)
+	start := time.tick_now()
+	r := find(t, &c, 0x13) // also with the cases
+	defer tables.result_destroy(&r)
+	log.infof("a loop over a large switch: %v, %.2f s", r.refusal, time.duration_seconds(time.tick_since(start)))
+	testing.expectf(t, slice.equal(r.targets, targets[:]), "%v, %d targets", r.refusal, len(r.targets))
 }
 
 @(test)
@@ -1605,12 +1854,13 @@ tables_with_a_known_end :: proc(t: ^testing.T) {
 	testing.expect(t, without > 500 && lists > 200 && lists_of_two > 60 && lists_with_loaded > 80)
 }
 
-// Random programs with two unknown registers, run in the flat IR from many states: every target that a run gets
-// to must be in the list, if there is one.
+// Random programs with unknown registers and one that is 0 by convention, run in the flat IR from many states: every target that
+// a run gets to must be in the list, if there is one. A call leaves anything in the registers, and 0 in n.
 @(test)
 tables_random_programs :: proc(t: ^testing.T) {
-	found, runs := 0, 0
-	for seed in u64(1) ..= 600 {
+	found, runs, with_n, after_calls := 0, 0, 0, 0
+	SEEDS :: 1500
+	for seed in u64(1) ..= SEEDS {
 		free_all(context.temp_allocator)
 		gen := rand.create(seed)
 		context.random_generator = rand.default_random_generator(&gen)
@@ -1618,16 +1868,18 @@ tables_random_programs :: proc(t: ^testing.T) {
 		STEPS :: 60 // of one run, which can be in an endless loop
 		list := make([][]ir.Op, LENGTH + 1, context.temp_allocator)
 		some :: proc() -> ir.Operand {
-			return rand.int_max(3) == 0 ? k(u64(rand.int_max(256))) : reg(rand.choice([]arch.Reg_Id{I, J, K}))
+			return rand.int_max(3) == 0 ? k(u64(rand.int_max(256))) : reg(rand.choice([]arch.Reg_Id{I, J, K, I, J, K, N}))
 		}
 		for &ops, i in list[:LENGTH] {
-			dst := reg(rand.choice([]arch.Reg_Id{I, J, K}))
+			dst := reg(rand.choice([]arch.Reg_Id{I, J, K, I, J, K, I, J, K, N}))
 			a, b := some(), some()
 			if a.kind == .Const do a = reg(I)
 			codes := []ir.Op_Code{.Add, .Sub, .And, .Or, .Xor, .Shl, .LShr, .Mul, .AShr}
 			forward := START + u64(i + 1 + rand.int_max(LENGTH - i))
 			if rand.int_max(5) == 0 do forward = START + u64(rand.int_max(i + 1)) // a loop
-			switch rand.int_max(13) {
+			switch rand.int_max(16) {
+			case 13, 14:  ops = do_ops(ir.Op{code = .Jump, a = k(START + LENGTH + 301, 16), hint = .Call})
+			case 15:      ops = rand.int_max(3) > 0 ? do_ops(op(.Xor, reg(N), a, a)) : do_ops(op(.Or, reg(N), reg(N), reg(N)))
 			case 12:      ops = do_ops(load(DATA, dst, reg(W)), op(.Add, reg(W), reg(W), k(1, 16))) // a new value each time
 			case 0 ..= 2: ops = do_ops(op(rand.choice(codes), dst, a, b))
 			case 3:       ops = do_ops(op(.And, dst, a, k(u64(rand.int_max(16)))))
@@ -1640,7 +1892,8 @@ tables_random_programs :: proc(t: ^testing.T) {
 			case 11:      ops = do_ops(op(.Sub, tmp(0), a, b), op(.Overflow, reg(C), tmp(0)), ir.Op{code = .Branch, a = reg(C), b = k(forward, 16)})
 			}
 		}
-		list[LENGTH] = do_ops(op(.And, tmp(0), reg(I), k(rand.int_max(2) == 0 ? 0x3F : 0xFF)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(START + LENGTH + 1, 16)), jump_to(tmp(2, 16)))
+		masked := op(.And, tmp(3), reg(I), k(rand.int_max(2) == 0 ? 0x3F : 0xFF))
+		list[LENGTH] = do_ops(masked, op(.Or, tmp(0), tmp(3), rand.int_max(3) > 0 ? reg(N) : k(0)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(START + LENGTH + 1, 16)), jump_to(tmp(2, 16)))
 		table: [256]u8
 		for &v in table do v = u8(rand.int_max(256))
 
@@ -1652,6 +1905,8 @@ tables_random_programs :: proc(t: ^testing.T) {
 		defer tables.result_destroy(&result)
 		if result.refusal != .None do continue
 		found += 1
+		if len(result.assumed) > 0 do with_n += 1
+		for a in result.assumed do if .After_Calls in a.places do after_calls += 1
 		m: ir.Machine
 		ir.machine_init(&m, &c.arch)
 		defer ir.machine_destroy(&m)
@@ -1662,9 +1917,16 @@ tables_random_programs :: proc(t: ^testing.T) {
 			ir.write_reg(&m, K, u64(rand.int_max(256)))
 			ir.write_reg(&m, C, u64(rand.int_max(2)))
 			ir.write_reg(&m, W, 0)
+			ir.write_reg(&m, N, 0)
 			for at in u64(0) ..< STEPS do ir.write_byte(&m, DATA, at, u8(rand.int_max(at % 2 == 0 ? 256 : 8)))
 			pc := START
 			for _ in 0 ..< STEPS {
+				if ops := list[pc - START]; ops[0].hint == .Call {
+					for id in ([]arch.Reg_Id{I, J, K, C}) do ir.write_reg(&m, id, u64(rand.int_max(256)) & ir.mask(fake_registers[id].bits))
+					ir.write_reg(&m, N, 0)
+					pc += 1
+					continue
+				}
 				at, _ := blocks.get(&c.s, pc)
 				next, err := ir.execute(&m, blocks.instr_ops(&c.s, at), pc + 1)
 				if !testing.expect_value(t, err, ir.Exec_Error.None) do return
@@ -1678,8 +1940,8 @@ tables_random_programs :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	log.infof("%d of 600 random programs have a list, %d runs", found, runs)
-	testing.expect(t, found > 100 && runs > 10000)
+	log.infof("%d of %d random programs have a list, %d with n = 0, %d of them after calls, %d runs", found, SEEDS, with_n, after_calls, runs)
+	testing.expect(t, found > 100 && with_n > 50 && after_calls > 50 && runs > 10000)
 }
 
 // An edge dominates a block if the block cannot be reached without it.

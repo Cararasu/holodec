@@ -681,7 +681,8 @@ or a `Refusal` with the reason. `tables.update` makes `Jump_Targets` facts of th
 worse than none**, so `find` refuses whatever does not fit. It knows no patterns of instructions:
 
 * From the target it walks back through operations and loads from the code space. What cannot be computed is an
-  **unknown**: a value of the entry, a phi, what a call left, a load from other memory. It then does the calculation
+  **unknown**: a value of the entry, a phi, what a call left, a load from other memory. The exception is a phi whose
+  arguments all are the same number, also over loops and with `x ^ x`: that is known. It then does the calculation
   for every combination of the unknowns, with `ssa.compute` and thus `ir.eval`, and reads tables from the file.
 * Only bits that matter count, at most 16 for all unknowns of the target and its conditions together. `x - x` and `x ^
   x` do not depend on x.
@@ -707,8 +708,9 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   comment on `Sink` has the reasons.
 * **Known limits:** a switch over one byte with more than 127 cases is refused. So is one whose compiler knew the
   range by other means than a check or a mask, e.g. from `x % 5`, and one with a mask on only one byte of an int
-  (`x&0x1FF`). A register of `zero_at_entry` is not taken to be 0 after a call, so a check that uses r1 there is an
-  `Unknown_Condition`, and the switch is refused. For `x >> 4`, `swap; andi 15` is a mask, but a shift is none. A
+  (`x&0x1FF`). A register that is known to hold a number has no unknown bits: an index that is a phi of equal constants is no
+  table (`Not_A_Table`), and an int whose upper byte turns out to be always 0 is an index of one byte, so more than 127
+  cases are refused there, too. For `x >> 4`, `swap; andi 15` is a mask, but a shift is none. A
   switch that pushes the address of the case and returns to it (`push; push; ret`, avr-gcc -O0 on devices without
   `jmp`) counts as a return and is not looked at. `& 0xFF` on a wider value counts as a mask, although it can be only
   a cast. A `switch` over a `char` or `int8_t` is refused on devices with more than 128 KiB: gcc extends the index to
@@ -728,10 +730,18 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
     the check was about what it is made from.
 * The list is refused if a target cannot be lifted, if there are more than 4096, if a load is outside of the file, and
   if a target lies in the bytes that were read as the table: then the walk has gone on into the code behind it.
-* **Assumed zeros:** if it fails, and a register of `Architecture.zero_at_entry` (avr-gcc: r1 and EIND) is one of the
-  unknowns, it is tried again with these at 0 when the function is entered. After a call they are unknown. A
-  `Location_Value` fact for the register, about the function or global, replaces the 0. The result names what it
-  assumed.
+* **Assumed zeros:** if it fails, and an unknown comes from a register of `Architecture.zero_at_entry` (avr-gcc: r1 and
+  EIND), it is tried again with these at 0 when the function is entered and after every call. The result names the
+  registers that it needed, and where.
+  * It counts what the callee leaves, so it does not matter what the function itself had in the register before the call. After
+    any other change the register holds what was computed. `mul` leaves something unknown in r1, and the `clr r1` behind it a 0
+    without an assumption. Where ways meet, all of them must give the same number.
+  * A **`Location_Value` fact** replaces the 0. A global one does so everywhere. One about the function is about its entry:
+    there the stronger of the two counts, or the one about the function if they are equally strong. What a call leaves is
+    then still 0 if that fact says 0. If it says something else, and there is no global one, the program does not
+    follow the convention: the register is unknown after a call, and a switch that needs it is refused.
+  * Nothing is assumed about what an ordered write (`arch.Register.write_orders_memory`) leaves, about memory, or about the
+    way back from an unknown jump.
 * **No list is `Proven`.** Nothing in the file says how long a table is. The length is taken from the checks and
   masks before it, and in rare cases these are weaker than the table is long, so that what lies behind it counts, too. So
   the source of an answer is `Calling_Convention`, or that of a weaker `Location_Value` fact that it needs. A stronger one,
@@ -740,7 +750,8 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   The result then says that it assumes otherwise (`unknown_ways`). With two switches in a row that is so only until both
   have their targets. What is assumed for the other list is not named.
 * All work is bounded: the walk back through the calculation and the conditions, and the operations for all
-  combinations. Whoever reaches a bound gets `Too_Long`, never an answer without the rest.
+  combinations. Whoever reaches a bound gets `Too_Long`, never an answer without the rest. Only the search for phis that
+  are a number has no bound, as its time grows in proportion to the size of the function.
 * The answer is about one function. **The code of a jump can belong to several**, like `__tablejump2__`, and each comes
   to it with its own table, while a `Jump_Targets` fact is about the address.
 * The code of the cases is not in the form as long as the jump has no targets. It can lead back to before the jump and
@@ -758,7 +769,8 @@ reasons for all of this:
   source and note of every fact, on forms with the cases of all jumps. A list that got longer replaces the old one. A fact
   without an answer is dropped, and its jump stays unknown for the rest of the update.
 * The note names all that this answer assumes: always "its index is limited to its length", and where it is needed also `r1 = 0`,
-  `eind = 0` and "no way back from unknown code". `-facts` shows it:
+  `eind = 0` and "no way back from unknown code". `r1 = 0` is about the entry of the function, `r1 = 0 after calls` about calls, and
+  `r1 = 0 also after calls` about both. If facts give two numbers, both are named: `r1 = 1, r1 = 0 after calls`. `-facts` shows it:
 
   ```
   ; Jump_Targets 0x029c: Calling_Convention says targets 0x01b8, 0x01c4, ... 0x0254 (complete) (jump table, assumes its index is limited to its length, eind = 0)
@@ -1403,7 +1415,9 @@ Package `session` decides which file that is.
   bounds, save and reopen. After every update each fact must be what `find` says about the final functions, and after random
   changes, in random programs and in the builds of switch_dense, the complete text that of a new session.
   `tables_session_random_everything` also imports, lets updates fail and changes the bounds;
-  `-define:HOLODEC_TABLES_PROGRAMS=N` and `-define:HOLODEC_TABLES_SEED=N` run others.
+  `-define:HOLODEC_TABLES_PROGRAMS=N` and `-define:HOLODEC_TABLES_SEED=N` run others. `tables_avr_random_calls`
+  (`tests/tables_avr_test.odin`) follows every way through random programs that call, multiply and clear r1, so it knows the right
+  list and what has to be assumed; `-define:TABLES_AVR_CALL_SEEDS=N` runs more.
 * `session_ssa_*` (`tests/session_ssa_test.odin`): the forms that a session keeps. After random changes of facts, in
   random programs and a real one, the complete text must be that of a new session with the same decisions. The
   pages of a form come from the system, where the test runner sees no leak, so in test builds
@@ -1601,9 +1615,10 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
   instruction is not modelled;
 * the core check is off without a known device (no `-device`, no ELF core), so then every
   decodable instruction is lifted;
-* avr-gcc keeps 0 in r1, and its startup code sets EIND to 0. Only jump tables use that, and only if they need it
-  (see "Jump tables"); the result says so. Hand-written code need not follow it, and at the entry of an interrupt
-  handler r1 can be anything: gcc's own handlers clear it first, which the calculation sees;
+* avr-gcc keeps 0 in r1 whenever a function is entered or returns, and its startup code sets EIND to 0. Only jump tables use
+  that, and only if they need it (see "Jump tables"); the result says so. Hand-written code need not follow it, also
+  if only the called function is hand-written, and at the entry of an interrupt handler r1 can be anything: gcc's own
+  handlers clear it first, which the calculation sees;
 * `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins";
   `lpm r30, Z+`, `lpm r31, Z+` and the same `elpm` forms use "incremented pointer wins".
   Both follow simavr 1.6, so the differential test checks them, but not the hardware.

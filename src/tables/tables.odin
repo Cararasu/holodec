@@ -39,23 +39,30 @@ Refusal :: enum u8 {
 // All unknowns together may have this many bits that matter.
 MAX_BITS :: 16
 MAX_TARGETS :: 4096
-// How many values and dominating edges one `find` looks at, a value again for everything that is computed from it.
+// How many values and dominating edges one `find` looks at, a value again for everything that is computed from it. What
+// `settle` does is not part of it.
 MAX_WALK :: 1 << 18
 MAX_SINKS :: 8
 // Operations that one `find` does, for all combinations together. That is about 0.5 s in a debug build.
 MAX_WORK :: 4 << 20
 
-// What a register is taken to hold when the function is entered.
+// Where a register of Architecture.zero_at_entry is taken to hold a number.
+Assumed_Place :: enum u8 {
+	Entry,       // when the function is entered
+	After_Calls, // after the calls that the answer depends on
+}
+
 Assumption :: struct {
 	reg:    arch.Reg_Id,
 	value:  u64,
-	source: facts.Source, // of the fact that says so, or Calling_Convention
+	source: facts.Source, // of the fact that says so, or Calling_Convention; the weaker one of two places
+	places: bit_set[Assumed_Place],
 }
 
 Result :: struct {
 	refusal: Refusal,
 	targets: []u64,        // sorted, each once. These are all; nil with a refusal
-	assumed: []Assumption, // what it needed, in the order of Architecture.zero_at_entry; nil with a refusal
+	assumed: []Assumption, // what it needed, each register and value once, in the order of `sort_assumed`; nil with a refusal
 	// The function can also leave to somewhere unknown. If control came back from there to behind the conditions, they
 	// would say nothing, so this assumes that it does not.
 	unknown_ways: bool,
@@ -70,14 +77,43 @@ result_destroy :: proc(r: ^Result, allocator := context.allocator) {
 	r^ = {}
 }
 
-// The note for a fact, e.g. "jump table, assumes its index is limited to its length, eind = 0". It names all that this answer
-// assumes.
+// The note for a fact, e.g. "jump table, assumes its index is limited to its length, r1 = 0 also after calls, eind = 0". It names all
+// that this answer assumes: "r1 = 0" is about the entry alone, "r1 = 0 after calls" about calls alone.
 write_note :: proc(sb: ^strings.Builder, r: ^Result, a: ^arch.Architecture) {
 	strings.write_string(sb, "jump table, assumes its index is limited to its length")
 	for x in r.assumed {
 		fmt.sbprintf(sb, x.value < 10 ? ", %s = %d" : ", %s = 0x%x", a.registers[x.reg].name, x.value)
+		if .After_Calls in x.places do strings.write_string(sb, .Entry in x.places ? " also after calls" : " after calls")
 	}
 	if r.unknown_ways do strings.write_string(sb, ", no way back from unknown code")
+}
+
+// Adds `a` to a list that has each register and value once.
+@(private)
+add_assumption :: proc(list: ^[dynamic]Assumption, a: Assumption) {
+	for &x in list do if x.reg == a.reg && x.value == a.value {
+		x.places += a.places
+		x.source = min(x.source, a.source)
+		return
+	}
+	append(list, a)
+}
+
+// By the order of the registers in Architecture.zero_at_entry. If one has several values, those for the entry come first, then the
+// lower ones.
+@(private)
+sort_assumed :: proc(list: []Assumption, a: ^arch.Architecture) {
+	context.user_ptr = a
+	slice.sort_by(list, proc(x, y: Assumption) -> bool {
+		zeros := (^arch.Architecture)(context.user_ptr).zero_at_entry
+		if x.reg != y.reg {
+			at_x, _ := slice.linear_search(zeros, x.reg)
+			at_y, _ := slice.linear_search(zeros, y.reg)
+			return at_x < at_y
+		}
+		if (.Entry in x.places) != (.Entry in y.places) do return .Entry in x.places
+		return x.value < y.value
+	})
 }
 
 // Where the computed jump at `jump` goes, in the form `f` of a function that has it. It does not matter if the
@@ -85,8 +121,8 @@ write_note :: proc(sb: ^strings.Builder, r: ^Result, a: ^arch.Architecture) {
 // file is what its frontend reads.
 //
 // First no register is assumed. If that fails and Architecture.zero_at_entry could settle an unknown, it is tried
-// again with these registers at 0, or at the value that a Location_Value fact gives for the function or for
-// all. Only then are facts read, all through `rs`.
+// again with these registers at 0 when the function is entered and after every call, or at the values that Location_Value
+// facts give, see `assumptions`. Only then are facts read, all through `rs`.
 //
 // The answer is about this function: another one can share the jump and come to it with other values.
 //
@@ -110,24 +146,42 @@ find :: proc(f: ^ssa.Function, s: ^blocks.Store, fs: ^facts.Store, rs: ^facts.Re
 	if r.refusal == .None || !x.could_assume do return
 
 	// The caller's allocator is in the context here, as the read set can grow.
-	assumed := make([]Assumption, len(f.arch.zero_at_entry), virtual.arena_allocator(&scratch))
-	for reg, i in f.arch.zero_at_entry do assumed[i] = assumption(fs, rs, f, reg)
-	x.assumed = assumed
+	zeros := f.arch.zero_at_entry
+	assert(len(zeros) <= MAX_ZEROS)
+	x.assumed = make([]Assumption, 2 * len(zeros), virtual.arena_allocator(&scratch))
+	for reg, i in zeros {
+		entry, after, has_after := assumptions(fs, rs, f, reg)
+		x.assumed[2 * i], x.assumed[2 * i + 1] = entry, after
+		x.given |= 1 << uint(2 * i)
+		if has_after do x.given |= 1 << uint(2 * i + 1)
+	}
 	return attempt(&x, &scratch, allocator)
 }
 
-// A fact wins over the convention whatever its source. Of the two facts the stronger one counts, and the one
+// What a register of Architecture.zero_at_entry holds at the entry and after a call, by the facts or else by the convention.
+//
+// At the entry, a fact wins over the convention whatever its source. Of the two facts the stronger one counts, and the one
 // about this function if they are equally strong.
+//
+// After a call, a global fact counts, as it is about every place. One about this function is only about its entry. If it
+// says 0 or there is none, a call leaves 0 by convention. If it says something else, the program does not follow the
+// convention, so nobody knows what a call leaves.
 @(private = "file")
-assumption :: proc(fs: ^facts.Store, rs: ^facts.Read_Set, f: ^ssa.Function, reg: arch.Reg_Id) -> Assumption {
+assumptions :: proc(fs: ^facts.Store, rs: ^facts.Read_Set, f: ^ssa.Function, reg: arch.Reg_Id) -> (entry, after: Assumption, has_after: bool) {
+	from_fact :: proc(f: ^ssa.Function, reg: arch.Reg_Id, fact: facts.Fact) -> Assumption {
+		value := fact.value.(facts.Const_Value).value & ir.mask(f.arch.registers[reg].bits)
+		return {reg = reg, value = value, source = fact.source}
+	}
 	loc := facts.register_loc(reg)
 	here, has_here := facts.read(fs, rs, facts.make_key(.Location_Value, facts.function(f.entry, loc)))
 	all, has_all := facts.read(fs, rs, facts.make_key(.Location_Value, facts.global(loc)))
-	if !has_here && !has_all do return {reg = reg, source = .Calling_Convention}
-	fact := here
-	if !has_here || (has_all && all.source > here.source) do fact = all
-	value := fact.value.(facts.Const_Value).value & ir.mask(f.arch.registers[reg].bits)
-	return {reg = reg, value = value, source = fact.source}
+	entry = {reg = reg, source = .Calling_Convention}
+	after = entry
+	if has_all do after = from_fact(f, reg, all)
+	if has_here && (!has_all || here.source >= all.source) do entry = from_fact(f, reg, here)
+	else do entry = after
+	entry.places, after.places = {.Entry}, {.After_Calls}
+	return entry, after, has_all || entry.value == 0
 }
 
 // The block that ends with the jump, and the target. A jump that is unknown is an exit, one with a fact a
@@ -160,13 +214,13 @@ has_other_unknown_exit :: proc(f: ^ssa.Function, at: ssa.Block_Id) -> bool {
 // Something that the calculation starts from and that is not known: a value of the entry, a phi, what a call
 // left, or a load from memory that can change.
 //
-// It is known by its value id, and one id stands for one run-time value, also in a loop that computes it again
-// and again. Each value of the calculation dominates the next one and the last one the jump, as no phi is looked
-// through. Say v is computed, then w from it, and then v again: from there control cannot get to the jump
-// without passing w, since w dominates the jump and v can be reached without w. So at the jump everything has been
-// computed from the last v. The same goes for a condition: a dominating edge is passed again after
-// everything its condition was computed from. Without that, x could be checked in one round of a loop and be
-// used in the next.
+// It is known by its value id, and one id stands for one run-time value, also in a loop that computes it again and
+// again. Each value of the calculation dominates the next one and the last one the jump, as no phi is looked through:
+// one that `settle` knows is a number like a constant, the same each time, and the calculation starts there, too. Say
+// v is computed, then w from it, and then v again: from there control cannot get to the jump without passing w, since
+// w dominates the jump and v can be reached without w. So at the jump everything has been computed from the last v.
+// The same goes for a condition: a dominating edge is passed again after everything its condition was computed from.
+// Without that, x could be checked in one round of a loop and be used in the next.
 @(private = "file")
 Unknown :: struct {
 	id:     ssa.Value_Id,
@@ -222,8 +276,29 @@ Condition :: struct {
 	matter:   []u64, // per unknown of the target, the bits that it depends on
 	others:   bool, // it depends on another unknown, too
 	derived:  bool, // and one of these is made from an unknown of the target, see find_derived
-	zeros:    bool, // one of these is in Architecture.zero_at_entry
-	assumed:  []bool, // per assumption, whether it depends on that
+	zeros:    bool, // one of these could be known in the second attempt
+	needs:    u64, // the assumptions that it depends on
+}
+
+// What `settle` knows about a value.
+@(private = "file")
+State :: enum u8 {
+	Not_Looked_At,
+	Open, // no argument has said anything yet
+	Known, // it always is the number in Search.env
+	Unknown,
+}
+
+// Bits of Search.needs. Assumption i of Search.assumed has bit i. HARD: the value also comes from something that no assumption is about.
+@(private = "file")
+HARD :: u64(1) << 63
+@(private = "file")
+MAX_ZEROS :: 31 // two bits each
+
+@(private = "file")
+Arrow :: struct {
+	to:   ssa.Value_Id,
+	next: u32, // in Search.arrows, 0 ends the list
 }
 
 @(private = "file")
@@ -236,10 +311,11 @@ Search :: struct {
 	doms:         ssa.Dominators,
 	edges:        []ssa.Pred, // that dominate the jump, the last one first
 	walked:       int, // of MAX_WALK, by both attempts
-	assumed:      []Assumption, // empty in the first attempt
-	could_assume: bool, // an unknown is one of Architecture.zero_at_entry
+	assumed:      []Assumption, // two for each of Architecture.zero_at_entry, for its entry value and after calls
+	given:        u64, // those that may be used. None in the first attempt
+	could_assume: bool, // an unknown could be known with assumptions
 	unknowns:     [dynamic]Unknown,
-	used:         []bool, // per assumption
+	used:         u64, // the assumptions that the answer needs
 	// Per value:
 	unknown_at:   []u32, // 1 + the index in `unknowns`
 	stamp:        []u32, // of the last walk that came to it
@@ -250,6 +326,10 @@ Search :: struct {
 	planned:      []bool, // in a list of operations to do
 	varies:       []bool, // depends on an unknown
 	env:          []u64,
+	state:        []State, // of what `settle` has looked at
+	needs:        []u64, // the same: what it comes from
+	leads_to:     []u32, // the first in `arrows`, for what the current `settle` has found
+	arrows:       [dynamic]Arrow,
 	walk:         u32,
 	list:         [dynamic]ssa.Value_Id, // of the last walk
 	stack:        [dynamic]Frame,
@@ -264,11 +344,13 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	f := x.f
 	n := len(f.values)
 	x.unknowns = make([dynamic]Unknown)
-	x.used = make([]bool, len(x.assumed))
+	x.used = 0
 	x.unknown_at, x.stamp = make([]u32, n), make([]u32, n)
 	x.derived, x.related, x.open = make([]bool, n), make([]bool, n), make([]bool, n)
 	x.matter, x.env = make([]u64, n), make([]u64, n)
 	x.planned, x.varies = make([]bool, n), make([]bool, n)
+	x.state, x.needs, x.leads_to = make([]State, n), make([]u64, n), make([]u32, n)
+	x.arrows = make([dynamic]Arrow)
 	x.read = make(map[u64]bool)
 	x.list, x.stack = make([dynamic]ssa.Value_Id), make([dynamic]Frame)
 	x.walk = 0
@@ -284,14 +366,13 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 		#partial switch kind_of(x, id) {
 		case .Unknown:
 			if x.matter[id] == 0 do continue
-			if is_zero_at_entry(x, id) do x.could_assume = true
+			if could_be_known(x, id) do x.could_assume = true
 			append(&x.unknowns, Unknown{id = id, matter = x.matter[id]})
 			x.unknown_at[id] = u32(len(x.unknowns))
 			x.varies[id] = true
 			bits_of_target += int(bits.count_ones(x.matter[id]))
-		case .Assumed:
-			at, _ := assumed_at(x, id)
-			x.env[id] = x.assumed[at].value
+		case .Known:
+			if x.matter[id] != 0 do x.used |= x.needs[id]
 		case .Computed:
 			from, _ := inputs(x, id)
 			for arg in from do if x.varies[arg] do x.varies[id] = true
@@ -299,7 +380,6 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	}
 	if len(x.unknowns) == 0 do return {refusal = .Not_A_Table}
 	if bits_of_target > MAX_BITS do return {refusal = .Too_Many_Unknowns}
-	for id in cone do if at, is_assumed := assumed_at(x, id); is_assumed && x.matter[id] != 0 do x.used[at] = true
 
 	sinks: []Sink
 	conditions: []Condition
@@ -317,10 +397,11 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	assumed := make([dynamic]Assumption)
 	r.unknown_ways = x.unknown_ways
 	r.source = .Calling_Convention
-	for a, i in x.assumed do if x.used[i] {
-		append(&assumed, a)
+	for a, i in x.assumed do if x.used & (1 << uint(i)) != 0 {
+		add_assumption(&assumed, a)
 		r.source = min(r.source, a.source)
 	}
+	sort_assumed(assumed[:], f.arch)
 	if len(assumed) > 0 do r.assumed = slice.clone(assumed[:], allocator)
 	return
 }
@@ -330,28 +411,21 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 @(private = "file")
 Value_Kind :: enum u8 {
 	Constant,
-	Assumed,
+	Known, // by `settle`: with an assumption, or a phi of equal numbers
 	Unknown,
 	Computed,
 }
 
-@(private = "file")
-assumed_at :: proc(x: ^Search, id: ssa.Value_Id) -> (index: int, ok: bool) {
-	v := &x.f.values[id]
-	if v.kind != .Entry do return
-	for a, i in x.assumed do if a.reg == x.f.vars[v.imm].reg do return i, true
-	return
-}
-
-// Constant memory is the code space. Data memory never is, even if the file gives its first contents.
+// Constant memory is the code space. Data memory never is, even if the file gives its first contents. `collect` must have come to
+// the value, as only that calls `settle`.
 @(private = "file")
 kind_of :: proc(x: ^Search, id: ssa.Value_Id) -> Value_Kind {
 	v := &x.f.values[id]
 	#partial switch v.kind {
 	case .Const:
 		return .Constant
-	case .Entry:
-		if _, ok := assumed_at(x, id); ok do return .Assumed
+	case .Entry, .Phi, .Result:
+		if x.state[id] == .Known do return .Known
 	case .Op:
 		if v.code == .Undefined || (v.code == .Load && v.space != x.f.arch.code_space) do return .Unknown
 		return .Computed
@@ -378,10 +452,121 @@ Frame :: struct {
 	next: int, // the input to go to next
 }
 
+// The assumption that is about this value: an entry value or what a call left. What an intrinsic or an ordered write leaves is
+// no matter of a convention.
 @(private = "file")
-is_zero_at_entry :: proc(x: ^Search, id: ssa.Value_Id) -> bool {
+assumption_about :: proc(x: ^Search, id: ssa.Value_Id) -> (index: uint, ok: bool) {
 	v := &x.f.values[id]
-	return v.kind == .Entry && slice.contains(x.f.arch.zero_at_entry, x.f.vars[v.imm].reg)
+	#partial switch v.kind {
+	case .Entry:
+	case .Result:
+		if x.f.values[ssa.args(x.f, id)[0]].kind != .Call do return
+		index = 1
+	case:
+		return
+	}
+	at := slice.linear_search(x.f.arch.zero_at_entry, x.f.vars[v.imm].reg) or_return
+	return index + 2 * uint(at), true
+}
+
+// Whether an unknown rests on nothing but numbers and what an assumption can be about.
+@(private = "file")
+could_be_known :: proc(x: ^Search, id: ssa.Value_Id) -> bool { return x.needs[id] != 0 && x.needs[id] & HARD == 0 }
+
+// Finds out whether an entry value, a result or a phi always is the same number, for this attempt, and sets x.state, x.needs and,
+// if so, x.env. A phi is if all its arguments are that number: constants, assumed values, other such phis, and what is computed from
+// nothing else. It can also depend on itself: a value first counts as the number that its first arguments give, and that
+// is taken back, with all that comes from it, if another one does not fit. What is left is right: take the first moment in a run
+// in which one of these values is something else. It was made from others that were right, so it is right, too.
+//
+// A load is no such number, also from a constant address: nobody would note that the target was read from there.
+//
+// It is not part of MAX_WALK, as a loop with a large switch leads through most of its function, and it needs no bound of its
+// own: all calls of an attempt together take time in proportion to the size of the form. Everything that is walked through
+// keeps its answer, so every value is walked once, and every argument is one arrow. A value tells its users again only when
+// its state or its needs change. The state does so at most twice, from Open to Known to Unknown, and the needs only get more
+// bits, of which there are two for each of Architecture.zero_at_entry and HARD.
+@(private = "file")
+settle :: proc(x: ^Search, root: ssa.Value_Id) {
+	if x.state[root] != .Not_Looked_At do return
+	f := x.f
+	clear(&x.arrows)
+	append(&x.arrows, Arrow{})
+	found := make([dynamic]ssa.Value_Id) // everything that this call looks at first
+	changed := make([dynamic]ssa.Value_Id)
+	append(&found, root)
+	x.state[root] = .Open
+	for next := 0; next < len(found); next += 1 {
+		id := found[next]
+		v := &f.values[id]
+		from: []ssa.Value_Id
+		if i, assumable := assumption_about(x, id); assumable {
+			x.needs[id] = 1 << i
+			x.state[id] = .Unknown
+			if x.given & x.needs[id] != 0 do x.state[id], x.env[id] = .Known, x.assumed[i].value
+		} else if v.kind == .Phi {
+			from = ssa.args(f, id)
+		} else if kind_of(x, id) == .Computed && v.code != .Load {
+			from, _ = inputs(x, id)
+		} else {
+			x.state[id], x.needs[id] = .Unknown, HARD
+		}
+		for arg in from {
+			if f.values[arg].kind == .Const do continue
+			append(&x.arrows, Arrow{id, x.leads_to[arg]})
+			x.leads_to[arg] = u32(len(x.arrows) - 1)
+			if x.state[arg] == .Not_Looked_At {
+				x.state[arg] = .Open
+				append(&found, arg)
+			}
+		}
+		if len(from) == 0 && v.kind == .Op do hear(x, id, ssa.NO_VALUE)
+		for arg in from do if f.values[arg].kind == .Const || x.state[arg] != .Open do hear(x, id, arg)
+		if x.state[id] != .Open do append(&changed, id)
+	}
+	// What an earlier call has found does not change any more.
+	for len(changed) > 0 {
+		arg := pop(&changed)
+		for i := x.leads_to[arg]; i != 0; i = x.arrows[i].next {
+			if hear(x, x.arrows[i].to, arg) do append(&changed, x.arrows[i].to)
+		}
+	}
+	for id in found do if x.state[id] == .Open do x.state[id] = .Unknown // nothing leads there
+}
+
+// Tells a phi or an operation what is known about its argument `arg`.
+@(private = "file")
+hear :: proc(x: ^Search, id, arg: ssa.Value_Id) -> (changed: bool) {
+	state_of :: proc(x: ^Search, id: ssa.Value_Id) -> State { return x.f.values[id].kind == .Const ? .Known : x.state[id] }
+	before, needs := x.state[id], x.needs[id]
+	x.needs[id] |= x.needs[arg]
+	now := before
+	value := x.env[id]
+	if now == .Unknown {
+	} else if arg != ssa.NO_VALUE && state_of(x, arg) == .Unknown {
+		now = .Unknown
+	} else if x.f.values[id].kind == .Phi {
+		// An operation that has heard of only one argument is still open, but says what it needs.
+		if state_of(x, arg) == .Known {
+			if now == .Open do value = value_of(x, arg)
+			now = value == value_of(x, arg) ? .Known : .Unknown
+		}
+	} else if now == .Open {
+		now = .Known
+		from, _ := inputs(x, id)
+		for other in from do if state_of(x, other) != .Known do now = .Open
+		if now == .Known {
+			err: ir.Exec_Error
+			value, err = ssa.compute(&x.m, x.f, x.env, id)
+			if err != .None {
+				now = .Unknown
+				x.needs[id] |= HARD
+			}
+		}
+	}
+	x.state[id] = now
+	x.env[id] = now == .Known ? value : 0
+	return now != before || x.needs[id] != needs
 }
 
 // The values that `root` is computed from and itself, without constants, each after its inputs. The list is valid
@@ -400,6 +585,9 @@ collect :: proc(x: ^Search, root: ssa.Value_Id, only_new := false) -> (cone: []s
 		if top.next == 0 {
 			x.walked += 1
 			if x.walked > MAX_WALK do return nil, false
+			#partial switch x.f.values[top.id].kind {
+			case .Entry, .Phi, .Result: settle(x, top.id)
+			}
 		}
 		id := top.id
 		from, _ := inputs(x, id)
@@ -764,7 +952,7 @@ find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusa
 			from, _ := inputs(x, id)
 			kind := kind_of(x, id)
 			x.open[id] = kind == .Unknown
-			x.related[id] = kind == .Assumed || x.unknown_at[id] != 0 || (kind == .Unknown && x.derived[id])
+			x.related[id] = (kind == .Known && x.needs[id] != 0) || x.unknown_at[id] != 0 || (kind == .Unknown && x.derived[id])
 			for arg in from {
 				if x.open[arg] do x.open[id] = true
 				if x.related[arg] do x.related[id] = true
@@ -777,18 +965,17 @@ find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusa
 		cone, ok := collect(x, c.value)
 		if !ok do return nil, .Too_Long
 		demand(x, c.value, cone)
-		c.cone, c.matter, c.assumed = slice.clone(cone), make([]u64, len(x.unknowns)), make([]bool, len(x.assumed))
+		c.cone, c.matter = slice.clone(cone), make([]u64, len(x.unknowns))
 		for id in cone do if x.matter[id] != 0 do #partial switch kind_of(x, id) {
 		case .Unknown:
 			if at := x.unknown_at[id]; at != 0 do c.matter[at - 1] = x.matter[id]
 			else {
 				c.others = true
 				if x.derived[id] do c.derived = true
-				if is_zero_at_entry(x, id) do c.zeros = true
+				if could_be_known(x, id) do c.zeros = true
 			}
-		case .Assumed:
-			at, _ := assumed_at(x, id)
-			c.assumed[at] = true
+		case .Known:
+			c.needs |= x.needs[id]
 		}
 		// It holds always or never, whatever the target's unknowns are. That it holds is nothing that the list rests on, so an
 		// assumption that only such a condition needs is not named: without it, the condition would be about something else.
@@ -814,7 +1001,7 @@ find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusa
 				total += int(bits.count_ones(u.matter))
 			}
 			if total > MAX_BITS do return nil, .Too_Many_Unknowns // this also ends the loop soon
-			for a, i in c.assumed do if a do x.used[i] = true
+			x.used |= c.needs
 		}
 	}
 
@@ -914,10 +1101,7 @@ sort_out :: proc(x: ^Search, cone: []ssa.Value_Id, once: ^[dynamic]ssa.Value_Id)
 		if x.planned[id] do continue
 		x.planned[id] = true
 		switch kind_of(x, id) {
-		case .Constant, .Unknown: // one that does not matter stays 0
-		case .Assumed:
-			at, _ := assumed_at(x, id)
-			x.env[id] = x.assumed[at].value
+		case .Constant, .Known, .Unknown: // one that does not matter stays 0
 		case .Computed:
 			append(x.varies[id] ? &list : once, id)
 		}

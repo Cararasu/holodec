@@ -508,8 +508,7 @@ Steps 1 to 7 are done.
   It needs targets per function, i.e. a `Jump_Targets` fact with the function in its key, or a copy of such a stub in
   each caller.
 - **Jump tables that are not found:** a switch over one byte with more than 127 cases, one whose range the compiler knew
-  without a check (`x % 5`), one that is also behind a check against another variable (`if (x < y)`), one behind a call
-  if its check uses r1 (gcc's do for an int; contracts of phase 4 will tell that r1 is 0 again), one over a
+  without a check (`x % 5`), one that is also behind a check against another variable (`if (x < y)`), one over a
   `char` or `int8_t` on devices with more than 128 KiB, one over a `uint32_t`, and two switches in one function that share the
   jump of `__tablejump2__`. The jump stays unknown, which is reported. `src/README.md`, "Jump tables", has all limits.
 - **Time for deeply nested jump tables:** every switch that is only reached through a case of another one takes a run of
@@ -519,6 +518,9 @@ Steps 1 to 7 are done.
   something (its source is `Calling_Convention`), or on a wrong `User` fact about a jump, and does not say so. Accepted
   for now. A source or a note that carries the weakest assumption on would need the claims to know which facts they
   rest on.
+- **r1 and EIND after a call:** jump tables that need it take them to be 0 there, as avr-gcc's convention says. If the
+  called function is hand-written and leaves something else, the list is wrong. The source is `Calling_Convention`, and
+  the note says `r1 = 0 after calls`. The contracts of phase 4 can check it.
 - **Jump tables that are too long:** package `tables` cannot see where a table ends, only what limits the index. If a
   condition or a mask is weaker than the table is long, the entries behind it count, too. They are noticed only
   if one cannot be lifted or a target lies in the bytes that were read. So no list is `Proven`: the source is

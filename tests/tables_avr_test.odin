@@ -1,5 +1,6 @@
 package tests
 
+import "core:fmt"
 import "core:log"
 import "core:math/bits"
 import "core:math/rand"
@@ -214,6 +215,30 @@ tables_avr_limits :: proc(t: ^testing.T) {
 	// r24 >> 1 in two pieces, each with a mask.
 	pieces := words(LSR_R24, copy_24, SWAP_R18, enc_ri(ANDI, 18, 4), SWAP_R18, enc_ri(ANDI, 24, 0x3F), enc_rr(OR, 24, 18))
 	expect(t, join(pieces, JUMP_8), 0, .Unlimited)
+}
+
+// r1 after a call and after a mul, as avr-gcc uses it.
+@(test)
+tables_avr_calls_before_the_switch :: proc(t: ^testing.T) {
+	call := words(0xD000 | 0x7F0) // rcall, to a ret
+	mul := enc_rr(MUL, 22, 23)
+	clear := enc_rr(EOR, 1, 1)
+	below_5 := join(words(enc_ri(CPI, 24, 5), enc_rr(CPC, 25, 1)), otherwise_return(.Below), JUMP_16)
+	expect(t, join(call, below_5), 5)
+	expect(t, join(words(mul), call, below_5), 5)
+	expect(t, join(call, words(mul), below_5), 0, .Unknown_Condition)
+	expect(t, join(call, words(mul, clear), below_5), 5)
+	// tst r24; breq over it
+	skip :: proc(list: []u16) -> []u16 { return join(words(0x2388, 0xF001 | u16(len(list)) << 3), list) }
+	expect(t, join(skip(call), below_5), 5)
+	expect(t, join(call, skip(words(mul, clear)), below_5), 5)
+	expect(t, join(call, skip(words(mul)), below_5), 0, .Unknown_Condition)
+	expect(t, join(skip(call), skip(words(mul, clear)), skip(call), below_5), 5)
+	// inc r18; brne: a loop with a call, and one that begins at the entry and has none.
+	back :: proc(n: u16) -> []u16 { return words(0x9523, 0xF401 | (-n & 0x7F) << 3) }
+	expect(t, join(skip(words(mul, clear)), call, back(3), below_5), 5)
+	expect(t, join(words(clear, mul, clear), back(5), below_5), 5)
+	expect(t, join(words(mul), back(3), below_5), 0, .Unknown_Condition)
 }
 
 // --- random programs ------------------------------------------------------------------------------
@@ -479,4 +504,194 @@ tables_avr_random :: proc(t: ^testing.T) {
 	log.infof("%d lists, %d with 16 bits, %d with r1, %d with a check of the entry; %d of %d without a limit, %d with an unknown bound; %v",
 		lists, lists_16, lists_r1, lists_loaded, without, SEEDS, mixed, refusals)
 	testing.expect(t, lists > 30 && lists_16 > 12 && lists_r1 > 3 && lists_loaded > 4 && without > 50 && mixed > 8)
+}
+
+// Where the number in r1 or r3 comes from.
+@(private = "file")
+From :: enum u8 {
+	Entry,
+	Call,
+	Number, // eor r1, r1
+	Changed, // by something else: it can be anything
+}
+@(private = "file")
+Held :: struct {
+	from:  From,
+	value: u8, // if every callee and the caller keep the convention; 0 for Changed
+}
+
+@(private = "file")
+R1_Op :: enum {
+	Call,
+	Clear,   // eor r1, r1
+	Mul,
+	Restore, // mov r1, r3
+	Save,    // mov r3, r1
+	Copy,    // mov r1, r24
+	Load,    // lds r1, 0x0100
+	Inc,
+	Same,    // or r1, r1
+	Fetch,   // lds r24, 0x0100
+}
+
+@(private = "file")
+r1_step :: proc(o: R1_Op, r1, r3: Held) -> (Held, Held) {
+	switch o {
+	case .Call:             return {from = .Call}, {from = .Changed}
+	case .Clear:            return {from = .Number}, r3
+	case .Mul, .Copy, .Load: return {from = .Changed}, r3
+	case .Restore:          return r3, r3
+	case .Save:             return r1, r1
+	case .Inc:              return {r1.from, r1.from == .Changed ? 0 : r1.value + 1}, r3
+	case .Same, .Fetch:
+	}
+	return r1, r3
+}
+
+// Blocks in any order, loops too, that call, use r1 for something else and clear it again, and at the end a switch whose check or
+// address uses r1. Every way through the program is followed here with the origin of r1, so it is known what it can be if everybody
+// keeps the convention, and what has to be assumed for that. If an instruction that is no call has left something else on one of
+// the ways, there must be no list.
+@(test)
+tables_avr_random_calls :: proc(t: ^testing.T) {
+	SEEDS :: u64(#config(TABLES_AVR_CALL_SEEDS, 500))
+	RETURN :: 0x3F0 // as a word address
+	CASES :: 0x400
+	image := make([]u16, 0x8000)
+	defer delete(image)
+	notes: [8]int // by the origins that a list rests on
+	lists, wide_lists, changed, different, other_numbers: int
+	for seed in 1 ..= SEEDS {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+
+		Part :: struct {
+			ops:  []R1_Op,
+			to:   int, // else the next part
+			both: bool, // it goes to one of the two
+			at:   int,
+		}
+		parts := make([]Part, 1 + rand.int_max(6), context.temp_allocator)
+		usual := rand.int_max(3) > 0 // what a compiler does
+		for &p, i in parts {
+			ops := make([dynamic]R1_Op, context.temp_allocator)
+			for _ in 0 ..< rand.int_max(4) {
+				if usual {
+					switch rand.int_max(5) {
+					case 0, 1: append(&ops, R1_Op.Call)
+					case 2:    append(&ops, R1_Op.Mul, R1_Op.Clear)
+					case 3:    append(&ops, R1_Op.Save, R1_Op.Mul, R1_Op.Restore)
+					case 4:    append(&ops, rand.choice([]R1_Op{.Same, .Clear, .Fetch}))
+					}
+				} else do append(&ops, rand.choice_enum(R1_Op))
+			}
+			p = {ops = ops[:], to = rand.int_max(len(parts) + 1), both = rand.int_max(4) > 0}
+			if i == len(parts) - 1 && !p.both do p.to = len(parts)
+		}
+		wide := rand.int_max(16) == 0 // takes much longer
+		n := 2 + rand.int_max(60)
+		again := rand.int_max(3) == 0 ? rand.int_max(len(parts)) : -1 // where a failed check goes, or it returns
+
+		// The code: twice, as the first time the addresses are not known.
+		w: [dynamic]u16
+		end, jump := 0, 0
+		for _ in 0 ..< 2 {
+			w = make([dynamic]u16, context.temp_allocator)
+			go_to :: proc(w: ^[dynamic]u16, op: u16, at: int) { append(w, op | u16(at - len(w) - 1) & 0xFFF) }
+			for &p in parts {
+				p.at = len(w)
+				for o in p.ops do switch o {
+				case .Call:    go_to(&w, 0xD000, RETURN)
+				case .Clear:   append(&w, enc_rr(EOR, 1, 1))
+				case .Mul:     append(&w, enc_rr(MUL, 24, 25))
+				case .Restore: append(&w, enc_rr(MOV, 1, 3))
+				case .Save:    append(&w, enc_rr(MOV, 3, 1))
+				case .Copy:    append(&w, enc_rr(MOV, 1, 24))
+				case .Load:    append(&w, 0x9010, 0x0100)
+				case .Inc:     append(&w, 0x9413)
+				case .Same:    append(&w, enc_rr(OR, 1, 1))
+				case .Fetch:   append(&w, 0x9180, 0x0100)
+				}
+				if p.both do append(&w, 0x2388, u16(Branch.Not_Equal) | 1 << 3) // tst r24
+				go_to(&w, 0xC000, p.to == len(parts) ? end : parts[p.to].at)
+			}
+			end = len(w)
+			append(&w, 0x9180, 0x0100, 0x9190, 0x0101) // lds r24 and r25
+			append(&w, enc_ri(CPI, 24, u16(n)))
+			if wide do append(&w, enc_rr(CPC, 25, 1))
+			append(&w, u16(Branch.Below) | 1 << 3)
+			go_to(&w, 0xC000, again < 0 ? RETURN : parts[again].at)
+			if wide do append(&w, JUMP_16[0])
+			else do append(&w, enc_rr(MOV, 30, 24), enc_rr(MOV, 31, 1))
+			append(&w, ..JUMP_16[1:])
+			jump = len(w) - 1
+		}
+
+		// Every way.
+		State :: struct {
+			part:   int,
+			r1, r3: Held,
+		}
+		seen := make(map[State]bool, context.temp_allocator)
+		todo := make([dynamic]State, context.temp_allocator)
+		at_switch := make(map[Held]bool, context.temp_allocator)
+		append(&todo, State{0, {from = .Entry}, {from = .Changed}})
+		for len(todo) > 0 {
+			s := pop(&todo)
+			if s in seen do continue
+			seen[s] = true
+			if s.part == len(parts) {
+				at_switch[s.r1] = true
+				if again >= 0 do append(&todo, State{again, s.r1, s.r3})
+				continue
+			}
+			p := &parts[s.part]
+			for o in p.ops do s.r1, s.r3 = r1_step(o, s.r1, s.r3)
+			append(&todo, State{p.to, s.r1, s.r3})
+			if p.both do append(&todo, State{s.part + 1, s.r1, s.r3})
+		}
+		origins: bit_set[From]
+		number := -1
+		one_number := true
+		for held in at_switch {
+			origins += {held.from}
+			if number >= 0 && number != int(held.value) do one_number = false
+			number = int(held.value)
+		}
+		reached := len(at_switch) > 0
+
+		slice.fill(image, RET)
+		copy(image, w[:])
+		for i in 0 ..< 0x3000 do image[TABLE + i] = u16(CASES + i)
+		r := look(t, bytes_of(image), 0, 0, u64(jump) * 2)
+		defer tables.result_destroy(&r)
+		what := fmt.tprintf("seed %d, n %d, wide %v, %v, r1 %v: %v with %d", seed, n, wide, parts, at_switch, r.refusal, len(r.targets))
+		if !reached || .Changed in origins || !one_number {
+			testing.expectf(t, r.refusal != .None, "%s, and there is no such list", what)
+			if .Changed in origins do changed += 1
+			else if reached do different += 1
+			continue
+		}
+		if number > 8 do continue // the table is too long for a list
+		first, length := number * 0x100, n
+		if wide do first, length = 0, first + n
+		good := r.refusal == .None && len(r.targets) == length
+		for to, i in r.targets do if to != 2 * u64(CASES + first + i) do good = false
+		places: bit_set[tables.Assumed_Place]
+		if .Entry in origins do places += {.Entry}
+		if .Call in origins do places += {.After_Calls}
+		if places == {} do good &&= len(r.assumed) == 0
+		else do good &&= len(r.assumed) == 1 && r.assumed[0] == {reg = 1, value = 0, source = .Calling_Convention, places = places}
+		testing.expectf(t, good && r.source == .Calling_Convention, "%s, %v", what, r.assumed)
+		lists += 1
+		if wide do wide_lists += 1
+		if number > 0 do other_numbers += 1
+		notes[transmute(u8)origins] += 1
+	}
+	log.infof("%d lists of %d, %d with 16 bits, %d with another number than 0; by entry, call and number: %v; refused: %d changed, %d with two numbers",
+		lists, SEEDS, wide_lists, other_numbers, notes, changed, different)
+	enough := lists > 200 && wide_lists > 8 && other_numbers > 1 && changed > 50 && different > 1
+	for n in notes[1:] do if n < 1 do enough = false
+	testing.expect(t, enough, "this tests little")
 }
