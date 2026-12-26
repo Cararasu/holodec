@@ -1,0 +1,255 @@
+// Package ssa is layer 3: one function in SSA form, built from the flat IR of layer 1 along the
+// blocks of layer 2. Neither of them is changed.
+//
+// Variables are the root registers, flags included, and one memory value per space. Everything a
+// function has lives in its own arena: it is built whole and freed whole. Errors are returned.
+package ssa
+
+import "core:mem/virtual"
+import "../arch"
+import "../ir"
+
+// Index in Function.values. 0 is no value, so a zeroed struct refers to nothing.
+Value_Id :: distinct u32
+Block_Id :: distinct u32
+
+NO_VALUE :: Value_Id(0)
+NO_BLOCK :: max(Block_Id)
+
+@(private)
+REG_NONE :: arch.REG_NONE
+
+Kind :: enum u8 {
+	None,      // only values[0]
+	Removed,   // replaced; args[0] says by what, see `resolve`
+	Const,     // imm; one per (value, width) in a function, in no block
+	Entry,     // what variable `imm` holds when the function is entered; in the first block
+	Phi,       // of variable `imm`, one argument per edge into the block
+	Op,        // what the ir operation `code` makes
+	Call,      // no value of its own. args: the target, then every variable
+	Intrinsic, // no value of its own. imm: the id, args: every space
+	Result,    // what variable `imm` holds after the Call or Intrinsic args[0]
+}
+
+Type :: enum u8 {
+	None,   // a Call or Intrinsic
+	Bits,
+	Memory, // the contents of a whole space
+}
+
+// Arguments of an Op are the operands a, b, c of the ir operation, but constant positions are in
+// `imm`: the offset of an Extract, the bit count of a Carry. A Load has the memory it reads as first
+// argument (memory, address), a Store the one it changes (memory, address, value), and its value is
+// the new memory.
+Value :: struct {
+	imm:       u64,
+	addr:      u64,         // of the instruction that made it, else 0
+	list:      []Value_Id,  // the arguments if there are more than fit in `args`
+	args:      [3]Value_Id, // use the proc `args`
+	n_args:    u32,
+	first_use: u32,         // Function.uses[first_use + i] is the use that is argument i
+	users:     u32,         // the first use of this value, 0 if there is none
+	block:     Block_Id,    // NO_BLOCK for a constant
+	reg:       arch.Reg_Id, // the register it was first written to, for its name; or REG_NONE
+	kind:      Kind,
+	code:      ir.Op_Code,  // kind == .Op
+	type:      Type,
+	bits:      u8,          // 0 unless type == .Bits
+	space:     arch.Space_Id, // type == .Memory, and for a Load
+}
+
+// Who uses a value: a value, or the terminator of a block.
+User :: distinct u32
+
+@(private)
+TERMINATOR :: User(1 << 31)
+
+// One use of a value as an argument. The uses of a value are a doubly linked list. Which argument it
+// is follows from the index, see Value.first_use.
+Use :: struct {
+	next, prev: u32,
+	user:       User,
+}
+
+Var :: struct {
+	reg:   arch.Reg_Id, // a root register, or REG_NONE for memory
+	space: arch.Space_Id,
+}
+
+Block_Kind :: enum u8 {
+	Code,
+	Entry, // the first block, if it can not be the code at the entry as something jumps there
+	Rest,  // goes on inside the instruction at `addr` after a branch that is not its last operation
+	Exit,  // only an exit, for one side of a branch or one target of a switch
+}
+
+// One edge into a block: the terminator of `block`, its succs[slot]. A block can be a predecessor twice.
+Pred :: struct {
+	block: Block_Id,
+	slot:  u32,
+}
+
+Block :: struct {
+	kind:   Block_Kind,
+	addr:   u64, // first instruction; for Exit the instruction that leaves
+	preds:  [dynamic]Pred,
+	phis:   [dynamic]Value_Id, // in the order of the variables, registers first
+	values: [dynamic]Value_Id, // in the order they are computed. Loads and stores must stay in it
+	term:   Terminator,
+}
+
+Terminator_Kind :: enum u8 {
+	None,
+	Goto,
+	Branch,    // args: the condition. succs: if it is not 0, else
+	Switch,    // args: the target address. succs: one per `cases`, then maybe one for any other
+	Exit,      // args: the target address, then every variable
+	No_Return, // after a call that does not return
+}
+
+Exit_Kind :: enum u8 {
+	None,
+	Return,
+	Tail_Call,
+	Unknown_Jump,
+	Not_Lifted, // the target is known, but there is no code that could be lifted
+}
+
+Terminator :: struct {
+	kind:      Terminator_Kind,
+	exit:      Exit_Kind,
+	addr:      u64, // of the last instruction
+	args:      []Value_Id,
+	first_use: u32,
+	succs:     [dynamic]Block_Id,
+	cases:     []u64,
+}
+
+// An instruction that a value comes from, and what it made: `bits` bits of the value from `offset`
+// on. `reg` is where it wrote them, or REG_NONE for an intermediate result.
+Origin :: struct {
+	addr:   u64,
+	reg:    arch.Reg_Id,
+	offset: u8,
+	bits:   u8,
+	next:   u32, // in Function.origins, 0 ends the list
+}
+
+// Several places can have one address and register: a loop can start at the function's entry with an
+// instruction that writes the register.
+Place_Kind :: enum u8 {
+	Entry,       // (function entry, register): the value it comes in with
+	Phi,         // (block start, register): there is a phi for it
+	Write,       // (instruction, register)
+	Call_Result, // (call instruction, register): the value after the call
+}
+
+// The pass that made a place go away.
+Pass :: enum u8 {
+	None,
+	Trivial_Phis,
+}
+
+// A definition in the program, and the value it is now. The register had bits [offset, offset + bits)
+// of the value. That is all of it, unless the instruction wrote another part of the same root register
+// too, or a pass has joined values.
+Place :: struct {
+	addr:   u64,
+	value:  Value_Id, // NO_VALUE if it is gone
+	next:   u32,      // the next place of the same value, 0 ends the list
+	reg:    arch.Reg_Id,
+	kind:   Place_Kind,
+	offset: u8,
+	bits:   u8,
+	gone:   Pass,     // the pass that removed the definition
+}
+
+// The side tables of one value.
+Meta :: struct {
+	origins: u32, // first in Function.origins
+	places:  u32, // first in Function.places
+}
+
+@(private)
+Const_Key :: struct {
+	value: u64,
+	bits:  u8,
+}
+
+Function :: struct {
+	arena:        virtual.Arena, // holds everything, this struct too
+	arch:         ^arch.Architecture,
+	entry:        u64,
+	// Control can go somewhere unknown: there is an Unknown_Jump or Not_Lifted exit.
+	unknown_exit: bool,
+	vars:         []Var,       // root registers in the order of their ids, then the spaces
+	var_of:       []u32,       // per register, the index of its root in `vars`
+	blocks:       [dynamic]Block, // [0] is entered first and has no predecessors
+	values:       [dynamic]Value,
+	meta:         [dynamic]Meta, // per value
+	uses:         [dynamic]Use,    // [0] is not used
+	origins:      [dynamic]Origin, // [0] is not used
+	places:       [dynamic]Place,  // [0] is not used, the others sorted by (addr, kind, reg)
+	consts:       map[Const_Key]Value_Id,
+}
+
+destroy :: proc(f: ^Function) {
+	if f == nil do return
+	arena := f.arena // `f` is in it
+	virtual.arena_destroy(&arena)
+}
+
+// The index of the variable that is the memory of `space`.
+space_var :: proc(f: ^Function, space: arch.Space_Id) -> int {
+	return len(f.vars) - len(f.arch.spaces) + int(space)
+}
+
+// The slice is valid until a value is added.
+args :: proc(f: ^Function, id: Value_Id) -> []Value_Id {
+	v := &f.values[id]
+	return v.n_args <= len(v.args) ? v.args[:v.n_args] : v.list
+}
+
+// The value that `id` was replaced by, or `id` itself.
+resolve :: proc(f: ^Function, id: Value_Id) -> Value_Id {
+	last := id
+	for f.values[last].kind == .Removed do last = f.values[last].args[0]
+	// Shorten the way for the next time.
+	for at := id; at != last; {
+		next := f.values[at].args[0]
+		f.values[at].args[0] = last
+		at = next
+	}
+	return last
+}
+
+// ok == false: `u` is the terminator of `block`.
+user_value :: proc(u: User) -> (id: Value_Id, block: Block_Id, ok: bool) {
+	if u & TERMINATOR != 0 do return NO_VALUE, Block_Id(u &~ TERMINATOR), false
+	return Value_Id(u), NO_BLOCK, true
+}
+
+// A value without an effect can go when nothing uses it. A load has one: it may read I/O.
+is_pure :: proc(v: ^Value) -> bool {
+	return v.kind == .Phi || (v.kind == .Op && v.code != .Load && v.code != .Store)
+}
+
+find_place :: proc(f: ^Function, kind: Place_Kind, addr: u64, reg: arch.Reg_Id) -> (^Place, bool) {
+	want := Place{addr = addr, kind = kind, reg = reg}
+	lo, hi := 1, len(f.places)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if place_less(f.places[mid], want) do lo = mid + 1
+		else do hi = mid
+	}
+	if lo >= len(f.places) do return nil, false
+	p := &f.places[lo]
+	return p, p.addr == addr && p.kind == kind && p.reg == reg
+}
+
+@(private)
+place_less :: proc(a, b: Place) -> bool {
+	if a.addr != b.addr do return a.addr < b.addr
+	if a.kind != b.kind do return a.kind < b.kind
+	return a.reg < b.reg
+}

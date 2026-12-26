@@ -1,7 +1,7 @@
 # holodec (Odin rewrite)
 
 Layered decompiler. Layers 0 to 2 exist for classic AVR; layer 2 is the fact store and function
-composition.
+composition. Of layer 3 there is the construction of the SSA form, which nothing uses yet.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -23,7 +23,8 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              can write
     web      the website: requests and answers as plain data, and the server that
              carries them
-L2+          signatures, SSA, AST: not written yet
+L3  ssa      one function in SSA form: values, places in the program, printer
+L3+          SSA interpreter, simplification, signatures, AST: not written yet
 ```
 
 `src/main.odin` is `holodec.exe`, the command line tool on top of `session`. It parses the
@@ -527,6 +528,51 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
 * `.Not_Converged` prints a warning to stderr and the run goes on, exit code 0. `.Fact` is an
   internal error: exit code 1, before anything is printed or saved.
 
+## SSA
+
+Package `ssa` builds the SSA form of one function (`ssa.build`) from its blocks and the lifted
+instructions, which it never changes. It imports `functions`, `blocks`, `ir` and `arch`.
+
+* A `ssa.Function` lives in its own arena: it is built whole and freed whole with `destroy`.
+  Values and blocks are indices, which are never saved: another build can give others.
+* **Variables** are the root registers, flags included, and one memory value per space. Reading a
+  part of a register is an `extract` of the root, writing one a `concat` with the untouched parts, or
+  a `zext` with `zero_extends_parent`.
+* Construction is that of Braun et al. 2013, without recursion. Copies make no value, a constant is
+  one value per width, trivial phis are removed, and **nothing else is simplified**. In an irreducible
+  loop a group of phis that are only redundant together can stay.
+* The first block, `b0`, has no predecessors. It is the code at the function's entry, unless something
+  jumps there: then `b0` only has the values at the entry and goes to that code, `b1` or later. If the
+  code at the entry cannot be lifted, `b0` is only a `Not_Lifted` exit. Predecessors count per edge, so a
+  block can be there twice, and a phi has one argument per edge. A block of the function is cut where an
+  overlapping chain of instructions joins it, so every instruction is in the form once. An operation
+  after a branch in the same instruction gets a block of its own.
+* Loads and stores keep their order and stay, used or not. A **call** takes and gives every register and
+  every space; an intrinsic takes and gives every space. A call that does not return ends its block.
+* An **exit** has a kind (`Return`, `Tail_Call`, `Unknown_Jump`, `Not_Lifted`), a target and the value of
+  every variable. One side of a branch, or one target of a switch, that has no code here goes to a
+  block with only an exit. `unknown_exit` is the same as in `functions.Function`.
+* A computed jump with `Jump_Targets` ends in a switch; if the list is not complete, any other target
+  is an `Unknown_Jump`.
+* **Places** say where a value is defined in the program, which is what names and types will be
+  attached to: (instruction, register) for every register write, also of a copy or a constant, (function
+  entry, register), (call, register) for what a call leaves, and (block start, register) for a phi. If an
+  instruction writes a register twice, the last write counts. A write to a part has a place for the
+  part and one for the root. **Origins** are the instructions a value comes from. Memory has no places.
+* Values change their users only through `replace(old, new, piece)`, which moves origins and places along.
+  It refuses to replace an `add` or `sub` that a `carry` or `overflow` asks about by anything but the same
+  operation, and to remove a phi without the name of the pass, which its place keeps as the reason.
+  The caller must make sure that `new` is computed before the users of `old`.
+* `write_function` prints it. A value is named after the register it was first written to, `r24.2`, with
+  `.0` for the value at the entry; others are `tN:width`, without a width for 1 bit. The short text hides
+  flags, memory values and whatever else only the state handed to a call or exit needs, and the
+  computation of a return address; `...` stands for the hidden part of a state. A state lists the
+  registers this function has written, so not those with what they had at the entry or after a call.
+  `.Complete` hides nothing. The numbers are made for the text and differ between the two.
+  The short text does not show what `sei`, `cli` and `reti` do to the interrupt flag, as it is one of the flags. The complete one
+  (`-ssa=all`) has the flag at every call and exit, but no line for a constant written to it: a `cli` whose
+  flag is written again before the next call or exit is not there either.
+
 ## Session library
 
 Package `session` is what other programs link against: a binary with its facts and results in
@@ -1009,6 +1055,9 @@ Package `session` decides which file that is.
   the old heuristic.
 * `device_values_match_datasheets`: the device profiles against values copied from the
   avr-libc headers (the headers are not needed at test time).
+* `ssa_*` (`tests/ssa_build_test.odin`): the SSA form of small functions, mostly for a made-up
+  architecture with sub-registers, compared as text; every function of `media_unit_fw.hex` and of some
+  corpus programs is built and checked for consistency (users, edges, phis, places).
 * `decode_matches_thesis_*`: disassembly matches the listings from the thesis, which came from
   an independent disassembler.
 * Per-instruction tests with flag values from the AVR instruction set manual.

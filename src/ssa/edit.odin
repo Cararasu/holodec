@@ -1,0 +1,262 @@
+package ssa
+
+import "core:slice"
+import "core:mem/virtual"
+import "../ir"
+
+// Making values, and `replace`, the only way to change who uses what.
+
+// Adds a value at the end of its block, or to its phis. `arguments` must be live values.
+@(private)
+add_value :: proc(f: ^Function, v: Value, arguments: []Value_Id) -> Value_Id {
+	id := new_value(f, v, arguments)
+	if v.block != NO_BLOCK {
+		b := &f.blocks[v.block]
+		append(v.kind == .Phi ? &b.phis : &b.values, id)
+	}
+	return id
+}
+
+@(private)
+new_value :: proc(f: ^Function, v: Value, arguments: []Value_Id) -> Value_Id {
+	id := Value_Id(len(f.values))
+	append(&f.values, v)
+	append(&f.meta, Meta{})
+	if len(arguments) > 0 do set_args(f, id, arguments)
+	return id
+}
+
+// The arguments of a value that has none yet.
+@(private)
+set_args :: proc(f: ^Function, id: Value_Id, arguments: []Value_Id) {
+	v := &f.values[id]
+	v.n_args = u32(len(arguments))
+	if len(arguments) <= len(v.args) do copy(v.args[:], arguments)
+	else do v.list = slice.clone(arguments, virtual.arena_allocator(&f.arena))
+	v.first_use = add_uses(f, User(id), arguments)
+}
+
+@(private)
+set_terminator_args :: proc(f: ^Function, block: Block_Id, arguments: []Value_Id) {
+	t := &f.blocks[block].term
+	t.args = slice.clone(arguments, virtual.arena_allocator(&f.arena))
+	t.first_use = add_uses(f, User(block) | TERMINATOR, arguments)
+}
+
+@(private = "file")
+add_uses :: proc(f: ^Function, user: User, arguments: []Value_Id) -> (first: u32) {
+	first = u32(len(f.uses))
+	for arg in arguments {
+		append(&f.uses, Use{user = user})
+		link(f, arg, u32(len(f.uses) - 1))
+	}
+	return
+}
+
+@(private = "file")
+link :: proc(f: ^Function, value: Value_Id, use: u32) {
+	head := &f.values[value].users
+	f.uses[use].prev = 0
+	f.uses[use].next = head^
+	if head^ != 0 do f.uses[head^].prev = use
+	head^ = use
+}
+
+@(private = "file")
+unlink :: proc(f: ^Function, value: Value_Id, use: u32) {
+	u := f.uses[use]
+	if u.prev != 0 do f.uses[u.prev].next = u.next
+	else do f.values[value].users = u.next
+	if u.next != 0 do f.uses[u.next].prev = u.prev
+}
+
+constant :: proc(f: ^Function, value: u64, bits: u8) -> Value_Id {
+	key := Const_Key{value & ir.mask(bits), bits}
+	if id, ok := f.consts[key]; ok do return id
+	id := add_value(f, Value{kind = .Const, type = .Bits, bits = bits, imm = key.value, reg = REG_NONE, block = NO_BLOCK}, nil)
+	f.consts[key] = id
+	return id
+}
+
+@(private)
+add_origin :: proc(f: ^Function, id: Value_Id, o: Origin) {
+	o := o
+	o.next = f.meta[id].origins
+	f.meta[id].origins = u32(len(f.origins))
+	append(&f.origins, o)
+}
+
+// Bits [offset, offset + bits) of a value. The zero value means all of it.
+Piece :: struct {
+	offset, bits: u8,
+}
+
+Replace_Error :: enum u8 {
+	None,
+	No_Value,        // one of them does not exist, was replaced already, or is a Call or Intrinsic
+	Constant,        // `old` is a constant, which unrelated code shares
+	Same_Value,
+	Type_Mismatch,   // bits for memory, memory of another space, or widths that differ
+	Bad_Piece,       // not as wide as `old`, or not inside `new`
+	Cyclic,          // `old` is an argument of `new`, which is no phi. Longer ways are not looked for
+	Carry_Asked_For, // a Carry or Overflow asks about `old`, and `new` is another operation
+	No_Pass,         // `old` is a phi, whose place needs a reason to be gone, and `pass` is None
+}
+
+// Makes everything that uses `old` use `new` instead, or the given piece of it, which must be equal.
+// `new` must be computed before every use of `old`, and with a piece before `old`; that is not checked,
+// apart from the case of `Cyclic`.
+//
+// The origins and places of `old` go to `new`. If `old` has no effect, it is removed: `resolve` finds
+// from it what its users have now, `new` or an Extract of the piece, so always as many bits as `old`.
+// The place of a phi is then gone, with `pass` as the reason, so a phi needs one. Loads, stores, results and entry values
+// stay where they are, without users.
+//
+// A Carry or Overflow asks about the operation and not only about the value. So if one uses `old`,
+// `new` must be the same operation on the same operands.
+// Phis that use `old` can become trivial; that is for the caller to look at.
+replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass.None) -> Replace_Error {
+	if !is_value(f, old) || !is_value(f, new) do return .No_Value
+	if old == new do return .Same_Value
+	o, n := f.values[old], f.values[new]
+	if o.kind == .Const do return .Constant
+	if o.type != n.type || (o.type == .Memory && o.space != n.space) do return .Type_Mismatch
+	offset: u8
+	if piece == {} {
+		if o.bits != n.bits do return .Type_Mismatch
+	} else {
+		if o.type != .Bits || piece.bits != o.bits || int(piece.offset) + int(piece.bits) > int(n.bits) do return .Bad_Piece
+		offset = piece.offset
+	}
+	whole := o.bits == n.bits
+	if n.kind != .Phi && slice.contains(args(f, new), old) do return .Cyclic
+	if carry_asked_for(f, old) && !(whole && same_operation(f, old, new)) do return .Carry_Asked_For
+	if o.kind == .Phi && pass == .None do return .No_Pass
+
+	removed := is_pure(&f.values[old])
+	by := new // the same width as `old`
+	if !whole && (removed || o.users != 0) {
+		by = new_value(f, Value{
+			kind = .Op, code = .Extract, type = .Bits, bits = o.bits, imm = u64(offset),
+			reg = o.reg, addr = o.addr, block = o.block,
+		}, {new})
+		list := &f.blocks[o.block].values
+		at, found := slice.linear_search(list[:], old)
+		inject_at(list, found ? at + 1 : 0, by) // a phi is not in the list, but before it
+	}
+	if whole && n.reg == REG_NONE && n.kind != .Const do f.values[new].reg = o.reg
+
+	for use := o.users; use != 0; {
+		next := f.uses[use].next
+		set_arg(f, use, by)
+		link(f, by, use)
+		use = next
+	}
+	f.values[old].users = 0
+
+	for at := f.meta[old].places; at != 0; {
+		p := &f.places[at]
+		next := p.next
+		if p.kind == .Phi && removed {
+			p.value, p.next, p.gone = NO_VALUE, 0, pass
+		} else {
+			p.value = new
+			p.offset += offset
+			p.next = f.meta[new].places
+			f.meta[new].places = at
+		}
+		at = next
+	}
+	f.meta[old].places = 0
+	for at := f.meta[old].origins; at != 0; {
+		origin := &f.origins[at]
+		next := origin.next
+		origin.offset += offset
+		origin.next = f.meta[new].origins
+		f.meta[new].origins = at
+		at = next
+	}
+	f.meta[old].origins = 0
+	if removed do remove(f, old, by)
+	return .None
+}
+
+@(private = "file")
+is_value :: proc(f: ^Function, id: Value_Id) -> bool {
+	return int(id) < len(f.values) && f.values[id].kind != .Removed && f.values[id].type != .None
+}
+
+@(private = "file")
+set_arg :: proc(f: ^Function, use: u32, to: Value_Id) {
+	id, block, is_val := user_value(f.uses[use].user)
+	if is_val do args(f, id)[use - f.values[id].first_use] = to
+	else do f.blocks[block].term.args[use - f.blocks[block].term.first_use] = to
+}
+
+// Takes a value without users out of its block.
+@(private = "file")
+remove :: proc(f: ^Function, id, by: Value_Id) {
+	first := f.values[id].first_use
+	for arg, i in args(f, id) do unlink(f, arg, first + u32(i))
+	v := &f.values[id]
+	b := &f.blocks[v.block]
+	list := v.kind == .Phi ? &b.phis : &b.values
+	if at, found := slice.linear_search(list[:], id); found do ordered_remove(list, at)
+	v^ = Value{kind = .Removed, args = {0 = by}, reg = REG_NONE, block = NO_BLOCK}
+}
+
+@(private = "file")
+carry_asked_for :: proc(f: ^Function, id: Value_Id) -> bool {
+	for use := f.values[id].users; use != 0; use = f.uses[use].next {
+		user, _ := user_value(f.uses[use].user) or_continue
+		u := &f.values[user]
+		if u.kind == .Op && (u.code == .Carry || u.code == .Overflow) do return true
+	}
+	return false
+}
+
+// Whether two values are the same Add or Sub of the same operands, so that their carries agree.
+@(private = "file")
+same_operation :: proc(f: ^Function, x, y: Value_Id) -> bool {
+	vx, vy := &f.values[x], &f.values[y]
+	if vx.kind != .Op || vy.kind != .Op || vx.code != vy.code || vx.bits != vy.bits do return false
+	if vx.code != .Add && vx.code != .Sub do return false
+	ax, ay := args(f, x), args(f, y)
+	carry_in :: proc(f: ^Function, a: []Value_Id) -> Value_Id {
+		if len(a) < 3 do return NO_VALUE
+		c := &f.values[a[2]]
+		return c.kind == .Const && c.imm == 0 ? NO_VALUE : a[2]
+	}
+	if carry_in(f, ax) != carry_in(f, ay) do return false
+	if ax[0] == ay[0] && ax[1] == ay[1] do return true
+	return vx.code == .Add && ax[0] == ay[1] && ax[1] == ay[0]
+}
+
+// Removes the phis on `work` that only choose between themselves and one other value, and those
+// that become so by it. Phis without arguments yet are left alone. Uses up `work`.
+@(private)
+remove_trivial_phis :: proc(f: ^Function, work: ^[dynamic]Value_Id) {
+	for len(work) > 0 {
+		phi := pop(work)
+		if f.values[phi].kind != .Phi do continue
+		only := NO_VALUE
+		trivial := true
+		for arg in args(f, phi) {
+			if arg == phi || arg == only do continue
+			if only != NO_VALUE {
+				trivial = false
+				break
+			}
+			only = arg
+		}
+		if !trivial || only == NO_VALUE do continue
+		for use := f.values[phi].users; use != 0; use = f.uses[use].next {
+			user, _ := user_value(f.uses[use].user) or_continue
+			if user != phi && f.values[user].kind == .Phi do append(work, user)
+		}
+		// Same variable, and nobody asks a phi for its carry. In a loop that a pass has cut off, the
+		// other value can be computed from the phi itself; there it stays.
+		err := replace(f, phi, only, pass = .Trivial_Phis)
+		assert(err == .None || err == .Cyclic)
+	}
+}
