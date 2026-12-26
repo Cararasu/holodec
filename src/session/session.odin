@@ -38,6 +38,7 @@ import "../functions"
 import "../loader"
 import "../project"
 import "../ssa"
+import "../tables"
 
 // The default of Session.growth_limit. A program that is analysed once never gets there.
 GROWTH_LIMIT :: 4096
@@ -118,6 +119,7 @@ Session :: struct {
 	code:         blocks.Store,
 	fs:           facts.Store,
 	analysis:     functions.Analysis, // the results; empty before the first update
+	tables:       tables.Updater,     // finds the jump tables in update
 	// By entry, the functions whose SSA form somebody has asked for, see function_ssa. All of them are
 	// current for `analysis`.
 	ssa_forms:    map[u64]^ssa.Function,
@@ -302,8 +304,9 @@ apply_flag :: proc(s: ^Session, f: facts.Cli_Flag) -> facts.Error {
 // --- results and state file -------------------------------------------------------------
 
 // Brings the results up to date with the facts. Without a change since the last update it does
-// nothing. .Not_Converged is a warning, the results are valid; after .Fact there are none. See
-// functions.update. A program without any entry is no error: the results are then empty.
+// nothing. .Not_Converged and .Tables_Not_Converged are warnings, the results are valid; after .Fact there
+// are none. See functions.update, and tables.update for the targets of computed jumps. A program without
+// any entry is no error: the results are then empty.
 //
 // Facts that were taken back or replaced stay in the store and make every update slower. So when
 // many have piled up (see has_outgrown), and only if there is something to do, update first puts the
@@ -320,7 +323,7 @@ update :: proc(s: ^Session) -> functions.Update_Error {
 	context = enter(s.allocator, &scratch)
 	// If that fails, which would be a bug in holodec, the old store is still right, only slower.
 	if has_outgrown(s) do _ = rebuild_facts(s, &s.fs)
-	err := functions.update(&s.analysis, &s.code, &s.fs)
+	err := tables.update(&s.tables, &s.analysis, &s.code, &s.fs)
 	drop_old_ssa_forms(s)
 	if s.fresh_facts == nil do s.fresh_facts = len(s.fs.facts)
 	return err
@@ -535,6 +538,7 @@ add_session_seeds :: proc(s: ^Session, fs: ^facts.Store) -> facts.Error {
 start_analysis :: proc(s: ^Session) {
 	functions.analysis_init(&s.analysis, &s.fs)
 	s.analysis.no_guesses = .No_Guesses in s.options
+	tables.updater_init(&s.tables, &s.fs)
 	s.fresh_facts = nil
 }
 

@@ -309,7 +309,7 @@ export_enum_names :: proc(t: ^testing.T) {
 	expect(t, loader.Perm, "Read Write Exec")
 	expect(t, loader.Symbol_Kind, "Other Function Object")
 	expect(t, arch.Region_Kind, "Register_Alias Io Ext_Io Ram")
-	expect(t, export.Warning_Kind, "Not_Converged No_Entries Lift_Failed Overlap Skipped_Segment Device Project_Note")
+	expect(t, export.Warning_Kind, "Not_Converged No_Entries Shared_Jumps Lift_Failed Overlap Skipped_Segment Device Project_Note")
 	expect(t, export.Reason_Kind, "Fact No_Return_Fact Call_Target")
 	expect_table(t, export.origin_names, "given project elf")
 	expect_table(t, export.tail_call_names, "no yes except_target")

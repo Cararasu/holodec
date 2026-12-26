@@ -174,6 +174,8 @@ write_update_error :: proc(sb: ^strings.Builder, err: Update_Error) {
 	case .None:
 	case .Not_Converged:
 		strings.write_string(sb, "warning: the user facts contradict each other or the code (for example -noreturn and -noentry on one address); continuing without proven no-return functions and guessed entries")
+	case .Tables_Not_Converged:
+		strings.write_string(sb, "warning: the targets of the computed jumps kept changing; continuing without any jump table")
 	case .Fact:
 		fmt.sbprintf(sb, "internal error: the function analysis cannot add a fact about 0x%04x: %v", err.entry, err.fact)
 	}

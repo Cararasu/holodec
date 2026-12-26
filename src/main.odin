@@ -55,8 +55,8 @@ from the project file):
   -no-heuristic   ignore both kinds of guessed entries: from the vector table and from
                   tail calls
   -no-guess       ignore only the entries guessed from tail calls
-  -no-proven      ignore what the analysis has proven, namely that functions never return.
-                  More code is reached then, so entries may be guessed differently
+  -no-proven      ignore what the analysis has proven: that functions never return. More code is
+                  reached then, so entries may be guessed differently
   -facts          print every fact with its source and state after the blocks
   -project=FILE   project file with saved facts (default: <file>.holodec, read if it
                   exists). If FILE ends in .holodec and is missing, but there is an old
@@ -198,7 +198,7 @@ main :: proc() {
 		defer strings.builder_destroy(&text)
 		functions.write_update_error(&text, err)
 		fmt.eprintln(strings.to_string(text))
-		// .Not_Converged is only a warning, its results are valid. After .Fact there are none.
+		// The others are only warnings, their results are valid. After .Fact there are none.
 		if err.kind == .Fact do os.exit(1)
 	}
 	// Refused before -save writes anything: a run that ends in this error must not leave a

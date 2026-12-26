@@ -17,6 +17,7 @@ import "../src/functions"
 import "../src/ir"
 import "../src/session"
 import "../src/ssa"
+import "../src/tables"
 
 // The SSA form of functions written by hand. Most are for a made-up architecture whose instructions are
 // given as operations, so that every shape of control flow and of registers can be had.
@@ -1543,7 +1544,9 @@ build_all :: proc(t: ^testing.T, x: ^Fixture, name: string, sb: ^strings.Builder
 	a: functions.Analysis
 	functions.analysis_init(&a, &fs)
 	defer functions.analysis_destroy(&a)
-	err := functions.update(&a, &x.store, &fs)
+	jump_tables: tables.Updater
+	tables.updater_init(&jump_tables, &fs)
+	err := tables.update(&jump_tables, &a, &x.store, &fs)
 	testing.expectf(t, err.kind == .None, "%s: %v", name, err, loc = loc)
 	for &fn in a.fns.list {
 		f, build_err := ssa.build(&x.store, &fn)

@@ -13,6 +13,7 @@ import "../src/avr"
 import "../src/blocks"
 import "../src/facts"
 import "../src/functions"
+import "../src/tables"
 import "../src/ir"
 
 // Tail calls to addresses that are not known entries, on hand-assembled programs. 0xFFFF
@@ -1709,7 +1710,10 @@ tail_guesses_on_corpus :: proc(t: ^testing.T) {
 			functions.analysis_init(&x.a, &x.fs)
 			if !testing.expectf(t, fixture_init_hex(&x.f, string(hex), avr.config_for(profile)), "%s does not load", hex_path) do continue
 			add_session_entries(t, &x.f, &x.fs)
-			testing.expect_value(t, functions.update(&x.a, &x.f.store, &x.fs), functions.Update_Error{})
+			// As a session does it: once the cases of a jump table are known, its function is not open any more.
+			jump_tables: tables.Updater
+			tables.updater_init(&jump_tables, &x.fs)
+			testing.expect_value(t, tables.update(&jump_tables, &x.a, &x.f.store, &x.fs), functions.Update_Error{})
 			builds += 1
 
 			for f in guess_facts(&x) {

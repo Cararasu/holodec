@@ -17,6 +17,7 @@ import "../ir"
 import "../loader"
 import "../project"
 import "../session"
+import "../tables"
 
 // All procs here only read the session. Call session.update first: they show the results as they are,
 // and after a change of the facts these would not fit the facts. After its error .Fact there are no
@@ -239,7 +240,7 @@ make_program :: proc(s: ^session.Session) -> (p: Program) {
 	}
 	for start in d.functions do if functions.is_guessed(&s.analysis, &s.fs, start) do p.counts.guessed += 1
 	for scc in s.analysis.graph.sccs do if scc.recursive do p.counts.recursive_sccs += 1
-	p.converged = s.analysis.outcome.kind != .Not_Converged
+	p.converged = is_converged(s)
 	return
 }
 
@@ -260,17 +261,25 @@ make_device :: proc(s: ^session.Session) -> Device {
 	return d
 }
 
+// Not_Converged stands for both warnings of an update. The text says which one it is.
+@(private = "file")
+is_converged :: proc(s: ^session.Session) -> bool {
+	kind := s.analysis.outcome.kind
+	return kind != .Not_Converged && kind != .Tables_Not_Converged
+}
+
 // In the order of the kinds, then by address.
 @(private = "file")
 make_warnings :: proc(s: ^session.Session) -> []Warning {
 	out := make([dynamic]Warning)
 	d := &s.analysis.discovery
-	if s.analysis.outcome.kind == .Not_Converged {
+	if !is_converged(s) {
 		sb := strings.builder_make()
 		functions.write_update_error(&sb, s.analysis.outcome)
 		append(&out, Warning{kind = .Not_Converged, text = strings.trim_prefix(strings.to_string(sb), "warning: ")})
 	}
 	if len(d.functions) == 0 do append(&out, Warning{kind = .No_Entries, text = "no entry points"})
+	if s.tables.too_much_shared do append(&out, Warning{kind = .Shared_Jumps, text = tables.SHARED_WARNING})
 	for addr in d.failed {
 		reason := blocks.instr(&s.code, s.code.by_addr[addr]).text
 		append(&out, Warning{.Lift_Failed, address(addr), fmt.aprintf("could not lift 0x%04x: %s", addr, reason)})

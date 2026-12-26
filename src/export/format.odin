@@ -18,7 +18,7 @@ import "../blocks"
 import "../facts"
 import "../loader"
 
-// Goes up when a field changes its meaning or goes away, not for new fields.
+// Goes up when a field changes its meaning or goes away, not for new fields or a new Warning_Kind.
 VERSION :: 1
 
 // The names of the fields are those in the JSON, and so are the names of the enum values: renaming one
@@ -137,6 +137,7 @@ Counts :: struct {
 Warning_Kind :: enum u8 {
 	Not_Converged,
 	No_Entries,
+	Shared_Jumps, // tables.Updater.too_much_shared
 	Lift_Failed,
 	Overlap,
 	Skipped_Segment,

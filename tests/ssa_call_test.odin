@@ -23,20 +23,19 @@ import "../src/ir"
 import "../src/loader"
 import "../src/session"
 import "../src/ssa"
+import "../src/tables"
 
-// The only function that may leave code to the flat IR: the cases behind a jump table, whose jump has no known
-// targets yet (roadmap, "Jump tables"). The code must be inside of it, or of the one routine that is no function
-// of the analysis, as only a case calls it; that is so in one build. All others must run in SSA form alone.
+// The only function that may leave code to the flat IR, in one build: there the switch pushes the address of the case and
+// returns to it. That is a return, for all that a form says, and no jump whose targets package tables looks for. All
+// others must run in SSA form alone.
 @(private = "file")
 SSA_FLAT_PROGRAM :: "switch_dense"
 @(private = "file")
 SSA_FLAT_FUNCTION :: "dense"
 @(private = "file")
-SSA_FLAT_CALLEE :: "__mulhi3"
+SSA_FLAT_DEVICE :: Corpus_Device.Attiny85
 @(private = "file")
-SSA_FLAT_CALLEE_DEVICE :: Corpus_Device.Attiny85
-@(private = "file")
-SSA_FLAT_CALLEE_LEVEL :: "Os"
+SSA_FLAT_LEVEL :: "O0"
 
 // The limit for an SSA run, per instruction of the flat run: a step is a value there, and an instruction has several.
 @(private = "file")
@@ -164,13 +163,13 @@ ssa_calls_differences :: proc(c: ^Ssa_Calls, sb: ^strings.Builder, r: ssa.Run_Re
 @(private = "file")
 ssa_calls_may_fall_back :: proc(c: ^Ssa_Calls, function: string) -> bool {
 	if c.b.program != SSA_FLAT_PROGRAM || function != SSA_FLAT_FUNCTION do return false
+	if c.b.level != SSA_FLAT_LEVEL || c.b.x.cfg.profile.name != corpus_device_names[SSA_FLAT_DEVICE] do return false
 	if len(c.unknown) == 0 do return false // a form was left in some other way
-	callee := c.b.level == SSA_FLAT_CALLEE_LEVEL && c.b.x.cfg.profile.name == corpus_device_names[SSA_FLAT_CALLEE_DEVICE]
 	for addr in c.unknown {
 		// The last code symbol up to `addr`; the list also has sizes and data.
 		at: Corpus_Symbol
 		for s in c.b.syms do if (s.kind == 'T' || s.kind == 't') && at.addr <= s.addr && s.addr <= addr do at = s
-		if at.name != SSA_FLAT_FUNCTION && !(callee && at.name == SSA_FLAT_CALLEE) do return false
+		if at.name != SSA_FLAT_FUNCTION do return false
 	}
 	return true
 }
@@ -188,7 +187,9 @@ ssa_calls_init :: proc(t: ^testing.T, c: ^Ssa_Calls, b: ^Oracle_Call_Build, coun
 	facts.store_init(&c.fs)
 	testing.expect_value(t, session.add_seeds(&c.fs, &c.elf, &x.cfg), facts.Error.None) or_return
 	functions.analysis_init(&c.a, &c.fs)
-	err := functions.update(&c.a, &x.store, &c.fs)
+	jump_tables: tables.Updater
+	tables.updater_init(&jump_tables, &c.fs)
+	err := tables.update(&jump_tables, &c.a, &x.store, &c.fs)
 	testing.expectf(t, err.kind == .None, "%s: %v", b.elf_path, err) or_return
 
 	ir.machine_init(&c.m, x.m.arch)
@@ -315,7 +316,7 @@ ssa_calls_expect :: proc(t: ^testing.T, p: ^Oracle_Call_Plan, dev: Corpus_Device
 	testing.expectf(t, n.programs == programs, "%s: %d of %d programs were run in SSA form", mcu, n.programs, programs)
 	testing.expectf(t, calls > 0 && n.calls == calls, "%s: %d of %d calls were made in SSA form", mcu, n.calls, calls)
 	// An exception that explains nothing must go.
-	if oracle_call_is_default(p) && !corpus_is_skipped(p.skips, dev, SSA_FLAT_PROGRAM) do testing.expectf(t, n.fell_back > 0, "%s: no call needed the flat IR: SSA_FLAT_FUNCTION is out of date", mcu)
+	if dev == SSA_FLAT_DEVICE && oracle_call_is_default(p) && !corpus_is_skipped(p.skips, dev, SSA_FLAT_PROGRAM) do testing.expectf(t, n.fell_back > 0, "%s: no call needed the flat IR: SSA_FLAT_FUNCTION is out of date", mcu)
 }
 
 // --- without simavr -----------------------------------------------------------------------------

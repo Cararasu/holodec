@@ -48,6 +48,9 @@ Update_Error_Kind :: enum u8 {
 	Not_Converged,
 	// The store refused a claim or guess on `entry`, for the reason in `fact`; no results.
 	Fact,
+	// Only from tables.update, which says it in Analysis.outcome, too: the jump tables kept changing.
+	// Valid results, but without what they would have given.
+	Tables_Not_Converged,
 }
 
 Update_Error :: struct {
@@ -79,7 +82,8 @@ analysis_destroy :: proc(a: ^Analysis) {
 	a^ = {}
 }
 
-// Brings the claims and guesses in `fs` and the results in `a` up to date with the facts. Call
+// Brings the claims and guesses in `fs` and the results in `a` up to date with the facts. It does not look
+// for jump tables: a session uses tables.update, which calls this. Call
 // it again after any change to the facts or to a.no_guesses. On success nothing in `a` is stale;
 // replaced results are freed, so pointers into them are invalid, also those to functions that
 // were kept.
@@ -127,7 +131,7 @@ update :: proc(a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store) -> Update_Error
 		err = settle(a, s, fs)
 	}
 	switch err.kind {
-	case .None:
+	case .None, .Tables_Not_Converged:
 	case .Not_Converged:
 		retract_derived(a, fs)
 		rebuild(a, s, fs)

@@ -194,9 +194,9 @@ recall_bounds_error :: proc(truth: ^Recall_Truth, index: int, ranges: [][2]u64, 
 }
 
 // The lower bound the corpus test holds: 95% of the non-indirect functions exact, compared
-// like recall_meets_threshold. The other numbers are only reported. One large function
-// with an unresolved jump table moves the byte counts a lot, and the F1 counts every false
-// entry against the boundaries too.
+// like recall_meets_threshold. The other numbers are only reported. One large function whose
+// cases are not found, as in switch_dense at -O0 on the attiny85, moves the byte counts a lot, and
+// the F1 counts every false entry against the boundaries too.
 recall_bounds_meets_threshold :: proc(b: Recall_Bounds) -> bool {
 	return b.non_indirect > 0 && b.non_indirect_exact * 100 >= 95 * b.non_indirect
 }

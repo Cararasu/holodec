@@ -17,6 +17,7 @@ import "../src/ir"
 import "../src/loader"
 import "../src/session"
 import "../src/ssa"
+import "../src/tables"
 
 // The SSA interpreter against the flat IR: from the same state both must end at the same address with the
 // same registers and memory, after the same loads and stores in the same order.
@@ -1586,7 +1587,9 @@ run_avr_program :: proc(t: ^testing.T, f: ^Fixture, name: string, states: int, e
 	a: functions.Analysis
 	functions.analysis_init(&a, &fs)
 	defer functions.analysis_destroy(&a)
-	err := functions.update(&a, &f.store, &fs)
+	jump_tables: tables.Updater
+	tables.updater_init(&jump_tables, &fs)
+	err := tables.update(&jump_tables, &a, &f.store, &fs)
 	if !testing.expectf(t, err.kind == .None, "%s: %v", name, err) do return
 	rs: facts.Read_Set
 	facts.read_set_init(&rs)

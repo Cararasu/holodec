@@ -108,7 +108,7 @@ run :: proc() -> (exit_code: int) {
 	s := app.session // only until the server runs: a changed project replaces it
 	if s.device_note != "" do fmt.eprintln(s.device_note)
 	if s.state_note != "" do fmt.eprintln(s.state_note)
-	if s.analysis.outcome.kind != .None { // .Not_Converged, a warning
+	if s.analysis.outcome.kind != .None { // .Not_Converged or .Tables_Not_Converged, both warnings
 		functions.write_update_error(&text, s.analysis.outcome)
 		fmt.eprintln(strings.to_string(text))
 		strings.builder_reset(&text)

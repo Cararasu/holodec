@@ -880,10 +880,14 @@ recall_seed_invariant :: proc(t: ^testing.T) {
 	testing.expect(t, !recall_facts_without_symbols(&named, 1))
 }
 
-// The functions that may have other bytes than their symbol, all in switch_dense: their cases
-// lie behind an unresolved jump table.
+// The function that may have other bytes than its symbol: `dense` in switch_dense. Its symbol has the jump table in it,
+// which is no code, and `dense` contains __tablejump2__. On the attiny85 the table is code, but at -O0 the cases are reached by
+// `push; push; ret`, which nobody follows.
 @(private = "file")
-recall_jump_table_functions := [?]string{"dense"}
+recall_may_differ :: proc(build: Recall_Build, name: string) -> bool {
+	if build.program != "switch_dense" || name != "dense" do return false
+	return build.device != .Attiny85 || corpus_levels[build.level] == "O0"
+}
 
 // The phase 1 exit (decisions 2.3-2.7): discovery without the symbols, scored against
 // the truth of every corpus build in both configurations, the .hex check, and the
@@ -1000,9 +1004,8 @@ recall_eval_build :: proc(t: ^testing.T, sums: ^Recall_Sums, results: ^[dynamic]
 			if truth.functions[i].tier == .Function && truth.functions[i].direct do append(&wrong, Recall_Label{e.addr, e.name})
 		}
 		for w in wrong {
-			known := build.program == "switch_dense" && slice.contains(recall_jump_table_functions[:], w.name)
-			testing.expectf(t, known, "%s, %s configuration: %s at 0x%x does not have the bytes of its symbol, and only jump-table functions (%v) may differ; the recall report lists the bytes",
-				input.elf_path, name, w.name, w.addr, recall_jump_table_functions)
+			testing.expectf(t, recall_may_differ(build, w.name), "%s, %s configuration: %s at 0x%x does not have the bytes of its symbol; the recall report lists the bytes",
+				input.elf_path, name, w.name, w.addr)
 		}
 		if config == .Device do elf_fns, elf_starts, elf_failed = fns, starts, failed
 	}

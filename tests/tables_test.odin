@@ -1843,9 +1843,6 @@ tables_of_the_corpus :: proc(t: ^testing.T) {
 		a: functions.Analysis
 		functions.analysis_init(&a, &fs)
 		defer functions.analysis_destroy(&a)
-		// With its cases `dense` has no unknown exit any more, and then __tablejump2__ would be taken for a function
-		// that it tail-calls, at -O2 and -O3 on two devices. The jump would be in there, without the check.
-		a.no_guesses = true
 
 		first: tables.Result
 		defer tables.result_destroy(&first)
@@ -1899,6 +1896,104 @@ tables_of_the_corpus :: proc(t: ^testing.T) {
 	testing.expect_value(t, found, 14)
 	testing.expect(t, refused > 0)
 	testing.expect_value(t, avr.architecture().zero_at_entry[0], arch.Reg_Id(1))
+}
+
+// The same in a session, where the loop of tables.update makes the facts: the cases are part of `dense`, no way leads
+// to somewhere unknown, and the user can say otherwise.
+@(test)
+tables_of_the_corpus_in_a_session :: proc(t: ^testing.T) {
+	if !os.is_dir(CORPUS_OUT) {
+		log.infof("skipped: %s is absent; build it with corpus/build.sh (Linux or WSL)", CORPUS_OUT)
+		return
+	}
+	defer free_all(context.temp_allocator)
+	listing :: proc(s: ^session.Session) -> string {
+		sb := strings.builder_make(context.temp_allocator)
+		session.write_listing(&sb, s, false)
+		functions.write_functions(&sb, &s.analysis, &s.code, &s.fs, s.names)
+		return strings.to_string(sb)
+	}
+	is_unknown :: proc(s: ^session.Session) -> bool {
+		text := listing(s)
+		return strings.contains(text, "(indirect target unresolved)") && strings.contains(text, "may continue in unknown code")
+	}
+	builds := 0
+	for mcu, dev in corpus_device_names do for level in corpus_levels {
+		path := fmt.tprintf("%s/%s/switch_dense-%s", CORPUS_OUT, mcu, level)
+		data, readable := corpus_read(t, fmt.tprintf("%s.elf", path))
+		if !readable do continue
+		defer delete(data)
+		s, open_err := session.open({binary = transmute([]u8)data, device = mcu})
+		defer session.error_destroy(&open_err)
+		if !testing.expect(t, s != nil, open_err.text) do continue
+		defer session.close(s)
+		testing.expect_value(t, session.update(s), functions.Update_Error{})
+		jumps := make([dynamic]u64, context.temp_allocator)
+		for i in s.code.instrs do if i.text == "ijmp" || i.text == "eijmp" do append(&jumps, i.addr)
+		if dev == .Attiny85 && level == "O0" {
+			testing.expect(t, len(jumps) == 0 && s.tables.forms == 0, "there is a jump now")
+			continue
+		}
+		builds += 1
+		if !testing.expectf(t, len(jumps) == 1, "%s: jumps at %x", path, jumps) do continue
+		want, ok := listed_targets(t, fmt.tprintf("%s.lst", path), dev == .Attiny85)
+		if !ok do continue
+		key := facts.make_key(.Jump_Targets, facts.code(jumps[0]))
+		has_table :: proc(s: ^session.Session, key: facts.Key, want: []u64) -> bool {
+			f, found := facts.peek(&s.fs, key)
+			value, is_list := f.value.(facts.Targets)
+			return found && is_list && value.complete && slice.equal(value.addrs, want) && f.source == .Calling_Convention && strings.has_prefix(f.note, "jump table, assumes its index is limited to its length")
+		}
+		testing.expectf(t, has_table(s, key, want[:]), "%s: not the listed targets", path)
+
+		// All the cases and the jump are in `dense`, and in nothing else.
+		dense, any_name := u64(0), false
+		for addr, name in s.names do if name == "dense" do dense, any_name = addr, true
+		if !testing.expect(t, any_name) do continue
+		for addr in want {
+			owners := functions.owners(&s.analysis.fns, addr)
+			testing.expectf(t, len(owners) == 1 && s.analysis.fns.list[owners[0].fn].entry == dense, "%s: 0x%x is in %v", path, addr, owners)
+		}
+		owners := functions.owners(&s.analysis.fns, jumps[0])
+		testing.expectf(t, len(owners) == 1 && s.analysis.fns.list[owners[0].fn].entry == dense, "%s: the jump is in %v", path, owners)
+		for f in s.analysis.fns.list do testing.expectf(t, !f.unknown_exit, "%s: 0x%x has an unknown exit", path, f.entry)
+		known := listing(s)
+		testing.expect(t, !strings.contains(known, "unresolved"), path)
+		forms := strings.builder_make(context.temp_allocator)
+		ssa_err := session.write_ssa(&forms, s)
+		testing.expect_value(t, ssa_err.kind, session.Error_Kind.None)
+		testing.expect(t, !strings.contains(strings.to_string(forms), "unknown jump"), path)
+
+		// Off and on again.
+		f, _ := facts.peek(&s.fs, key)
+		testing.expect_value(t, session.set_fact_enabled(s, key, f.source, false), facts.Error.None)
+		testing.expect_value(t, session.update(s), functions.Update_Error{})
+		testing.expectf(t, is_unknown(s), "%s: not unknown without the fact", path)
+		testing.expect_value(t, session.set_fact_enabled(s, key, f.source, true), facts.Error.None)
+		testing.expect_value(t, session.update(s), functions.Update_Error{})
+		testing.expectf(t, listing(s) == known, "%s: another listing after that", path)
+
+		// A register that was assumed to be 0 is not.
+		for reg in s.fe.arch.zero_at_entry {
+			name := fmt.tprintf("%s = 0", s.fe.arch.registers[reg].name)
+			fact_key := facts.make_key(.Location_Value, facts.global(facts.register_loc(reg)))
+			testing.expect_value(t, session.set_fact(s, fact_key, facts.Const_Value{1}), facts.Error.None)
+			testing.expect_value(t, session.update(s), functions.Update_Error{})
+			testing.expectf(t, has_table(s, key, want[:]) != strings.contains(f.note, name), "%s: %s, and the user says 1", path, f.note)
+			testing.expect_value(t, session.remove_fact(s, fact_key), facts.Error.None)
+		}
+		testing.expect_value(t, session.update(s), functions.Update_Error{})
+		testing.expect(t, has_table(s, key, want[:]))
+		// No table is proven, so all of them stay without what is. Without conventions there is none.
+		session.set_source_enabled(s, .Proven, false)
+		testing.expect_value(t, session.update(s), functions.Update_Error{})
+		testing.expectf(t, !is_unknown(s) && has_table(s, key, want[:]), "%s: unknown with -no-proven", path)
+		session.set_source_enabled(s, .Proven, true)
+		session.set_source_enabled(s, .Calling_Convention, false)
+		testing.expect_value(t, session.update(s), functions.Update_Error{})
+		testing.expectf(t, is_unknown(s), "%s: not unknown without conventions", path)
+	}
+	testing.expect_value(t, builds, 14)
 }
 
 // Jumps that are no jump tables, in files of other origin: they must stay unknown.

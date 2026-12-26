@@ -18,6 +18,7 @@ import "../src/facts"
 import "../src/functions"
 import "../src/loader"
 import "../src/session"
+import "../src/tables"
 
 // Which kind of truth an address is (decision 2.1).
 Recall_Tier :: enum u8 {
@@ -277,9 +278,9 @@ Recall_Discover_Error :: enum u8 {
 	None,
 	Seed,          // the fact store refused a seed
 	Symbol_Seed,   // a fact is no allowed seed and not derived from them either: the settled decision is broken
-	Not_Converged, // functions.update found no stable result; what it falls back to is not what we measure
+	Not_Converged, // tables.update found no stable result; what it falls back to is not what we measure
 	Fact,          // the fact store refused a derived fact
-	No_Function,   // functions.update has no function for an entry of its discovery
+	No_Function,   // it has no function for an entry of its discovery
 }
 
 // Discovery and function analysis as the CLI runs them, without the symbols and without
@@ -287,9 +288,9 @@ Recall_Discover_Error :: enum u8 {
 // fixed here alone (risk R1). The seeds are the CLI's (session.add_seeds) without the symbols
 // (settled decision): the file's entry points, the reset vector when it gives none, the
 // vector table. It checks that no fact brings a symbol in (decision 2.3).
-// functions.update adds the entries it guesses from tail calls and drops code behind calls
-// that never return, so the entries, block starts and lift failures are those of its last
-// discovery. Returns the functions with their byte ranges, the block starts and the
+// As in a session, tables.update adds the entries that are guessed from tail calls and the cases of
+// jump tables, and drops code behind calls that never return, so the entries, block starts and
+// lift failures are those of its last discovery. Returns the functions with their byte ranges, the block starts and the
 // reachable addresses that could not be lifted, each sorted, in `allocator`
 // (recall_found_destroy frees the functions). An entry that failed to lift is still in
 // `found`, as discovery lists it; recall_score leaves it out.
@@ -310,13 +311,15 @@ recall_discover :: proc(bin: ^loader.Binary, cfg: avr.Config, allocator := conte
 	a: functions.Analysis
 	functions.analysis_init(&a, &fs)
 	defer functions.analysis_destroy(&a)
-	switch functions.update(&a, &store, &fs).kind {
+	jump_tables: tables.Updater
+	tables.updater_init(&jump_tables, &fs)
+	switch tables.update(&jump_tables, &a, &store, &fs).kind {
 	case .None:
-	case .Not_Converged: return nil, nil, nil, .Not_Converged
-	case .Fact:          return nil, nil, nil, .Fact
+	case .Not_Converged, .Tables_Not_Converged: return nil, nil, nil, .Not_Converged
+	case .Fact: return nil, nil, nil, .Fact
 	}
 	// Again, now with the derived facts.
-	if !recall_facts_without_symbols(&fs, seeds, a.producer, a.guesser) do return nil, nil, nil, .Symbol_Seed
+	if !recall_facts_without_symbols(&fs, seeds, a.producer, a.guesser, jump_tables.producer) do return nil, nil, nil, .Symbol_Seed
 
 	d := &a.discovery
 	for f in d.functions do if f.addr not_in a.fns.index do return nil, nil, nil, .No_Function

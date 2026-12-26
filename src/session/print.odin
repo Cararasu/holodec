@@ -9,6 +9,7 @@ import "../facts"
 import "../functions"
 import "../ir"
 import "../loader"
+import "../tables"
 
 // The texts the command line shows, written to the end of the caller's builder, which also decides
 // where that memory comes from. They only read the session. Everything is sorted, so the text is
@@ -33,6 +34,7 @@ write_listing :: proc(sb: ^strings.Builder, s: ^Session, show_ir := false) {
 	write_device_line(sb, s) // scripts expect it on line 2
 	functions.write_summary(sb, &s.analysis, &s.fs)
 	strings.write_byte(sb, '\n')
+	if s.tables.too_much_shared do fmt.sbprintfln(sb, "; %s", tables.SHARED_WARNING)
 	for addr in d.failed {
 		fmt.sbprintfln(sb, "; could not lift 0x%04x: %s", addr, blocks.instr(&s.code, s.code.by_addr[addr]).text)
 	}
