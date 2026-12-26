@@ -243,28 +243,32 @@ rejected (test).
 - [x] First: a simpler IR per instruction. `add` and `sub` take an optional carry-in, `carry t, n` and
       `overflow t` give the flags of the operation that made `t`, and results go straight into
       registers. `cpi` went from 23 operations to 7, the whole corpus to less than half.
-- [ ] SSA data structure: per function, an arena (`virtual.Arena`) so rebuilding means
+- [x] SSA data structure: per function, an arena (`virtual.Arena`) so rebuilding means
       `free_all`. Blocks with phis listed separately and terminators on the block, as the
       `main2` sketch already had.
-- [ ] Construction with Braun et al. 2013 ("Simple and Efficient Construction of SSA Form")
+- [x] Construction with Braun et al. 2013 ("Simple and Efficient Construction of SSA Form")
       straight from the flat IR, including removal of trivial phis.
-- [ ] Variables: each root register and flag. Sub-registers (needed for x86 later) as reads
+- [x] Variables: each root register and flag. Sub-registers (needed for x86 later) as reads
       and writes of root pieces; design it now even if AVR doesn't need it.
-- [ ] Memory: start with one SSA memory value per space; prepare the region split (phase 5).
-- [ ] Call sites with a conservative contract: every register and memory space in and out.
-- [ ] **SSA interpreter.** Run the Fibonacci tests (and later the whole corpus) through SSA.
+- [x] Memory: start with one SSA memory value per space; prepare the region split (phase 5).
+- [x] Call sites with a conservative contract: every register and memory space in and out.
+- [x] **SSA interpreter.** Run the Fibonacci tests (and later the whole corpus) through SSA.
       Calls are executed by interpreting the callee's SSA (or by falling back to flat IR).
-- [ ] SSA validator: dominance of definitions, phi argument count equals predecessor count,
+- [x] SSA validator: dominance of definitions, phi argument count equals predecessor count,
       widths.
-- [ ] **Places:** a table from every register write (instruction, register), function entry and
+- [x] **Places:** a table from every register write (instruction, register), function entry and
       call result to its SSA value, also for copies and constants, and for every value the
       instructions it comes from. Passes change values only through one `replace` that carries
       this along; the validator checks that no place is lost.
-- [ ] `-ssa` in the CLI. The website shows SSA only once it is simplified (phase 5).
+- [x] `-ssa` in the CLI. The website shows SSA only once it is simplified (phase 5).
 - [ ] Jump tables: recognised on SSA, they give `Jump_Targets` facts, which flow back into L2.
 
 **Exit:** every corpus test program gives identical results when executed from SSA as from
 flat IR.
+(Met: `ssa_calls_agree_<device>` in `tests/ssa_call_test.odin`, 7200 calls per device and each of
+the 80 programs per device from reset until `main` returns. With simavr,
+`oracle_corpus_functions_agree` compares the same calls with it, too. Only the cases of `dense` in
+switch_dense, and what only they call, run from the flat IR, as its jump table is not read yet.)
 
 ---
 
@@ -417,7 +421,7 @@ Start only after phase 6 works for AVR.
 
 ## Order of the next concrete steps
 
-Steps 1 to 6 are done. Next is phase 3.
+Steps 1 to 6 are done, and phase 3 except for the jump tables.
 
 1. Phase 0 completely (commit, legacy move, CI).
 2. 1.1 toolchain and a first corpus of ~10 programs.
@@ -473,7 +477,7 @@ Steps 1 to 6 are done. Next is phase 3.
   becomes a function. None in the corpus.
 - **Jump tables:** the code behind an unresolved jump table is missing from its function:
   `dense` in switch_dense lacks its cases in all 15 builds (3856 bytes, table included). Reading
-  the jump table (phase 9) would add the cases. In 10 of the builds `dense` jumps to
+  the jump table (phase 3) would add the cases. In 10 of the builds `dense` jumps to
   `__tablejump2__`, which is part of it now, as a function with an unknown exit makes no guess.
   With the targets known (tried with a complete `Jump_Targets` fact) that holds only at
   -O0/-O1/-Os. At -O2/-O3 every case returns on its own and the default code lies before the
