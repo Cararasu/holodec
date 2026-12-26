@@ -21,4 +21,5 @@ STATIC_FILES := [?]Static_File{
 	{"/icon.png",   "image/png",                      #load("static/icon.png")},
 	{"/moves.js",   "text/javascript; charset=utf-8", #load("static/moves.js")},
 	{"/place.js",   "text/javascript; charset=utf-8", #load("static/place.js")},
+	{"/ssa.js",     "text/javascript; charset=utf-8", #load("static/ssa.js")},
 }

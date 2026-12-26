@@ -4,6 +4,7 @@ package tests
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -12,6 +13,7 @@ import "../src/export"
 import "../src/facts"
 import "../src/functions"
 import "../src/session"
+import "../src/ssa"
 import "../src/web"
 
 @(private = "file")
@@ -453,6 +455,21 @@ web_shows_what_the_cli_shows :: proc(t: ^testing.T) {
 		testing.expect_value(t, n, c.own_count)
 		sccs := json_field(json_field(program, "call_graph"), "sccs")
 		expect_same_shown(t, json_function_lines(own, sccs), cli_function_lines(strings.to_string(lines)), fmt.tprintf("%s: functions", c.name))
+
+		// And its SSA form, short and complete.
+		for detail in ssa.Detail {
+			want := cli_ssa_texts(t, s, detail)
+			if !testing.expect_value(t, len(want), c.functions) do break
+			for f, i in own {
+				scratch: virtual.Arena
+				defer virtual.arena_destroy(&scratch)
+				context.temp_allocator = virtual.arena_allocator(&scratch)
+				context.allocator = context.temp_allocator
+				entry := json_text(f, "entry")
+				form := json_field(get(t, &a, fmt.tprintf("/api/ssa?entry=%s%s", entry, detail == .Complete ? "&detail=complete" : "")), "ssa")
+				testing.expectf(t, json_text(form, "entry") == entry && json_ssa_text(form) == want[i], "%s: the SSA form of %s differs, %v", c.name, entry, detail)
+			}
+		}
 	}
 }
 

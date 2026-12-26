@@ -38,7 +38,6 @@ ssa_json :: proc(t: ^testing.T, s: ^session.Session, entry: u64, detail: ssa.Det
 }
 
 // What -ssa prints for each function, without the line of the function. By entry, as the list of functions.
-@(private = "file")
 cli_ssa_texts :: proc(t: ^testing.T, s: ^session.Session, detail: ssa.Detail, loc := #caller_location) -> []string {
 	sb := strings.builder_make(context.temp_allocator)
 	err := session.write_ssa(&sb, s, detail)

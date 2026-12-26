@@ -35,16 +35,22 @@ export function drawListing(blocks) {
 	));
 }
 
-// One instruction, for every view: app.js selects rows and moves between them by their data-addr. The
-// address is the button. The text is beside it, as text in a button cannot be marked and copied.
 export function instructionRow(instr, block, i) {
-	const text = el("span", "", i === block.run.length - 1 ? withName(instr.text, block) : instr.text);
-	const button = el("button", "", short(instr.addr));
+	return codeRow(instr.addr, i === block.run.length - 1 ? withName(instr.text, block) : instr.text,
+		instr.ir && el("div", "ir", instr.ir.map(line => el("div", "", line))));
+}
+
+// One line, for every view: app.js selects rows and moves between them, and knows their instruction by data-addr.
+// `addr` is null for a line of an SSA form without one. The address is the button. The text is beside it, as text in a
+// button cannot be marked and copied.
+export function codeRow(addr, content, ...more) {
+	const text = el("span", "", content);
+	const button = el("button", "", addr && short(addr));
 	button.type = "button";
 	button.tabIndex = -1;
-	button.setAttribute("aria-label", `${short(instr.addr)} ${text.textContent.slice(0, 200)}`);
-	const row = el("div", "ins", button, text, instr.ir && el("div", "ir", instr.ir.map(line => el("div", "", line))));
-	row.dataset.addr = instr.addr;
+	button.setAttribute("aria-label", `${addr ? short(addr) : ""} ${text.textContent.slice(0, 200)}`.trim());
+	const row = el("div", "ins", button, text, more);
+	if (addr) row.dataset.addr = addr;
 	return row;
 }
 

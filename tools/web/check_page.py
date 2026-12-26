@@ -5,8 +5,9 @@ that fails. Without a browser it checks nothing, which is an error in CI. Run it
 are in a new folder for temporary files, which it removes.
 
 It reads elements and their attributes, not what they look like: it sees that something has the attribute "hidden", but
-not that a style sheet hides it.
+not that a style sheet hides it. The view of the SSA form is also used, with clicks and keys, see use_views and the others.
 """
+import contextlib
 import html.parser
 import json
 import os
@@ -20,10 +21,10 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import devtools
 from smoke import LIMIT, check, fetch, read_address
 
-BROWSER_LIMIT = 60  # seconds for one page; the first start on a new computer is slow
-AT_ONCE = 4         # browsers
+AT_ONCE = 4  # pages in one browser
 POSIX = os.name == "posix"
 
 # The third one is the address of the function before it, the fifth one what the page calls the third, the sixth what it
@@ -33,6 +34,7 @@ HOSTILE_NAMES = ('</a></b><script>document.title="ran"</script>', "<img src=x on
 
 
 # --- the browser ---
+
 
 def find_browser():
     for name in ("google-chrome", "google-chrome-stable", "chrome", "microsoft-edge", "msedge", "chromium", "chromium-browser"):
@@ -60,31 +62,45 @@ def end_tree(process):
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, timeout=LIMIT)
 
 
-def browse(browser, folder, url):
-    """The page as a tree, after 5 seconds of its own clock. That clock stands still while the page waits for the
-    server and jumps from one timer to the next, so a slow computer changes nothing and it takes about a second."""
-    args = [
+@contextlib.contextmanager
+def running_browser(browser, folder):
+    """The port of a browser, for devtools.Tab. It is ended afterwards."""
+    profile = tempfile.mkdtemp(prefix="profile_", dir=folder)
+    command = [
         browser, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-sync",
         "--disable-background-networking", "--disable-component-update",
-        "--do-not-de-elevate",  # an administrator's browser would start itself again, and its output would be lost
-        "--user-data-dir=" + tempfile.mkdtemp(prefix="profile_", dir=folder),
-        "--virtual-time-budget=5000", "--dump-dom", url,
+        "--do-not-de-elevate",  # an administrator's browser would start itself again, and could not be ended
+        "--user-data-dir=" + profile, "--remote-debugging-port=0", "about:blank",
     ]
     env = {**os.environ, "TEMP": folder, "TMP": folder, "TMPDIR": folder}  # it leaves files there, too
-    process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=POSIX)
+    with tempfile.TemporaryFile(dir=folder) as log:
+        process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=POSIX)
+        try:
+            yield devtools.port_of(profile)
+        except (devtools.Failed, OSError) as error:
+            log.seek(0)
+            check(False, "%s; exit code of the browser %s, its output: %s" % (error, process.poll(), log.read().decode("utf-8", "replace")[-2000:]))
+        finally:
+            end_tree(process)
+            process.wait(LIMIT)
+
+
+def browse(port, url):
+    """The page as a tree, after 5 seconds of its own clock, so a slow computer changes nothing. It has a tab of its own."""
+    tab = None
     try:
-        out, error = process.communicate(timeout=BROWSER_LIMIT)
-    except subprocess.TimeoutExpired:
-        check(False, "%s: the browser has not ended after %d seconds" % (url, BROWSER_LIMIT))
+        tab = devtools.Tab(port, new=True)
+        text = tab.load(url, 5000)
+    except (devtools.Failed, OSError) as error:
+        raise devtools.Failed("%s: %s" % (url, error)) from error
     finally:
-        end_tree(process)
-    text = out.decode("utf-8", "replace")
-    check(text.rstrip().endswith("</html>"), "%s: no page from the browser, exit code %s, on stderr: %s"
-        % (url, process.returncode, error.decode("utf-8", "replace")[-2000:]))
+        if tab:
+            tab.close()
     return Tree(text, url).root
 
 
 # --- the page ---
+
 
 class Node:
     def __init__(self, tag, attrs=()):
@@ -149,6 +165,7 @@ class Tree(html.parser.HTMLParser):
 
 # --- the checks ---
 
+
 def is_number(name):
     """One could take it for an address or for what the page calls another function, so the page never puts it in the
     place of an address, and says where the function is."""
@@ -162,7 +179,7 @@ class Site:
         done = subprocess.run([holodec, binary, "-json=-"], capture_output=True, timeout=LIMIT)
         check(done.returncode == 0, "holodec %s: %r" % (binary, done.stderr))
         export = json.loads(done.stdout)
-        self.name = os.path.basename(binary)
+        self.name, self.binary = os.path.basename(binary), binary
         self.functions = export["functions"]
         self.listing = export["listing"]["blocks"]
         self.names = {f["entry"]: f["name"] for f in self.functions if f["name"]}
@@ -219,7 +236,7 @@ def check_equal(where, what, got, want):
 
 
 def check_page(site, page, where, blocks, view=""):
-    """What every page has to show, and these blocks. `view`: what the links to functions have after the entry."""
+    """What every page has to show, and these blocks if there is a list. `view`: what the links to functions have after the entry."""
     message = page.by_id("message", where).text()
     check(message == "", "%s: the page says %r" % (where, message))
     check(len(page.tagged("script")) == 1 and not page.tagged("img"), where + ": text has become markup")
@@ -230,6 +247,8 @@ def check_page(site, page, where, blocks, view=""):
     shown = [(item.attrs["data-entry"], "".join(b.text() for b in item.tagged("b")), item.attrs.get("href")) for item in items]
     check_equal(where, "function", shown, [(f["entry"], site.label(f), "#f=" + f["entry"] + view) for f in site.functions])
 
+    if blocks is None:
+        return
     shown = [shown_rows(section, where) for section in page.by_id("code", where).classed("block")]
     for i, (got, block) in enumerate(zip(shown, blocks)):
         check_equal("%s, block %d (%s)" % (where, i, block["start"]), "instruction", got, site.rows(block))
@@ -282,6 +301,488 @@ def check_graph(open_page, site, function, moved=None):
     check(("disabled" in reset.attrs) == (not moved), where + ": \"Reset layout\" is wrong")
 
 
+def ssa_form(site, function, complete=False):
+    status, text = fetch(site.port, "/api/ssa?entry=" + function["entry"] + ("&detail=complete" if complete else ""))
+    check(status == 200, "/api/ssa: status %d" % status)
+    return json.loads(text)["ssa"]
+
+
+def ssa_place(function, complete=False, at=None):
+    return "#f=" + function["entry"] + ("&i=" + at if at else "") + ("&all=1" if complete else "") + "&view=ssa"
+
+
+def check_ssa(open_page, site, function, complete=False):
+    """The SSA form: every line, and in it every name of a value and every link to another block."""
+    place = ssa_place(function, complete)
+    where = "%s %s" % (site.name, place)
+    form = ssa_form(site, function, complete)
+    page = open_page(site.url + place)
+    check_page(site, page, where, None, "&all=1&view=ssa" if complete else "&view=ssa")
+    code = page.by_id("code", where)
+    check(page.by_id("all", where).attrs.get("aria-pressed") == str(complete).lower(), where + ": the switch for the complete text is wrong")
+    ir = page.all(lambda node: node.attrs.get("id") == "ir")[0]
+    check("hidden" in ir.parent.attrs, where + ": the switch for the IR is shown")
+
+    sections = code.classed("block")
+    check(len(sections) == len(form["blocks"]), "%s: %d blocks, not %d" % (where, len(sections), len(form["blocks"])))
+    named = 0
+    for block, section in zip(form["blocks"], sections):
+        here = "%s, b%d" % (where, block["number"])
+        lines = [(None, section.tagged("h3")[0])]
+        for row in section.classed("ins"):
+            button, text = [child for child in row.children if isinstance(child, Node)]
+            addr = row.attrs.get("data-addr")
+            check(button.text() == (addr or "")[2:], "%s: the address in the row of %s is %r" % (here, addr, button.text()))
+            lines.append((addr, text))
+        check_equal(here, "line", [(addr, text.text()) for addr, text in lines],
+            [(line["addr"], "".join(piece if isinstance(piece, str) else piece["text"] for piece in line["pieces"])) for line in block["lines"]])
+        for at, ((_, text), line) in enumerate(zip(lines, block["lines"])):
+            values = [(value.text(), int(value.attrs["data-value"]), "defined" in value.attrs["class"].split()) for value in text.classed("value")]
+            want = []
+            for piece in line["pieces"]:
+                if "value" in piece and not isinstance(piece, str):
+                    first = piece["value"] not in [value for _, value, _ in want]
+                    want.append((piece["text"], piece["value"], first and form["values"][piece["value"]]["defined"] == {"block": block["number"], "line": at}))
+            check_equal(here + ", line %d" % at, "value", values, want)
+            named += len(values)
+            links = [(a.text(), a.attrs.get("data-goal")) for a in text.tagged("a")]
+            check_equal(here + ", line %d" % at, "link", links, [(piece["text"], "%d 1" % piece["block"])
+                for piece in line["pieces"][at == 0:] if not isinstance(piece, str) and "block" in piece])  # the head starts with its own name
+    # `uses` leaves out the definition.
+    check(named == sum(value["uses"] + (value["defined"] is not None) for value in form["values"]), "%s: %d names of values" % (where, named))
+
+
+def expected_rows(function, form, instructions):
+    """For every instruction of the function the block and the line that is selected for it in the SSA form: its own first
+    one, or that of the nearest instruction before it in its block that has one, or the first of the block."""
+    code = {block["addr"]: block for block in form["blocks"] if block["kind"] == "Code"}
+    rows = {}
+    for block in function["blocks"]:
+        ssa = code[block["start"]]
+        row = (ssa["number"], 1)
+        at = int(block["start"], 16)
+        for _ in range(block["instructions"]):
+            addr = "0x%04x" % at
+            row = next(((ssa["number"], i) for i, line in enumerate(ssa["lines"]) if line["addr"] == addr), row)
+            rows[addr] = row
+            at += instructions[addr]["size"]
+    return rows
+
+
+# In the page: the block and the line of a row, and what is marked.
+IN_PAGE = """
+window.at = row => row && [Number(row.closest('.block').dataset.number), [...row.parentElement.querySelectorAll('.ins')].indexOf(row) + 1];
+window.chosen = () => at(document.querySelector('.ins[aria-current]'));
+window.focused = () => at(document.activeElement.closest('.ins'));
+window.rowAt = (block, line) => document.querySelectorAll('.ssa .block')[block].querySelectorAll('.ins')[line - 1];
+window.also = () => [...document.querySelectorAll('.ins.also')].map(at);
+window.marked = () => [...document.querySelectorAll('.value[aria-pressed=true]')].map(value => Number(value.dataset.value));
+window.beside = () => document.querySelector('#selected').textContent;
+window.addrChosen = () => document.querySelector('.ins[aria-current]').dataset.addr;
+// The first answer to a path that starts like this one is held back until letGo().
+window.holdBack = start => {
+	const ask = window.fetch;
+	window.held = 0;
+	const free = new Promise(done => window.letGo = done);
+	window.fetch = async (path, ...rest) => {
+		const answer = await ask(path, ...rest);
+		if (path.startsWith(start) && held++ === 0) await free;
+		return answer;
+	};
+	return 0;
+};
+// The links on the page that do not keep these switches.
+window.linksWithout = (...wanted) => [...document.querySelectorAll('a[href^="#"]')].map(a => a.getAttribute('href'))
+	.filter(href => ['ir', 'all'].some(name => new URLSearchParams(href.slice(1)).has(name) !== wanted.includes(name)));
+window.pressed = () => ['ir', 'all'].filter(name => document.querySelector('#' + name).ariaPressed === 'true');
+"""
+
+
+class User:
+    """Uses the page of one site."""
+
+    def __init__(self, tab, site):
+        self.tab, self.site, self.where = tab, site, site.name
+
+    def open(self, place):
+        self.where = "%s %s" % (self.site.name, place)
+        self.tab.open(self.site.url + place)
+        self.tab.run(IN_PAGE)
+        self.settled()
+
+    def settled(self):
+        """The view that the address says is there. The whole program has only one."""
+        self.tab.wait("(() => { const view = new URLSearchParams(location.hash.slice(1)).get('view') ?? 'listing';"
+            "return document.querySelector('#code').childElementCount > 0 && (location.hash.startsWith('#l') || document.querySelector('#view-' + view).ariaPressed === 'true'); })()")
+
+    def expect(self, script, want, what):
+        got = self.tab.run(script)
+        check(got == want, "%s: %s: %s is %r, not %r" % (self.where, what, script, got, want))
+
+    def view(self, name):
+        self.tab.click("document.querySelector('#view-%s')" % name)
+        self.settled()
+
+
+def largest_form(media):
+    """The largest function, its entry, its SSA form, the rows in that, and the address of an instruction with several."""
+    largest = max(media.functions, key=lambda f: sum(block["instructions"] for block in f["blocks"]))
+    form = ssa_form(media, largest)
+    several = next(line["addr"] for block in form["blocks"][2:] for line in block["lines"][1:]
+        if line["addr"] and sum(other["addr"] == line["addr"] for other in block["lines"]) > 2)
+    return largest, largest["entry"], form, expected_rows(largest, form, media.instructions), several
+
+
+def use_views(tab, media):
+    largest, entry, form, rows, several = largest_form(media)
+    blocks = form["blocks"]
+    user = User(tab, media)
+
+    # The selected instruction stays the same in all three views, also if no line comes from it.
+    own = {line["addr"] for block in blocks for line in block["lines"]}
+    without = next(addr for addr in rows if addr not in own and rows[addr] != (0, 1))
+    starts = {block["start"] for block in largest["blocks"]}
+    no_start = next(addr for addr in rows if addr not in own and addr in starts)
+    for addr in (several, without, no_start):
+        user.open("#f=%s&i=%s&ir=1" % (entry, addr))
+        user.view("ssa")
+        user.expect("chosen()", list(rows[addr]), "the row of " + addr)
+        block, line = rows[addr]
+        chosen = blocks[block]["lines"][line]["addr"]
+        user.expect("also()", [[b["number"], i] for b in blocks for i, l in enumerate(b["lines"]) if chosen and l["addr"] == chosen and (b["number"], i) != (block, line)], "the other rows of " + addr)
+        user.expect("beside().includes(%s)" % json.dumps(addr + " " + media.instructions[addr]["text"]), True, "the right side")
+        user.expect("beside().includes('No line comes from')", addr not in own, "the note")
+        user.expect("(r => r.top >= 0 && r.bottom <= innerHeight)(document.querySelector('.ins[aria-current]').getBoundingClientRect())", True, "in sight")
+        user.expect("location.hash", "#f=%s&i=%s&ir=1&view=ssa" % (entry, addr), "the address")
+        user.view("graph")
+        user.expect("document.querySelector('.ins[aria-current]').dataset.addr", addr, "the row in the graph")
+        user.view("ssa")
+        user.view("listing")
+        user.expect("document.querySelector('.ins[aria-current]').dataset.addr", addr, "the row in the listing")
+        user.expect("document.querySelectorAll('.ir').length > 0 && document.querySelector('#ir').ariaPressed", "true", "the switch for the IR")
+
+
+def use_marks(tab, media):
+    largest, entry, form, rows, _ = largest_form(media)
+    values, blocks = form["values"], form["blocks"]
+    user = User(tab, media)
+
+    # Marking by mouse: the definition and all uses, until the next click or Escape.
+    phi = next(i for i, value in enumerate(values) if value["kind"] == "Phi" and value["uses"] > 1)
+    made = next(i for i, value in enumerate(values) if value["kind"] == "Op" and value["uses"] > 2)
+    constant = next(i for i, value in enumerate(values) if value["kind"] == "Const" and value["uses"] > 1)
+    user.open(ssa_place(largest))
+    for value in (phi, made, constant):
+        info = values[value]
+        mine = "[...document.querySelectorAll('.value')].filter(value => value.dataset.value === '%d')" % value
+        tab.click(mine + ".at(-1)")
+        user.expect("marked()", [value] * (info["uses"] + (info["defined"] is not None)), "marked by a click")
+        user.expect("document.activeElement === %s.at(-1)" % mine, True, "the focus")
+        user.expect("document.querySelector('#selected code').textContent", info["name"], "the name on the right")
+        for text in ["%d bit" % info["bits"], "%d time" % info["uses"], *info["instructions"]]:
+            user.expect("beside().includes(%s)" % json.dumps(text), True, "the right side")
+        user.expect("[...document.querySelectorAll('#selected .long a')].map(a => a.getAttribute('href'))",
+            ["#f=%s&i=%s" % (entry, addr) for addr in info["instructions"]], "links to the instructions")
+        check("undefined" not in tab.run("beside()") and "null" not in tab.run("beside()"), user.where + ": the right side has " + tab.run("beside()"))
+        user.expect("/%s/.test(location.href)" % "value|mark", False, "the address")
+    tab.click(mine + ".at(-1)")
+    user.expect("marked()", [], "marked after a second click")
+    tab.click(mine + ".at(-1)")
+    tab.click("rowAt(0, 1).querySelector('button')")
+    user.expect("marked()", [], "marked after a click on a row")
+    user.expect("beside().includes('Marked')", False, "the right side")
+
+    # The link to the definition leads there, and the mark stays. Going back comes to where it was.
+    tab.click("[...document.querySelectorAll('.value')].filter(value => value.dataset.value === '%d').at(-1)" % phi)
+    before = tab.run("chosen()")
+    tab.run("new Promise(done => setTimeout(done, 300))")  # until the address is saved
+    tab.click("document.querySelector('#selected dd a')")
+    user.expect("chosen()", [values[phi]["defined"]["block"], values[phi]["defined"]["line"]], "along the link to a definition")
+    user.expect("marked().length", values[phi]["uses"] + 1, "marked")
+    user.expect("beside().includes('belongs to its block')", True, "the note about a phi")
+    tab.run("history.back()")
+    # Back at the instruction: its first line.
+    addr = blocks[before[0]]["lines"][before[1]]["addr"] or blocks[before[0]]["addr"]
+    tab.wait("String(chosen()) === '%d,%d'" % rows[addr])
+
+    # Without a mouse: down, right to a name, Enter, Escape.
+    user.open(ssa_place(largest))
+    tab.run("document.querySelector('.ins[aria-current] button').focus()")
+    all_rows = [(block["number"], i) for block in blocks for i in range(1, len(block["lines"]))]
+    for key, times, row in (("ArrowDown", 40, 40), ("ArrowUp", 3, 37), ("End", 1, -1), ("Home", 1, 0), ("ArrowDown", 1, 1)):
+        tab.press(key, times)
+        user.expect("[chosen(), focused()]", [list(all_rows[row])] * 2, "after %d times %s" % (times, key))
+    block, line = all_rows[1]
+    names = [piece for piece in blocks[block]["lines"][line]["pieces"] if not isinstance(piece, str)]
+    tab.press("ArrowRight", 2)
+    user.expect("document.activeElement.textContent", names[1]["text"], "the second name")
+    for key in ("Enter", " "):
+        tab.press(key)
+        user.expect("[...new Set(marked())]", [names[1]["value"]], "marked by a key")
+        tab.press("Escape")
+        user.expect("marked()", [], "marked after Escape")
+        user.expect("document.activeElement.textContent", names[1]["text"], "the focus after Escape")
+    tab.press("ArrowLeft", 2)
+    user.expect("document.activeElement.tagName", "BUTTON", "back at the address")
+    tab.press("ArrowLeft")
+    user.expect("focused()", [block, line], "further to the left")
+
+    # Escape on the right side, where the links go away with the mark.
+    for link in ("#selected dd a", "#selected .long a"):
+        user.open(ssa_place(largest))
+        tab.click("[...document.querySelectorAll('.value')].find(value => value.dataset.value === '%d')" % made)
+        tab.run("document.querySelector('%s').focus()" % link)
+        tab.press("Escape")
+        user.expect("marked()", [], "marked after Escape on the right side")
+        user.expect("[document.activeElement.tagName, String(focused())]", ["BUTTON", tab.run("String(chosen())")], "the focus after Escape in " + link)
+
+
+def use_switches(tab, media):
+    largest, entry, _, _, several = largest_form(media)
+    user = User(tab, media)
+
+    # Going back over a switch that means nothing in the view: the links and the switch follow, though nothing is drawn anew.
+    listed = "#f=%s&i=%s" % (entry, several)
+    for switch, start, other in (("ir", listed + "&view=ssa", "listing"), ("all", listed, "ssa"), ("all", listed + "&view=graph", "ssa")):
+        user.open(start)
+        view = tab.run("new URLSearchParams(location.hash.slice(1)).get('view') ?? 'listing'")
+        user.view(other)
+        tab.click("document.querySelector('#%s')" % switch)
+        tab.wait("document.querySelector('#%s').ariaPressed === 'true'" % switch)
+        user.view(view)
+        user.expect("[linksWithout('%s'), pressed()]" % switch, [[], [switch]], "with the switch " + switch)
+        tab.run("document.querySelector('#code').firstElementChild.id = 'same'")
+        tab.run("history.go(-2)")
+        tab.wait("location.hash === %s" % json.dumps(start))
+        tab.run("new Promise(done => setTimeout(done, 300))")
+        user.expect("[linksWithout(), pressed(), addrChosen()]", [[], [], several], "back before the switch " + switch)
+        user.expect("document.querySelector('#same') !== null", True, "not drawn anew")
+    # The same for the view, where there is no choice of one.
+    for start in ("#l=" + media.listing[0]["start"], "#f=0xfff1"):
+        user.where = "%s %s" % (media.name, start)
+        tab.open(media.url + start + "&view=ssa")
+        tab.wait("document.querySelector('#functions a[data-entry]') && document.querySelector('#code').childElementCount > 0")
+        tab.run("location.hash = %s" % json.dumps(start + "&view=graph"))
+        tab.run("new Promise(done => setTimeout(done, 300))")
+        user.expect("document.querySelector('#functions a[data-entry]').hash.endsWith('&view=graph')", True, "links to functions")
+
+    # Back at what is still shown: the selected line stays, though it is not the first one of its instruction. A link to the
+    # same address leads to the first one.
+    other = next(f["entry"] for f in media.functions if f["entry"] != entry)
+    user.open(ssa_place(largest, at=several))
+    first = tab.run("chosen()")
+    tab.click("document.querySelector('.ins.also button')")
+    chosen = tab.run("chosen()")
+    check(chosen != first, user.where + ": no other line of the instruction was selected")
+    tab.run("holdBack('/api/function?entry=%s')" % other)
+    tab.click("document.querySelector('#functions a[data-entry=\"%s\"]')" % other)
+    tab.wait("held > 0")
+    tab.run("history.back()")
+    tab.wait("location.hash === %s" % json.dumps(ssa_place(largest, at=several)))
+    for when in ("before", "after"):
+        tab.run("new Promise(done => setTimeout(done, 300))")
+        user.expect("[chosen(), location.hash]", [chosen, ssa_place(largest, at=several)], "back %s the answer for another function" % when)
+        tab.run("letGo()")
+    tab.run("(() => { const a = document.createElement('a'); a.href = location.hash; document.querySelector('#about').append(a); a.click(); })()")
+    user.expect("chosen()", first, "along a link to the same address")
+
+    # The same by a switch or a view, where the address has the instruction that was picked meanwhile. A link to it leads to
+    # its first line, here too. With the IR the listing is not there already.
+    start, there = "#f=%s&ir=1&view=ssa" % entry, "#f=%s&i=%s&ir=1&view=ssa" % (entry, several)
+    link = "(() => { const a = document.createElement('a'); a.href = '%s'; document.querySelector('#about').append(a); a.click(); })()" % there
+    complete, listing, form_view = ("document.querySelector('#%s')" % name for name in ("all", "view-listing", "view-ssa"))
+    for held, leave, back, want in (
+        ("/api/ssa", complete, lambda: tab.click(complete), chosen),
+        ("/api/function", listing, lambda: tab.click(form_view), chosen),
+        ("/api/ssa", complete, lambda: tab.run(link), first)):
+        user.open(start)
+        tab.run("holdBack('%s')" % held)
+        tab.click(leave)
+        tab.wait("held > 0")
+        tab.click("rowAt(%d, %d).querySelector('button')" % tuple(first))
+        tab.click("rowAt(%d, %d).querySelector('button')" % tuple(chosen))
+        tab.run("new Promise(done => setTimeout(done, 300))")  # until the address is saved
+        user.expect("[chosen(), new URLSearchParams(location.hash.slice(1)).get('i')]", [chosen, several], "picked while something is on its way")
+        back()
+        tab.wait("location.hash === '%s'" % there)
+        for when in ("before", "after"):
+            tab.run("new Promise(done => setTimeout(done, 300))")
+            user.expect("[chosen(), location.hash]", [want, there], "back %s the answer for %s" % (when, held))
+            tab.run("letGo()")
+
+    # A row that is picked after a link in the same view, before the page hears of the new address. Going back leads to
+    # where the link was.
+    for view, row in (("", "document.querySelector('.ins[data-addr=\"%s\"]')" % several), ("&view=ssa", "rowAt(%d, %d)" % tuple(chosen))):
+        user.open("#f=%s&i=%s%s" % (entry, entry, view))
+        tab.run("(() => { location.hash = '#f=%s&i=%s%s'; %s.querySelector('button').click(); })()" % (entry, largest["blocks"][-1]["start"], view, row))
+        tab.run("new Promise(done => setTimeout(done, 300))")
+        user.expect("[addrChosen(), location.hash]", [several, "#f=%s&i=%s%s" % (entry, several, view)], "a row at once after a link")
+        if view:
+            user.expect("chosen()", chosen, "the line at once after a link")
+        user.expect("(r => r.top >= 0 && r.bottom <= innerHeight)(document.querySelector('.ins[aria-current]').getBoundingClientRect())", True, "in sight")
+        tab.run("history.back()")
+        tab.wait("addrChosen() === '%s'" % entry)
+        user.expect("location.hash", "#f=%s&i=%s%s" % (entry, entry, view), "back before the link")
+
+    # The complete text: the same instruction at the same place, and no mark of the short text.
+    user.open(ssa_place(largest, at=several))
+    top = "Math.round(document.querySelector('.ins[aria-current]').getBoundingClientRect().top)"
+    was = tab.run(top)
+    tab.click("document.querySelector('.ins[aria-current] .value')")
+    tab.click("document.querySelector('#all')")
+    tab.wait("document.querySelector('#all').ariaPressed === 'true'")
+    complete = ssa_form(media, largest, True)
+    user.expect("chosen()", list(expected_rows(largest, complete, media.instructions)[several]), "the row in the complete text")
+    check(abs(tab.run(top) - was) <= 1, user.where + ": the row has moved to %r from %r" % (tab.run(top), was))
+    user.expect("location.hash", ssa_place(largest, True, several), "the address")
+    user.expect("[marked().length, document.querySelectorAll('.ssa .ins').length]", [0, sum(len(b["lines"]) - 1 for b in complete["blocks"])], "the complete text")
+    user.view("listing")
+    user.expect("document.querySelector('#all').parentElement.hidden", True, "the switch outside of the view")
+    user.expect("location.hash", ssa_place(largest, True, several).replace("&view=ssa", ""), "the address")
+
+    # A view that comes late is not drawn over the one that is wanted by then.
+    user.open("#f=" + entry)
+    tab.run("window.late = window.asked = 0; window.ask = fetch; window.fetch = async (path, ...rest) => { asked += path.startsWith('/api/ssa'); const answer = await ask(path, ...rest);"
+        "if (path.startsWith('/api/ssa')) { await new Promise(done => setTimeout(done, 300)); late++; } return answer; }; 0")
+    tab.click("document.querySelector('#view-ssa')")
+    tab.wait("asked === 1")
+    tab.click("document.querySelector('#view-listing')")
+    tab.wait("late === 1")
+    tab.run("new Promise(done => setTimeout(done, 50))")
+    user.expect("[document.querySelectorAll('.ssa').length, document.querySelector('#view-listing').ariaPressed, location.hash]", [0, "true", "#f=" + entry], "after a late answer")
+
+    # A function without an SSA form says why, and the instruction is still selected afterwards.
+    user.open("#f=%s&i=%s" % (entry, several))
+    tab.run("window.ask = fetch; window.fetch = async (path, ...rest) => { const answer = await ask(path, ...rest); if (!path.startsWith('/api/ssa')) return answer;"
+        "const body = await answer.json(); body.ssa = {entry: body.ssa.entry, error: 'the <b>reason</b>', blocks: null, values: null}; return new Response(JSON.stringify(body)); }; 0")
+    user.view("ssa")
+    user.expect("[document.querySelector('#code').innerText.includes('the <b>reason</b>'), document.querySelectorAll('.ins').length]", [True, 0], "without a form")
+    user.expect("document.querySelector('#about').childElementCount > 0", True, "the right side")
+    user.view("listing")
+    user.expect("document.querySelector('.ins[aria-current]').dataset.addr", several, "the row in the listing")
+
+
+def use_exits(tab, leaving):
+    # Several blocks can start with the same instruction. The links know which.
+    user = User(tab, leaving)
+    blocks = ssa_form(leaving, leaving.functions[0])["blocks"]
+    leaves = next(block for block in blocks if block["kind"] == "Exit")
+    check(blocks[0]["addr"] == leaves["addr"] == "0x0000", "the exit does not have the address of the branch")
+    user.open(ssa_place(leaving.functions[0]))
+    user.expect("chosen()", [0, 1], "the entry")
+    tab.click("[...document.querySelectorAll('.ssa .ins a')].find(a => a.textContent === 'b%d')" % leaves["number"])
+    user.expect("[chosen(), focused()]", [[leaves["number"], 1]] * 2, "along a link to an exit")
+    tab.run("history.back()")
+    user.expect("[location.hash, chosen(), focused()]", [ssa_place(leaving.functions[0]), [0, 1], [0, 1]], "back from an exit")
+
+    unread = next(function for function in leaving.functions if not function["blocks"])
+    user.open(ssa_place(unread))
+    user.expect("[chosen(), document.querySelector('#message').textContent, document.querySelector('#title').textContent]", [[0, 1], "", leaving.label(unread)], "a function that cannot be read")
+    tab.press("Escape")
+    tab.click("document.querySelector('.ssa .ins button')")
+    user.expect("beside()", "", "the right side")
+
+
+def save_project(holodec, file, *flags):
+    done = subprocess.run([holodec, file, *flags, "-save"], capture_output=True, timeout=LIMIT)
+    check(done.returncode == 0, "holodec -save: %r" % done.stderr)
+
+
+# The last row with an instruction.
+LAST_ROW = "[...document.querySelectorAll('.ins')].filter(row => row.dataset.addr).at(-1).querySelector('button')"
+
+
+def select_while_waiting(user, place, held, begin, choose, what):
+    """What is selected while something is on its way stays selected, and the address has it."""
+    tab = user.tab
+    user.open(place)
+    tab.run("document.querySelector('#code').firstElementChild.id = 'old'; holdBack('%s')" % held)
+    begin()
+    tab.wait("held > 0")
+    before = tab.run("addrChosen()")
+    tab.click(choose)
+    chosen = tab.run("addrChosen()")
+    check(chosen != before, "%s: %s: nothing else was selected" % (user.where, what))
+    tab.run("new Promise(done => setTimeout(done, 300))")  # until the address is saved
+    user.expect("document.querySelector('#old') !== null", True, what + ", not drawn yet")
+    tab.run("letGo()")
+    tab.wait("!document.querySelector('#old')")
+    tab.run("new Promise(done => setTimeout(done, 300))")
+    user.expect("[addrChosen(), new URLSearchParams(location.hash.slice(1)).get(location.hash.startsWith('#f') ? 'i' : 'l')]", [chosen] * 2, what)
+
+
+def use_changing_project(tab, project, holodec):
+    save = lambda *flags: save_project(holodec, project.binary, *flags)
+
+    # A new state of the project: the text stays where it is, and a function that is gone says so.
+    user = User(tab, project)
+    function = project.function("fibonacci")
+    addr = function["blocks"][1]["start"]
+    user.open(ssa_place(function, True, addr))
+    tab.click("document.querySelector('.ins[aria-current] .value')")
+    addr = tab.run("document.querySelector('.ins[aria-current]').dataset.addr")
+    tab.run("document.querySelector('.ssa').id = 'old'")
+
+    save("-returns=" + function["entry"])
+    tab.wait("document.querySelector('.ssa') && !document.querySelector('#old')")
+    user.expect("[location.hash, marked().length, document.querySelector('.ins[aria-current]').dataset.addr]", [ssa_place(function, True, addr), 0, addr], "after a new state")
+    other = "0x%04x" % (int(function["entry"], 16) + 2)
+
+    at_entry = "#f=%s&i=%s" % (function["entry"], function["entry"])
+    whole = "#l=" + project.listing[0]["start"]
+    select_while_waiting(user, at_entry + "&view=ssa", "/api/ssa", lambda: save("-entry=" + other), "[...document.querySelectorAll('.ssa .ins a')].at(-1)", "a link in a new state")
+    select_while_waiting(user, at_entry + "&view=ssa", "/api/ssa", lambda: save("-forget=" + other), LAST_ROW, "a row in a new state")
+    select_while_waiting(user, at_entry, "/api/function", lambda: save("-entry=" + other), LAST_ROW, "a row of the listing in a new state")
+    select_while_waiting(user, whole + "&ir=1", "/api/listing?from=%s&" % project.listing[0]["start"], lambda: save("-forget=" + other), LAST_ROW, "a row of the whole program in a new state")
+    select_while_waiting(user, at_entry, "/api/function", lambda: tab.click("document.querySelector('#ir')"), LAST_ROW, "a row before the IR is there")
+    select_while_waiting(user, at_entry, "/api/ssa", lambda: tab.click("document.querySelector('#view-ssa')"), LAST_ROW, "a row before another view is there")
+
+    # Both clicks before the page hears that the address has changed.
+    user.open(at_entry)
+    chosen = tab.run("(() => { document.querySelector('#view-ssa').click(); const button = %s; button.click(); return button.closest('.ins').dataset.addr; })()" % LAST_ROW)
+    tab.wait("document.querySelector('.ssa')")
+    tab.run("new Promise(done => setTimeout(done, 300))")
+    user.expect("[addrChosen(), location.hash]", [chosen, ssa_place(function, at=chosen)], "a row at once after another view")
+
+    # Going back before another function is there: what was selected meanwhile stays, and the address has it. A link leads to
+    # what it says, also if that was the address before.
+    elsewhere = next(f["entry"] for f in project.functions if f["entry"] != function["entry"])
+    item = "document.querySelector('#functions a[data-entry=\"%s\"]')"
+    for place, leave in ((at_entry, lambda: tab.run("history.back()")), ("#f=" + function["entry"], lambda: tab.click(item % function["entry"]))):
+        user.open(place)
+        tab.run("holdBack('/api/function?entry=%s')" % elsewhere)
+        tab.click(item % elsewhere)
+        tab.wait("held > 0")
+        tab.click(LAST_ROW)
+        chosen = tab.run("addrChosen()")
+        check(chosen != function["entry"], user.where + ": nothing else was selected")
+        tab.run("new Promise(done => setTimeout(done, 300))")
+        user.expect("location.hash.startsWith('#f=%s')" % elsewhere, True, "on the way to another function")
+        leave()
+        tab.wait("location.hash.startsWith('#f=%s')" % function["entry"])
+        want = [chosen, "#f=%s&i=%s" % (function["entry"], chosen)] if place == at_entry else [function["entry"], place]
+        for when in ("before", "after"):
+            tab.run("new Promise(done => setTimeout(done, 300))")
+            user.expect("[addrChosen(), location.hash]", want, "back %s the answer for another function" % when)
+            tab.run("letGo()")
+    save("-entry=" + other)
+    user.open("#f=" + other + "&view=ssa")
+    user.expect("document.querySelectorAll('.ssa .ins').length > 0", True, "the new function")
+    save("-forget=" + other)
+    tab.wait("!document.querySelector('.ssa')")
+    user.expect("document.querySelector('#code').textContent.includes('no function at this address')", True, "without the function")
+
+
+def use_pages(tab, paged, holodec):
+    # One block more on the second page of the whole program, so its last one comes to the third. The first has only vectors.
+    user = User(tab, paged)
+    split = next(block["start"] for block in paged.listing[101:199] if block["instructions"] > 2)
+    inside = "0x%04x" % (int(split, 16) + paged.instructions[split]["size"])
+    first = paged.listing[100]["start"]
+    select_while_waiting(user, "#l=%s&ir=1" % first, "/api/listing?from=%s&" % first, lambda: save_project(holodec, paged.binary, "-entry=" + inside), LAST_ROW, "a row that comes to another page")
+    user.expect("document.querySelector('#pages').textContent.includes('page 3 of')", True, "the next page")
+
+
 def save_positions(site, function, moved):
     """As the page does it."""
     state = json.loads(fetch(site.port, "/api/state")[1])["state"]
@@ -330,6 +831,14 @@ def hostile_elf():
     return header + segment + code + symbols + names + sections
 
 
+def leaving_hex():
+    """An Intel HEX with a branch to where no code is, so an SSA form has a block for that with the address of the branch.
+    It also calls a function that cannot be read, whose SSA form has a line without any instruction."""
+    code = struct.pack("<5H", 0xF421, 0xD001, 0x9508, 0xFFFF, 0xFFFF)  # 0: brne 0xa, 2: rcall 0x6, 4: ret
+    record = bytes([len(code), 0, 0, 0]) + code
+    return ":%s%02X\n:00000001FF\n" % (record.hex().upper(), -sum(record) & 0xFF)
+
+
 def check_sites(open_page, pool, fibrec, media, hostile, project):
     # The two kinds of blocks: another function jumps into the middle of one of vfprintf's own.
     vfprintf = fibrec.function("vfprintf")
@@ -354,6 +863,9 @@ def check_sites(open_page, pool, fibrec, media, hostile, project):
     most = max(media.functions, key=lambda f: len(f["blocks"]))
     for site, functions in ((fibrec, [vfprintf, fibrec.function("__ultoa_invert")]), (media, [largest, most]), (hostile, hostile.functions)):
         rest += [pool.submit(check_graph, open_page, site, f) for f in functions]
+    entered_again = next(f for f in fibrec.functions if ssa_form(fibrec, f)["blocks"][0]["kind"] == "Entry")
+    for site, functions in ((fibrec, [vfprintf, entered_again]), (media, [largest, most]), (hostile, hostile.functions)):
+        rest += [pool.submit(check_ssa, open_page, site, f, complete) for f in functions for complete in (False, True)]
     fibonacci = project.function("fibonacci")
     moved = {"0x0054": (-321, 77), "0x005e": (400, -50)}
     save_positions(project, fibonacci, moved)
@@ -364,6 +876,18 @@ def check_sites(open_page, pool, fibrec, media, hostile, project):
     for result in rest:
         result.result()
     return len(first) + len(rest)
+
+
+def use_page(browser, folder, *uses):
+    """Uses the page in the only tab of a new browser. Each of `uses` has the check and what it needs besides the tab."""
+    with running_browser(browser, folder) as port:
+        tab = devtools.Tab(port)
+        try:
+            tab.call("Emulation.setDeviceMetricsOverride", width=1400, height=900, deviceScaleFactor=1, mobile=False)
+            for use, *args in uses:
+                use(tab, *args)
+        finally:
+            tab.close()
 
 
 def remove(folder):
@@ -391,13 +915,26 @@ def main():
         path = os.path.join(folder, "hostile.elf")
         with open(path, "wb") as file:
             file.write(hostile_elf())
-        copy = os.path.join(folder, "copy.elf")
-        shutil.copyfile("workingdir/fibrec.elf", copy)
-        done = subprocess.run([holodec, copy, "-save"], capture_output=True, timeout=LIMIT)  # makes copy.elf.holodec, which is used from now on
-        check(done.returncode == 0, "holodec -save: %r" % done.stderr)
-        for binary in ("workingdir/fibrec.elf", "workingdir/media_unit_fw.hex", path, copy):
+        branch = os.path.join(folder, "leaving.hex")
+        with open(branch, "w", encoding="ascii") as file:
+            file.write(leaving_hex())
+        copy, large = os.path.join(folder, "copy.elf"), os.path.join(folder, "large.hex")
+        for source, to in (("workingdir/fibrec.elf", copy), ("workingdir/media_unit_fw.hex", large)):
+            shutil.copyfile(source, to)
+            done = subprocess.run([holodec, to, "-save"], capture_output=True, timeout=LIMIT)  # makes copy.elf.holodec, which is used from now on
+            check(done.returncode == 0, "holodec -save: %r" % done.stderr)
+        for binary in ("workingdir/fibrec.elf", "workingdir/media_unit_fw.hex", path, copy, branch, large):
             sites.append(Site(program, holodec, binary))
-        pages = check_sites(lambda url: browse(browser, folder, url), pool, *sites)
+        fibrec, media, hostile, project, leaving, paged = sites
+        with running_browser(browser, folder) as port:
+            pages = check_sites(lambda url: browse(port, url), pool, fibrec, media, hostile, project)
+        # Only now, as this changes the project. Each has its own browser, as a tab behind another one is not used like one in front.
+        uses = [pool.submit(use_page, browser, folder, *parts) for parts in (
+            [(use_views, media), (use_marks, media), (use_pages, paged, holodec)],
+            [(use_switches, media), (use_exits, leaving)],
+            [(use_changing_project, project, holodec)])]
+        for use in uses:
+            use.result()
         for site in sites:
             check(site.server.poll() is None, "%s: the server has ended by itself" % site.name)
             site.server.kill()

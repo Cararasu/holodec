@@ -1163,23 +1163,25 @@ revision, changes. So `/api/state` stays the same, and a page does not load ever
 Plain JavaScript modules without a build step. `app.js` draws what the address says and notices keys, clicks and
 new states; `place.js` has the address and all links, `data.js` what the server has said, `code.js` the blocks,
 `details.js` the right side, `dom.js` making elements. For the graph `graph.js` says where blocks and lines go,
-`drawing.js` draws them and moves blocks, `moves.js` keeps and saves positions.
+`drawing.js` draws them and moves blocks, `moves.js` keeps and saves positions. `ssa.js` shows a function in SSA form.
 
-* **All state is in the address:** `#f=ENTRY&i=INSTRUCTION` or `#l=ADDRESS`, `&ir=1`, `&view=graph`. Addresses are parsed as
+* **All state is in the address:** `#f=ENTRY&i=INSTRUCTION` or `#l=ADDRESS`, `&ir=1`, `&view=graph`, `&view=ssa`, `&all=1` (the complete text of the SSA form). Addresses are parsed as
   numbers before they are used. Selecting an instruction replaces the entry in the history, links add one. How far the
   code was scrolled is kept in the entry, too.
+  What was selected while an answer was on its way is written to the address first, and `draw` reads that again before it shows the answer.
+  Going back before the answer is there leaves the page as it is, with what was selected meanwhile; a link leads to what it says.
 * **Text from the server** becomes a text node in `el`, or goes through `show`: control characters and those that
   change the direction are shown as `\x01` and `\u202e`, and the backslash is doubled, as in `write_decision`; so are characters that cannot be
   seen. A function whose name starts with a digit or is 4 or more hexadecimal digits is `0x010c (at 0x0104)`, and its name never
   replaces the address in an instruction. So it is with names that look like what the page writes itself: `fn_0104` (4 or more digits) for a function
   without a name, and `(at 0x0104)` at the end.
-* **One state at a time:** everything but the functions' own blocks and the IR is loaded at the start, and all of it
+* **One state at a time:** everything but the functions' own blocks, the IR and the SSA forms is loaded at the start, and all of it
   again when `/api/state` differs or the server was gone for a while. An answer with another `state` is not shown.
   If only a function or its IR cannot be loaded, just that is asked for again, with the next `/api/state`.
   The listing is needed as a whole because only its blocks say which functions share an instruction.
 * **The function view shows `functions[].blocks`, the whole program `listing.blocks`,** so one block of a function
   can be several there. "partly shared" is a block that others have only a part of.
-* **Both views of a function** have their rows from `instructionRow`, so selecting, arrow keys and scrolling to an
+* **The listing and the graph of a function** have their rows from `instructionRow`, so selecting, arrow keys and scrolling to an
   instruction are the same code in `app.js`.
 * **The graph has the function's own blocks** as elements, and the lines behind them as SVG. The namespace comes from the
   `<svg>` in `index.html`, as no script may have an address in it. What no line can show (tail calls, unknown targets, code

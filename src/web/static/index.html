@@ -30,9 +30,11 @@
 <div id="pages"></div>
 <div class="switches">
 <div class="switch"><button id="ir" type="button" aria-pressed="false" title="Show what each instruction does, in the intermediate language of holodec">IR</button></div>
+<div class="switch" hidden><button id="all" type="button" aria-pressed="false" title="Show also what the short text leaves out, like flags that nothing uses and the memory that a load reads">Complete</button></div>
 <div id="views" class="switch" role="group" aria-label="View" hidden>
 <button id="view-listing" type="button" aria-pressed="true">Listing</button>
 <button id="view-graph" type="button" aria-pressed="false">Graph</button>
+<button id="view-ssa" type="button" aria-pressed="false" title="Every value has a name of its own. Click on a name to mark the value, or go to it with the arrow keys left and right and press Enter. Escape takes the mark away.">SSA</button>
 </div>
 </div>
 </div>

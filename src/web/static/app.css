@@ -147,12 +147,25 @@ h2 { font-size: 21px; font-weight: 600; line-height: 1.4; margin: 0; }
 }
 .ins button { color: var(--dim); }
 .ins:hover { background: var(--side); }
-.ins[aria-current] { background: var(--hit); }
-.ins[aria-current] button { color: inherit; }
+.ins[aria-current], .ins.also { background: var(--hit); }
+.ins[aria-current] button, .ins.also button { color: inherit; }
 .ins button:focus-visible { outline: 0; }
 .ins:has(button:focus-visible) { outline: 2px solid var(--link); }
 .ir { grid-column: 2; color: var(--dim); font-size: 13px; padding: 0 0 4px 18px; }
 .next { font-size: 13px; color: var(--dim); padding: 0 8px; overflow-wrap: anywhere; }
+
+/* An SSA form. Its text comes with spaces that put the "=" below each other, so all of it has the same width. */
+.ssa h3 { white-space: pre-wrap; }
+.ssa h3 b, .ssa .value { color: var(--text); font-weight: 600; }
+.ssa .ins { grid-template-columns: calc(var(--digits) * 1ch) minmax(0, 1fr); color: var(--dim); padding: 1px 8px; }
+.ssa .ins > span { padding-left: 4ch; text-indent: -4ch; } /* what does not fit goes on further to the right */
+.ssa .again button { opacity: 0; }  /* the address is the one above */
+.value { cursor: pointer; border-radius: 2px; }
+.ssa .value.Const { font-weight: inherit; }
+.value:hover { text-decoration: underline; }
+.value[aria-pressed=true] { outline: 1px solid var(--text); }
+.ssa .value.defined[aria-pressed=true] { background: var(--main); color: var(--on-main); }
+.value:focus-visible { outline: 2px solid var(--link); }
 
 .long-name {
 	display: inline-block;
