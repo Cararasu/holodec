@@ -82,6 +82,7 @@ Builder :: struct {
 	work:      [dynamic]Value_Id,
 	path:      [dynamic]Block_Id,
 	list:      [dynamic]Value_Id, // arguments of a call or exit
+	orders:    []bool, // per register, whether a write to it orders memory accesses
 	written:   [dynamic]Written,  // by the current instruction, one entry per register
 	temps:     [ir.MAX_TEMPS]Value_Id, // of the current instruction, NO_VALUE if not defined yet
 	n_temps:   int, // those from here on are not defined
@@ -117,6 +118,11 @@ build :: proc(s: ^blocks.Store, fn: ^functions.Function) -> (f: ^Function, err: 
 	b.f, b.s, b.fn = f, s, fn
 	b.scratch = context.allocator
 	init_function(f, s.fe.arch, fn.entry)
+	b.orders = make([]bool, len(f.arch.registers))
+	for r, i in f.arch.registers {
+		if !r.write_orders_memory do continue
+		for &o, id in b.orders do o ||= arch.write_changes(f.arch, arch.Reg_Id(id), arch.Reg_Id(i))
+	}
 
 	make_blocks(b)
 	if b.err.kind == .None do fill_blocks(b)
@@ -635,11 +641,33 @@ fill_jump :: proc(b: ^Builder, op: ir.Op) {
 fill_call :: proc(b: ^Builder, target: Value_Id) {
 	list_state(b, target)
 	call := add_value(b.f, Value{kind = .Call, addr = b.addr, reg = REG_NONE, block = b.current}, b.list[:])
-	for _, i in b.f.vars do add_result(b, call, i)
+	for v, i in b.f.vars {
+		id := add_result(b, call, i)
+		if v.reg == REG_NONE do continue
+		append(&b.f.places, Place{addr = b.addr, kind = .Call_Result, reg = v.reg, value = id, bits = b.f.values[id].bits})
+	}
+}
+
+// Something that no memory access may be moved over: it takes every space, after `first` if that is
+// given, and leaves a new value in each.
+@(private = "file")
+add_barrier :: proc(b: ^Builder, v: Value, first := NO_VALUE) {
+	f := b.f
+	spaces := space_var(f, 0)
+	// read_var uses b.list itself, and can replace values from before it.
+	for i in spaces ..< len(f.vars) do read_var(b, i)
+	clear(&b.list)
+	if first != NO_VALUE do append(&b.list, resolve(f, first))
+	for i in spaces ..< len(f.vars) do append(&b.list, resolve(f, def(b, b.current, i)^))
+	v := v
+	v.addr, v.reg, v.block = b.addr, REG_NONE, b.current
+	id := add_value(f, v, b.list[:])
+	if v.kind == .Ordered_Write do add_result(b, id, int(v.imm))
+	for i in spaces ..< len(f.vars) do add_result(b, id, i)
 }
 
 @(private = "file")
-add_result :: proc(b: ^Builder, of: Value_Id, var: int) {
+add_result :: proc(b: ^Builder, of: Value_Id, var: int) -> Value_Id {
 	f, v := b.f, b.f.vars[var]
 	r := Value{kind = .Result, type = .Memory, space = v.space, reg = v.reg, imm = u64(var), addr = b.addr, block = b.current}
 	if v.reg != REG_NONE {
@@ -647,11 +675,9 @@ add_result :: proc(b: ^Builder, of: Value_Id, var: int) {
 		r.bits = f.arch.registers[v.reg].bits
 	}
 	id := add_value(f, r, {of})
-	if v.reg != REG_NONE {
-		add_origin(f, id, Origin{addr = b.addr, reg = v.reg, bits = r.bits})
-		append(&f.places, Place{addr = b.addr, kind = .Call_Result, reg = v.reg, value = id, bits = r.bits})
-	}
+	if v.reg != REG_NONE do add_origin(f, id, Origin{addr = b.addr, reg = v.reg, bits = r.bits})
 	write_var(b, var, id)
+	return id
 }
 
 // The value of an operand now.
@@ -708,12 +734,7 @@ fill_op :: proc(b: ^Builder, op: ir.Op) {
 		write_var(b, var, id)
 		return
 	case .Intrinsic:
-		first := space_var(f, 0)
-		for i in first ..< len(f.vars) do read_var(b, i)
-		clear(&b.list)
-		for i in first ..< len(f.vars) do append(&b.list, resolve(f, def(b, b.current, i)^))
-		id := add_value(f, Value{kind = .Intrinsic, imm = op.a.value, addr = b.addr, reg = REG_NONE, block = b.current}, b.list[:])
-		for i in first ..< len(f.vars) do add_result(b, id, i)
+		add_barrier(b, Value{kind = .Intrinsic, imm = op.a.value})
 		return
 	case .Extract, .Carry:
 		v = make_op(b, op.code, op.dst.bits, {operand(b, op.a)}, imm = op.b.value)
@@ -748,7 +769,8 @@ read_reg :: proc(b: ^Builder, reg: arch.Reg_Id) -> Value_Id {
 	return make_op(b, .Extract, r.bits, {root}, imm = u64(r.offset))
 }
 
-// The same as ir.write_reg does.
+// The same as ir.write_reg does. A write that orders memory accesses is a step of its own; the register
+// then holds the result of that.
 @(private = "file")
 write_reg :: proc(b: ^Builder, reg: arch.Reg_Id, v: Value_Id) {
 	f := b.f
@@ -776,7 +798,8 @@ write_reg :: proc(b: ^Builder, reg: arch.Reg_Id, v: Value_Id) {
 		}
 	}
 	if reg != root do name_after(f, whole, root)
-	write_var(b, var, whole)
+	if b.orders[reg] do add_barrier(b, Value{kind = .Ordered_Write, imm = u64(var)}, whole)
+	else do write_var(b, var, whole)
 }
 
 // Gives a value that has no name yet the one of the register it is written to.
@@ -790,7 +813,7 @@ name_after :: proc(f: ^Function, id: Value_Id, reg: arch.Reg_Id) {
 
 // The places of the registers that the current instruction has written. A write to a part of a root
 // register also writes the root, and the other way round for a part written before it: that part is
-// then a piece of the root's value.
+// then a piece of the root's value. So is one whose write orders memory, as its step gives the root.
 @(private = "file")
 record_places :: proc(b: ^Builder) {
 	f := b.f
@@ -810,7 +833,7 @@ record_places :: proc(b: ^Builder) {
 		}
 		// After a branch inside the instruction, the current block may have no definition of its own.
 		whole := read_var(b, int(var))
-		if later do add(b, Place{reg = w.reg, value = whole, offset = r.parent == REG_NONE ? 0 : r.offset, bits = r.bits})
+		if later || b.orders[w.reg] do add(b, Place{reg = w.reg, value = whole, offset = r.parent == REG_NONE ? 0 : r.offset, bits = r.bits})
 		else do add(b, Place{reg = w.reg, value = resolve(f, w.value), bits = r.bits})
 		if !later && !root_too {
 			root := f.vars[var].reg

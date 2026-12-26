@@ -93,13 +93,14 @@ Piece :: struct {
 
 Replace_Error :: enum u8 {
 	None,
-	No_Value,        // one of them does not exist, was replaced already, or is a Call or Intrinsic
+	No_Value,        // one of them does not exist, was replaced already, or is a Call, Intrinsic or Ordered_Write
 	Constant,        // `old` is a constant, which unrelated code shares
 	Same_Value,
 	Type_Mismatch,   // bits for memory, memory of another space, or widths that differ
 	Bad_Piece,       // not as wide as `old`, or not inside `new`
 	Cyclic,          // `old` is an argument of `new`, which is no phi. Longer ways are not looked for
 	Carry_Asked_For, // a Carry or Overflow asks about `old`, and `new` is another operation
+	Orders_Memory,   // `old` is a memory that an Ordered_Write gives: accesses could pass the write then
 	No_Pass,         // `old` is a phi, whose place needs a reason to be gone, and `pass` is None
 }
 
@@ -109,8 +110,9 @@ Replace_Error :: enum u8 {
 //
 // The origins and places of `old` go to `new`. If `old` has no effect, it is removed: `resolve` finds
 // from it what its users have now, `new` or an Extract of the piece, so always as many bits as `old`.
-// The place of a phi is then gone, with `pass` as the reason, so a phi needs one. Loads, stores, results
-// and entry values stay where they are, without users.
+// The place of a phi is then gone, with `pass` as the reason, so a phi needs one. Loads, stores, results,
+// also those of ordered writes, and entry values stay where they are, without users. The memory that an
+// ordered write gives cannot be replaced at all (`Orders_Memory`).
 //
 // A Carry or Overflow asks about the operation and not only about the value. So if one uses `old`,
 // `new` must be the same operation on the same operands.
@@ -121,6 +123,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	o, n := f.values[old], f.values[new]
 	if o.kind == .Const do return .Constant
 	if o.type != n.type || (o.type == .Memory && o.space != n.space) do return .Type_Mismatch
+	if o.type == .Memory && o.kind == .Result && f.values[args(f, old)[0]].kind == .Ordered_Write do return .Orders_Memory
 	offset: u8
 	if piece == {} {
 		if o.bits != n.bits do return .Type_Mismatch

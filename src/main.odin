@@ -25,7 +25,8 @@ options:
   -functions    print one line per function after the blocks: byte ranges (end exclusive),
                 calls, recursion and whether it returns
   -ssa          print every function in SSA form after the blocks and the lines of -functions,
-                without flags, stack and other state that nothing shown needs ("...")
+                without state that nothing shown needs, and without the flags that a call or
+                exit is handed ("...")
   -ssa=all      the same with everything
   -device=NAME  device or generic core (atmega328p, avr5, ...): memory layout, vectors, and
                 rejection of instructions the core lacks

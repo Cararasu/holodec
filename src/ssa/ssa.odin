@@ -28,11 +28,14 @@ Kind :: enum u8 {
 	Op,        // what the ir operation `code` makes
 	Call,      // no value of its own. args: the target, then every variable
 	Intrinsic, // no value of its own. imm: the id, args: every space
-	Result,    // what variable `imm` holds after the Call or Intrinsic args[0]
+	// A register write that memory accesses must not be moved over, see arch.Register. No value of its
+	// own. imm: the variable, args: what it is set to, then every space
+	Ordered_Write,
+	Result,    // what variable `imm` holds after the Call, Intrinsic or Ordered_Write args[0]
 }
 
 Type :: enum u8 {
-	None,   // a Call or Intrinsic
+	None,   // a Call, Intrinsic or Ordered_Write
 	Bits,
 	Memory, // the contents of a whole space
 }
@@ -94,7 +97,7 @@ Block :: struct {
 	addr:   u64, // first instruction; for Exit the instruction that leaves
 	preds:  [dynamic]Pred,
 	phis:   [dynamic]Value_Id, // in the order of the variables, registers first
-	values: [dynamic]Value_Id, // in the order they are computed. Loads and stores must stay in it
+	values: [dynamic]Value_Id, // in the order they are computed. Loads, stores and ordered writes must stay in it
 	term:   Terminator,
 }
 
@@ -216,6 +219,16 @@ args :: proc(f: ^Function, id: Value_Id) -> []Value_Id {
 	return v.n_args <= len(v.args) ? v.args[:v.n_args] : v.list
 }
 
+// The variable that result number `nth` of a Call, Intrinsic or Ordered_Write is for.
+@(private)
+result_var :: proc(f: ^Function, of: ^Value, nth: int) -> int {
+	#partial switch of.kind {
+	case .Call:          return nth
+	case .Ordered_Write: return nth == 0 ? int(of.imm) : space_var(f, 0) + nth - 1
+	}
+	return space_var(f, 0) + nth
+}
+
 // The value that `id` was replaced by, or `id` itself.
 resolve :: proc(f: ^Function, id: Value_Id) -> Value_Id {
 	last := id
@@ -235,7 +248,8 @@ user_value :: proc(u: User) -> (id: Value_Id, block: Block_Id, ok: bool) {
 	return Value_Id(u), NO_BLOCK, true
 }
 
-// A value without an effect can go when nothing uses it. A load has one: it may read I/O.
+// A value without an effect can go when nothing uses it. A load has one: it may read I/O. An
+// ordered write has one, too: its place among the memory accesses.
 is_pure :: proc(v: ^Value) -> bool {
 	return v.kind == .Phi || (v.kind == .Op && v.code != .Load && v.code != .Store)
 }

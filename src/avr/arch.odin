@@ -9,6 +9,8 @@
 //     CODE_BITS bits. Absolute and computed targets, the fall-through and skip
 //     addresses and pushed return addresses do not wrap.
 //   * Flags are separate 1-bit registers. SREG reads/writes are composed from them.
+//   * Every write to the I flag orders memory accesses: it can begin or end a protected section.
+//     On hardware `sei` only takes effect after the next instruction, which is not modelled.
 //   * SP is a 16-bit register; SPL/SPH map onto it.
 //   * The I/O map comes from the Config's device profile: I/O register n is at data
 //     address io_base + n (0x20 on classic cores, 0 on XMEGA/AVRxt).
@@ -90,33 +92,33 @@ REG_NONE :: arch.REG_NONE
 
 @(private)
 registers := [?]arch.Register{
-	{"r0", 8, REG_NONE, 0, false}, {"r1", 8, REG_NONE, 0, false},
-	{"r2", 8, REG_NONE, 0, false}, {"r3", 8, REG_NONE, 0, false},
-	{"r4", 8, REG_NONE, 0, false}, {"r5", 8, REG_NONE, 0, false},
-	{"r6", 8, REG_NONE, 0, false}, {"r7", 8, REG_NONE, 0, false},
-	{"r8", 8, REG_NONE, 0, false}, {"r9", 8, REG_NONE, 0, false},
-	{"r10", 8, REG_NONE, 0, false}, {"r11", 8, REG_NONE, 0, false},
-	{"r12", 8, REG_NONE, 0, false}, {"r13", 8, REG_NONE, 0, false},
-	{"r14", 8, REG_NONE, 0, false}, {"r15", 8, REG_NONE, 0, false},
-	{"r16", 8, REG_NONE, 0, false}, {"r17", 8, REG_NONE, 0, false},
-	{"r18", 8, REG_NONE, 0, false}, {"r19", 8, REG_NONE, 0, false},
-	{"r20", 8, REG_NONE, 0, false}, {"r21", 8, REG_NONE, 0, false},
-	{"r22", 8, REG_NONE, 0, false}, {"r23", 8, REG_NONE, 0, false},
-	{"r24", 8, REG_NONE, 0, false}, {"r25", 8, REG_NONE, 0, false},
-	{"r26", 8, REG_NONE, 0, false}, {"r27", 8, REG_NONE, 0, false},
-	{"r28", 8, REG_NONE, 0, false}, {"r29", 8, REG_NONE, 0, false},
-	{"r30", 8, REG_NONE, 0, false}, {"r31", 8, REG_NONE, 0, false},
-	{"sp", 16, REG_NONE, 0, false},
-	{"rampz", 8, REG_NONE, 0, false},
-	{"eind", 8, REG_NONE, 0, false},
-	{"cf", 1, REG_NONE, 0, false},
-	{"zf", 1, REG_NONE, 0, false},
-	{"nf", 1, REG_NONE, 0, false},
-	{"vf", 1, REG_NONE, 0, false},
-	{"sf", 1, REG_NONE, 0, false},
-	{"hf", 1, REG_NONE, 0, false},
-	{"tf", 1, REG_NONE, 0, false},
-	{"if", 1, REG_NONE, 0, false},
+	{"r0", 8, REG_NONE, 0, false, false}, {"r1", 8, REG_NONE, 0, false, false},
+	{"r2", 8, REG_NONE, 0, false, false}, {"r3", 8, REG_NONE, 0, false, false},
+	{"r4", 8, REG_NONE, 0, false, false}, {"r5", 8, REG_NONE, 0, false, false},
+	{"r6", 8, REG_NONE, 0, false, false}, {"r7", 8, REG_NONE, 0, false, false},
+	{"r8", 8, REG_NONE, 0, false, false}, {"r9", 8, REG_NONE, 0, false, false},
+	{"r10", 8, REG_NONE, 0, false, false}, {"r11", 8, REG_NONE, 0, false, false},
+	{"r12", 8, REG_NONE, 0, false, false}, {"r13", 8, REG_NONE, 0, false, false},
+	{"r14", 8, REG_NONE, 0, false, false}, {"r15", 8, REG_NONE, 0, false, false},
+	{"r16", 8, REG_NONE, 0, false, false}, {"r17", 8, REG_NONE, 0, false, false},
+	{"r18", 8, REG_NONE, 0, false, false}, {"r19", 8, REG_NONE, 0, false, false},
+	{"r20", 8, REG_NONE, 0, false, false}, {"r21", 8, REG_NONE, 0, false, false},
+	{"r22", 8, REG_NONE, 0, false, false}, {"r23", 8, REG_NONE, 0, false, false},
+	{"r24", 8, REG_NONE, 0, false, false}, {"r25", 8, REG_NONE, 0, false, false},
+	{"r26", 8, REG_NONE, 0, false, false}, {"r27", 8, REG_NONE, 0, false, false},
+	{"r28", 8, REG_NONE, 0, false, false}, {"r29", 8, REG_NONE, 0, false, false},
+	{"r30", 8, REG_NONE, 0, false, false}, {"r31", 8, REG_NONE, 0, false, false},
+	{"sp", 16, REG_NONE, 0, false, false},
+	{"rampz", 8, REG_NONE, 0, false, false},
+	{"eind", 8, REG_NONE, 0, false, false},
+	{"cf", 1, REG_NONE, 0, false, false},
+	{"zf", 1, REG_NONE, 0, false, false},
+	{"nf", 1, REG_NONE, 0, false, false},
+	{"vf", 1, REG_NONE, 0, false, false},
+	{"sf", 1, REG_NONE, 0, false, false},
+	{"hf", 1, REG_NONE, 0, false, false},
+	{"tf", 1, REG_NONE, 0, false, false},
+	{"if", 1, REG_NONE, 0, false, true},
 }
 
 @(private)

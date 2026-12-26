@@ -16,6 +16,9 @@ Register :: struct {
 	offset: u8,
 	// Writing this sub-register zeroes the rest of the root register (x86: eax -> rax).
 	zero_extends_parent: bool,
+	// Memory accesses must not be moved over a write that changes this register, like the one that
+	// allows interrupts.
+	write_orders_memory: bool,
 }
 
 Memory_Space :: struct {
@@ -74,6 +77,14 @@ Architecture :: struct {
 root_of :: proc(a: ^Architecture, id: Reg_Id) -> Reg_Id {
 	r := a.registers[id]
 	return r.parent == REG_NONE ? id : r.parent
+}
+
+// Whether a write to `id` also writes at least a part of `other`.
+write_changes :: proc(a: ^Architecture, id, other: Reg_Id) -> bool {
+	if root_of(a, id) != root_of(a, other) do return false
+	r, o := a.registers[id], a.registers[other]
+	if r.parent == REG_NONE || o.parent == REG_NONE || r.zero_extends_parent do return true
+	return r.offset < o.offset + o.bits && o.offset < r.offset + r.bits
 }
 
 find_register :: proc(a: ^Architecture, name: string) -> (Reg_Id, bool) {

@@ -248,8 +248,15 @@ run_block :: proc(x: ^Runner) {
 				return
 			}
 			env[id] = value
-		case .Entry, .Result:
+		case .Entry:
 			if v.type == .Bits do env[id] = ir.read_reg(m, f.vars[v.imm].reg)
+		case .Result:
+			if v.type != .Bits do continue
+			// An ordered write does not touch the machine; its register is written where the frame is left.
+			of := v.args[0]
+			if f.values[of].kind == .Ordered_Write do env[id] = get(f, env, args(f, of)[0])
+			else do env[id] = ir.read_reg(m, f.vars[v.imm].reg)
+		case .Ordered_Write: // only says where memory accesses must stay, and they are done in their order
 		case .Intrinsic:
 			m.intrinsics += 1
 		case .Call:

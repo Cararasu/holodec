@@ -51,17 +51,17 @@ DATA :: arch.Space_Id(1)
 
 @(private = "file")
 fake_registers := [?]arch.Register{
-	{"a", 32, arch.REG_NONE, 0, false},
-	{"aw", 16, 0, 0, false},
-	{"al", 8, 0, 0, false},
-	{"ah", 8, 0, 8, false},
-	{"q", 64, arch.REG_NONE, 0, false},
-	{"qd", 32, 4, 0, true},
-	{"qh", 8, 4, 8, true},
-	{"b", 8, arch.REG_NONE, 0, false},
-	{"c", 8, arch.REG_NONE, 0, false},
-	{"z", 1, arch.REG_NONE, 0, false},
-	{"sp", 16, arch.REG_NONE, 0, false},
+	{"a", 32, arch.REG_NONE, 0, false, false},
+	{"aw", 16, 0, 0, false, false},
+	{"al", 8, 0, 0, false, false},
+	{"ah", 8, 0, 8, false, false},
+	{"q", 64, arch.REG_NONE, 0, false, false},
+	{"qd", 32, 4, 0, true, false},
+	{"qh", 8, 4, 8, true, false},
+	{"b", 8, arch.REG_NONE, 0, false, false},
+	{"c", 8, arch.REG_NONE, 0, false, false},
+	{"z", 1, arch.REG_NONE, 0, false, false},
+	{"sp", 16, arch.REG_NONE, 0, false, false},
 }
 
 @(private = "file")
@@ -199,6 +199,26 @@ expect_sound :: proc(t: ^testing.T, s: ^blocks.Store, fn: ^functions.Function, f
 	testing.expectf(t, err.kind == .None, "0x%x: %v", f.entry, err, loc = loc)
 	testing.expect_value(t, f.unknown_exit, fn.unknown_exit, loc = loc)
 	for b, i in f.blocks do testing.expect_value(t, len(b.preds) == 0, i == 0, loc = loc)
+
+	// Every register write that orders memory is a step of its own, and nothing else is.
+	Write :: struct {
+		addr: u64,
+		var:  u32,
+	}
+	missing := make(map[Write]int)
+	defer delete(missing)
+	for idx in fn.instrs do for op in blocks.instr_ops(s, idx) {
+		if op.dst.kind != .Reg do continue
+		for marked, i in f.arch.registers {
+			if !marked.write_orders_memory || !arch.write_changes(f.arch, op.dst.reg, arch.Reg_Id(i)) do continue
+			missing[{s.instrs[idx].addr, f.var_of[op.dst.reg]}] += 1
+			break
+		}
+	}
+	for v in f.values do if v.kind == .Ordered_Write do missing[{v.addr, u32(v.imm)}] -= 1
+	wrong := 0
+	for _, n in missing do if n != 0 do wrong += 1
+	testing.expectf(t, wrong == 0, "0x%x: %d writes that order memory without their step", f.entry, wrong, loc = loc)
 }
 
 // --- short ways to write operations -------------------------------------------------------------
@@ -1379,7 +1399,7 @@ ssa_build_errors :: proc(t: ^testing.T) {
 	registers := fake_registers
 	c.arch.registers = registers[:]
 	for wrong in ([]arch.Register{
-		{"al", 8, AW, 0, false}, {"al", 8, A, 25, false}, {"al", 0, A, 0, false}, {"al", 8, 99, 0, false}, {"al", 65, arch.REG_NONE, 0, false},
+		{"al", 8, AW, 0, false, false}, {"al", 8, A, 25, false, false}, {"al", 0, A, 0, false, false}, {"al", 8, 99, 0, false, false}, {"al", 65, arch.REG_NONE, 0, false, false},
 	}) {
 		registers[AL] = wrong
 		_, err = ssa.build(&c.s, &fn)
@@ -1561,7 +1581,33 @@ ssa_builds_real_programs :: proc(t: ^testing.T) {
 	f := build(t, &x.store, &fs, 0xA6)
 	defer ssa.destroy(f)
 	if f != nil do expect_text(t, f, SUM_TO)
+
+	// A protected section that avr-gcc makes: it sets up a stack frame with interrupts off.
+	y: Fixture
+	defer fixture_destroy(&y)
+	data = corpus_read(t, corpus_output_path(.Atmega328p, "structs", "Os", "elf", context.temp_allocator), context.temp_allocator) or_else ""
+	if !testing.expect(t, fixture_init_elf(&y, transmute([]u8)data)) do return
+	g := build(t, &y.store, &fs, 0xE4)
+	defer ssa.destroy(g)
+	if g == nil do return
+	text := text_of(g)
+	section, _ := strings.replace_all(FRAME_SETUP, "\r\n", "\n", context.temp_allocator)
+	testing.expectf(t, strings.contains(text, section), "got:\n%s", text)
+	free_all(context.temp_allocator)
 }
+
+// rec_swap of corpus/src/structs.c with -Os: in r0, SREG; cli; out SPH, r29; out SREG, r0; out SPL, r28.
+@(private = "file")
+FRAME_SETUP :: `
+  r0.1   = concat t8, if.0
+  set if.1 = 0x0
+  t9:8   = sp.2[0:8]
+  sp.3   = concat t9, r29.2
+  tf.1   = r0.1[6:1]
+  set if.2 = r0.1[7:1]
+  t10:8  = sp.3[8:8]
+  sp.4   = concat r28.2, t10
+`
 
 // One test per device, so that they run beside each other.
 @(test)
@@ -1609,6 +1655,366 @@ build_corpus :: proc(t: ^testing.T, dev: Corpus_Device) {
 	}
 	free_all(context.temp_allocator)
 	log.infof("%s: %d functions of %d builds", corpus_device_names[dev], count, builds)
+}
+
+// --- writes that order memory accesses ----------------------------------------------------------
+
+// A program for the made-up architecture, where writes to ah and z order memory accesses. It is in the
+// temporary allocator.
+@(private = "file")
+ordered_case_init :: proc(c: ^Case) {
+	i :: proc(ops: ..ir.Op) -> Instr { return {ops = slice.clone(ops, context.temp_allocator)} }
+	code := [?]Instr{
+		i({code = .Load, space = DATA, dst = r(B), a = r(SP)}, set(Z, k(1, 1))),
+		i({code = .Store, space = DATA, a = r(SP), b = r(B)}),
+		i(set(AL, r(B))), // not a part of ah
+		i(op(.ZExt, r(AW), r(C))),
+		i(ret()),
+	}
+	case_init(c, slice.clone(code[:], context.temp_allocator))
+	c.arch.registers = slice.clone(fake_registers[:], context.temp_allocator)
+	c.arch.registers[AH].write_orders_memory = true
+	c.arch.registers[Z].write_orders_memory = true
+}
+
+@(test)
+ssa_ordered_writes :: proc(t: ^testing.T) {
+	c: Case
+	ordered_case_init(&c)
+	defer case_destroy(&c)
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	expect_text(t, f, `
+b0:  0x0010
+  b.1   = load data[sp.0]
+  set z.1 = 0x1
+  store data[sp.0] = b.1
+  t1:24 = a.0[8:24]
+  a.1   = concat b.1, t1
+  aw.1  = zext c.0
+  t2:16 = a.1[16:16]
+  a.2   = concat aw.1, t2
+  set a.3 = a.2
+  return  a = a.3, b = b.1, ...
+`)
+	// Both spaces go through every step, and the last store.
+	expect_text(t, f, `
+b0:  0x0010
+  entry  a.0, q.0, b.0, c.0, z.0, sp.0, code.0, data.0
+  b.1    = load data.0[sp.0]
+  set z.1 = 0x1:1  code.0, data.0
+  code.1 = result code
+  data.1 = result data
+  data.2 = store data.1[sp.0] = b.1
+  t1:24  = a.0[8:24]
+  a.1    = concat b.1, t1
+  aw.1   = zext c.0
+  t2:16  = a.1[16:16]
+  a.2    = concat aw.1, t2
+  set a.3 = a.2  code.1, data.2
+  code.2 = result code
+  data.3 = result data
+  return sp.0  a = a.3, q = q.0, b = b.1, c = c.0, z = z.1, sp = sp.0, code = code.2, data = data.3
+`, .Complete)
+
+	// The places have the new values; that of a part is a piece of the root's.
+	flag, whole := place(f, .Write, 0x10, Z), place(f, .Write, 0x13, A)
+	testing.expect(t, f.values[flag].kind == .Result && f.values[whole].kind == .Result)
+	part, found := ssa.find_place(f, .Write, 0x13, AW)
+	testing.expect(t, found && part.value == whole && part.offset == 0 && part.bits == 16)
+
+	// The step stays, whatever happens to its result.
+	step := ssa.args(f, flag)[0]
+	testing.expect(t, f.values[step].kind == .Ordered_Write && !ssa.is_pure(&f.values[step]) && !ssa.is_pure(&f.values[flag]))
+	testing.expect_value(t, ssa.replace(f, step, flag), ssa.Replace_Error.No_Value)
+	testing.expect_value(t, ssa.replace(f, flag, ssa.constant(f, 1, 1)), ssa.Replace_Error.None)
+	testing.expect(t, slice.contains(f.blocks[0].values[:], step) && slice.contains(f.blocks[0].values[:], flag))
+	testing.expect(t, strings.contains(text_of(f), "\n  set z.1 = 0x1\n"))
+	expect_still_sound(t, &c, f)
+
+	// The memory that a step gives cannot be replaced, not even by itself from before the step.
+	before := text_of(f, .Complete)
+	refused := 0
+	for id in slice.clone(f.blocks[0].values[:], context.temp_allocator) {
+		v := f.values[id]
+		if v.kind != .Result || v.type != .Memory do continue
+		testing.expect_value(t, ssa.replace(f, id, memory_at_entry(f, v.space)), ssa.Replace_Error.Orders_Memory)
+		refused += 1
+	}
+	testing.expect_value(t, refused, 4)
+	testing.expect(t, text_of(f, .Complete) == before, "a refused replace has changed something")
+	expect_still_sound(t, &c, f)
+	free_all(context.temp_allocator)
+}
+
+// The bit is only written into the line of the step if nothing else uses it.
+@(test)
+ssa_ordered_write_of_a_shared_bit :: proc(t: ^testing.T) {
+	bit := op(.Extract, tmp(0, 1), r(B), k(7))
+	jump_if := ir.Op{code = .Branch, a = tmp(0, 1), b = k(0x12, 16)}
+	for shared in ([]bool{true, false}) {
+		if !shared do jump_if = branch(0x12)
+		c: Case
+		case_init(&c, {{ops = {bit, set(Z, tmp(0, 1)), jump_if}}, NOP, {ops = {ret()}}})
+		defer case_destroy(&c)
+		c.arch.registers = slice.clone(fake_registers[:], context.temp_allocator)
+		c.arch.registers[Z].write_orders_memory = true
+		f := build(t, &c.s, &c.fs, START)
+		defer ssa.destroy(f)
+		if f == nil do return
+		expect_text(t, f, shared ? `
+b0:  0x0010
+  z.1 = b.0[7:1]
+  set z.2 = z.1
+  if z.1 goto b2 else b1
+b1:  0x0011  from b0
+  goto b2
+b2:  0x0012  from b0, b1
+  return  ...
+` : `
+b0:  0x0010
+  set z.1 = b.0[7:1]
+  if z.1 goto b2 else b1
+b1:  0x0011  from b0
+  goto b2
+b2:  0x0012  from b0, b1
+  return  ...
+`)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+QL :: arch.Reg_Id(len(fake_registers)) // q[0:8]
+
+// Which writes change which registers.
+@(test)
+register_write_changes :: proc(t: ^testing.T) {
+	Row :: struct {
+		written, other: arch.Reg_Id,
+		changes:        bool,
+	}
+	for row in ([]Row{
+		{A, A, true}, {A, AH, true}, {AH, A, true}, {AW, AH, true}, {AH, AW, true}, {AL, AW, true},
+		{AL, AH, false}, {AH, AL, false}, {A, B, false}, {B, AL, false}, {AL, QD, false},
+		{QH, QD, true}, {QD, QH, true},
+		{QH, QL, true}, // it does not overlap, but clears the rest
+		{QL, QH, false},
+	}) {
+		a := fake_arch
+		registers := make([dynamic]arch.Register, context.temp_allocator)
+		append(&registers, ..fake_registers[:])
+		append(&registers, arch.Register{name = "ql", bits = 8, parent = Q}) // keeps the rest
+		a.registers = registers[:]
+		got := arch.write_changes(&a, row.written, row.other)
+		testing.expectf(t, got == row.changes, "%s, %s: %v", registers[row.written].name, registers[row.other].name, got)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
+ssa_validate_ordered_writes :: proc(t: ^testing.T) {
+	step :: proc(f: ^ssa.Function) -> ssa.Value_Id { return find(f, .Ordered_Write) }
+	// Results are after their step in the block: the register, then the spaces.
+	result :: proc(f: ^ssa.Function, nth: int) -> ssa.Value_Id {
+		at, _ := slice.linear_search(f.blocks[0].values[:], find(f, .Ordered_Write))
+		return f.blocks[0].values[at + 1 + nth]
+	}
+	// Leads the result for the register to another variable, one that it can be the result for.
+	lead_to :: proc(f: ^ssa.Function, id: ssa.Value_Id, reg: arch.Reg_Id) {
+		v := &f.values[id]
+		v.imm, v.reg, v.bits = u64(f.var_of[reg]), reg, f.arch.registers[reg].bits
+	}
+	for damage, i in ([]Damage{
+		proc(f: ^ssa.Function) -> ssa.Invalid { return {} },
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[step(f)].type, f.values[step(f)].bits = .Bits, 1
+			return wrong(f, .Bad_Value, step(f))
+		},
+		// A register whose writes order nothing, a space, and no variable.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[step(f)].imm = u64(f.var_of[B])
+			return wrong(f, .Bad_Value, step(f))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[step(f)].imm = u64(ssa.space_var(f, DATA))
+			return wrong(f, .Bad_Value, step(f))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[step(f)].imm = 99
+			return wrong(f, .Bad_Value, step(f))
+		},
+		// Another one that does, but is not what the argument is for.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[step(f)].imm = u64(f.var_of[A])
+			return wrong(f, .Wrong_Width, step(f))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[step(f)].n_args -= 1
+			return wrong(f, .Argument_Count, step(f))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Dead_Argument, step(f), 0, ssa.NO_VALUE) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, step(f), 0, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, step(f), 0, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, step(f), 1, ssa.constant(f, 1, 1)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Space, step(f), 1, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Space, step(f), 2, memory_at_entry(f, CODE)) },
+		// The results.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			lead_to(f, result(f, 0), B)
+			return wrong(f, .Bad_Result, result(f, 0))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			lead_to(f, result(f, 0), A)
+			return wrong(f, .Bad_Result, result(f, 0))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := result(f, 0)
+			at, _ := slice.linear_search(f.blocks[0].values[:], id)
+			ordered_remove(&f.blocks[0].values, at)
+			return wrong(f, .Bad_Result, f.blocks[0].values[at]) // where the register should be
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			at, _ := slice.linear_search(f.blocks[0].values[:], step(f))
+			ordered_remove(&f.blocks[0].values, at + 3)
+			return wrong(f, .Bad_Result, step(f))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			at, _ := slice.linear_search(f.blocks[0].values[:], step(f))
+			slice.swap(f.blocks[0].values[:], at + 2, at + 3)
+			return wrong(f, .Bad_Result, result(f, 1))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			first := result(f, 0)
+			at, _ := slice.linear_search(f.blocks[0].values[:], step(f))
+			slice.swap(f.blocks[0].values[:], at, at + 1)
+			return wrong(f, .Not_Dominated, first)
+		},
+	}) {
+		c: Case
+		ordered_case_init(&c)
+		defer case_destroy(&c)
+		f := build(t, &c.s, &c.fs, START)
+		defer ssa.destroy(f)
+		if f == nil do return
+		want := damage(f)
+		got := ssa.validate(f)
+		testing.expectf(t, got == want, "number %d: got %v, want %v", i, got, want)
+	}
+	free_all(context.temp_allocator)
+}
+
+// cli and out SREG around accesses, as for a variable that an interrupt changes.
+@(test)
+ssa_protected_section :: proc(t: ^testing.T) {
+	x: Fixture
+	fixture_init(&x, {
+		0xB60F,         // in r0, SREG
+		0x94F8,         // cli
+		0x9180, 0x0100, // lds r24, 0x100
+		0x9380, 0x0101, // sts 0x101, r24
+		0xBE0F,         // out SREG, r0
+		0x9190, 0x0102, // lds r25, 0x102
+		0x9508,         // ret
+	})
+	defer fixture_destroy(&x)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	f := build(t, &x.store, &fs, BASE)
+	defer ssa.destroy(f)
+	if f == nil do return
+	expect_text(t, f, `
+b0:  0x0100
+  t1:2  = concat cf.0, zf.0
+  t2:3  = concat t1, nf.0
+  t3:4  = concat t2, vf.0
+  t4:5  = concat t3, sf.0
+  t5:6  = concat t4, hf.0
+  t6:7  = concat t5, tf.0
+  r0.1  = concat t6, if.0
+  set if.1 = 0x0
+  r24.1 = load dmem[0x100]
+  store dmem[0x101] = r24.1
+  set if.2 = r0.1[7:1]
+  r25.1 = load dmem[0x102]
+  return  r0 = r0.1, r24 = r24.1, r25 = r25.1, ...
+`)
+	// Every access and step takes the memory that the one before it left.
+	memory := memory_at_entry(f, avr.DMEM)
+	program := memory_at_entry(f, avr.PMEM)
+	steps, accesses := 0, 0
+	for id in f.blocks[0].values {
+		v := &f.values[id]
+		a := ssa.args(f, id)
+		#partial switch v.kind {
+		case .Op:
+			if v.code != .Load && v.code != .Store do continue
+			testing.expect_value(t, a[0], memory)
+			if v.code == .Store do memory = id
+			accesses += 1
+		case .Ordered_Write:
+			testing.expect(t, a[1] == program && a[2] == memory)
+			steps += 1
+		case .Result:
+			if v.type == .Memory && v.space == avr.DMEM do memory = id
+			if v.type == .Memory && v.space == avr.PMEM do program = id
+		}
+	}
+	// Three loads and stores, and the two loads of the return address.
+	testing.expect(t, steps == 2 && accesses == 5, fmt.tprint(steps, accesses))
+	free_all(context.temp_allocator)
+}
+
+// Every way of the lifter to write the I flag, and what must not count as one.
+@(test)
+ssa_every_write_of_the_interrupt_flag :: proc(t: ^testing.T) {
+	low_sreg := avr.DEFAULT_CONFIG
+	low_sreg.profile.io.sreg = 0x1F // no device has it where sbi and cbi reach it
+	Row :: struct {
+		text:  string,
+		words: []u16,
+		cfg:   avr.Config,
+		steps: int,
+		value: int, // of a constant, else -1
+	}
+	for row in ([]Row{
+		{"sei", {0x9478}, avr.DEFAULT_CONFIG, 1, 1}, // the same as bset 7
+		{"cli", {0x94F8}, avr.DEFAULT_CONFIG, 1, 0}, // bclr 7
+		{"reti", {0x9518}, avr.DEFAULT_CONFIG, 1, 1},
+		{"out SREG, r0", {0xBE0F}, avr.DEFAULT_CONFIG, 1, -1},
+		{"sts 0x5F, r0", {0x9200, 0x005F}, avr.DEFAULT_CONFIG, 1, -1},
+		{"sbi SREG, 7", {0x9AFF}, low_sreg, 1, -1},
+		{"cbi SREG, 0", {0x98F8}, low_sreg, 1, -1},
+		{"sec", {0x9408}, avr.DEFAULT_CONFIG, 0, -1},
+		{"clt", {0x94E8}, avr.DEFAULT_CONFIG, 0, -1},
+		{"out SPL, r28", {0xBFCD}, avr.DEFAULT_CONFIG, 0, -1},
+		{"sbi 0x1F, 7", {0x9AFF}, avr.DEFAULT_CONFIG, 0, -1},
+	}) {
+		words := make([dynamic]u16, context.temp_allocator)
+		append(&words, ..row.words)
+		append(&words, 0x9508)
+		x: Fixture
+		fixture_init(&x, words[:], row.cfg)
+		defer fixture_destroy(&x)
+		fs: facts.Store
+		facts.store_init(&fs)
+		defer facts.store_destroy(&fs)
+		f := build(t, &x.store, &fs, BASE)
+		defer ssa.destroy(f)
+		if f == nil do return
+		steps := 0
+		for v in f.values do if v.kind == .Ordered_Write do steps += 1
+		testing.expectf(t, steps == row.steps, "%s: %d steps", row.text, steps)
+		testing.expectf(t, strings.count(text_of(f), "\n  set if.") == row.steps, "%s:\n%s", row.text, text_of(f))
+		if row.steps == 0 || steps == 0 do continue
+		new := f.values[place(f, .Write, BASE, avr.flag_reg(.I))]
+		if !testing.expectf(t, new.kind == .Result && f.values[new.args[0]].kind == .Ordered_Write, "%s: %v", row.text, new) do continue
+		to := f.values[ssa.args(f, new.args[0])[0]]
+		testing.expectf(t, (to.kind == .Const) == (row.value >= 0) && (row.value < 0 || to.imm == u64(row.value)), "%s: %v", row.text, to)
+	}
+	free_all(context.temp_allocator)
 }
 
 // --- the validator ------------------------------------------------------------------------------

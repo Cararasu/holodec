@@ -25,7 +25,7 @@ Invalid_Kind :: enum u8 {
 	Bad_Removed,    // replaced, but has users, or does not lead to a live value
 	Argument_Count, // for a phi: not one per edge into its block
 	Dead_Argument,  // an argument that is no value or a replaced one
-	Wrong_Type,     // an argument: a memory for bits, bits for a memory, or a Call outside of a Result
+	Wrong_Type,     // an argument: a memory for bits, bits for a memory, or a Call or the like outside of a Result
 	Wrong_Space,    // an argument is the memory of another space
 	Wrong_Width,    // an argument
 	Out_Of_Range,   // bits of an Extract or a carry position that the argument does not have
@@ -38,7 +38,7 @@ Invalid_Kind :: enum u8 {
 	Phi_Order,      // the phis of a block are not in the order of the variables, or two are for one
 	Trivial_Phi,    // it only chooses between itself and one other value, in a block that can be reached
 	Bad_Entry,      // not one Entry value for every variable, in their order and before any call
-	// Not one Result for every variable that the call or intrinsic changes, in their order, or for a call
+	// Not one Result for every variable that the call, intrinsic or ordered write changes, in their order, or for a call
 	// not after it and before the next one.
 	Bad_Result,
 	No_Terminator,
@@ -237,7 +237,7 @@ check_value :: proc(c: ^Checker, at: Invalid, v: ^Value) -> bool {
 	bad := at
 	bad.kind = .Bad_Value
 	switch v.type {
-	case .None:   if v.kind != .Call && v.kind != .Intrinsic do return fail(c, bad)
+	case .None:   if v.kind != .Call && v.kind != .Intrinsic && v.kind != .Ordered_Write do return fail(c, bad)
 	case .Bits:   if v.bits == 0 || v.bits > 64 do return fail(c, bad)
 	case .Memory: // the space is looked at below
 	}
@@ -258,6 +258,7 @@ check_value :: proc(c: ^Checker, at: Invalid, v: ^Value) -> bool {
 	case .Phi:       n = len(f.blocks[v.block].preds)
 	case .Call:      n = 1 + len(f.vars)
 	case .Intrinsic: n = len(f.arch.spaces)
+	case .Ordered_Write: n = 1 + len(f.arch.spaces)
 	case .Result:    n = 1
 	case .Op:
 		n = operand_count(v.code)
@@ -286,7 +287,7 @@ check_value :: proc(c: ^Checker, at: Invalid, v: ^Value) -> bool {
 		if v.imm >= u64(len(f.vars)) || shape_of(v^) != shape_of_var(f, int(v.imm)) do return fail(c, bad)
 		if v.reg != f.vars[v.imm].reg do return fail(c, bad)
 		if v.kind == .Phi do for i in 0 ..< n do check_arg(c, at, list, i, shape_of(v^)) or_return
-		if v.kind == .Result do check_arg(c, at, list, 0, {}) or_return // a Call or Intrinsic
+		if v.kind == .Result do check_arg(c, at, list, 0, {}) or_return // a Call, Intrinsic or Ordered_Write
 	case .Call:
 		if v.type != .None do return fail(c, bad)
 		check_arg(c, at, list, 0, wide(f.arch.code_bits)) or_return
@@ -294,10 +295,24 @@ check_value :: proc(c: ^Checker, at: Invalid, v: ^Value) -> bool {
 	case .Intrinsic:
 		if v.type != .None do return fail(c, bad)
 		check_state(c, at, list, 0, space_var(f, 0)) or_return
+	case .Ordered_Write:
+		if v.type != .None || !orders_memory(f, v.imm) do return fail(c, bad)
+		check_arg(c, at, list, 0, shape_of_var(f, int(v.imm))) or_return
+		check_state(c, at, list, 1, space_var(f, 0)) or_return
 	case .Op:
 		check_op(c, at, v, list) or_return
 	}
 	return true
+}
+
+// Whether the variable is a register that has, or is, one whose writes order memory accesses.
+@(private = "file")
+orders_memory :: proc(f: ^Function, var: u64) -> bool {
+	if var >= u64(space_var(f, 0)) do return false
+	for r, i in f.arch.registers {
+		if r.write_orders_memory && arch.root_of(f.arch, arch.Reg_Id(i)) == f.vars[var].reg do return true
+	}
+	return false
 }
 
 // How many operands an operation has, without the carry in; -1 if it makes no value.
@@ -377,7 +392,7 @@ check_lists :: proc(c: ^Checker) -> bool {
 	f := c.f
 	if len(f.blocks) == 0 do return fail(c, {kind = .No_Terminator, block = NO_BLOCK})
 	n_vars := len(f.vars)
-	results := make([]int, len(f.values)) // of a Call or Intrinsic
+	results := make([]int, len(f.values)) // of a Call, Intrinsic or Ordered_Write
 	for b, i in f.blocks {
 		at := Invalid{block = Block_Id(i)}
 		var := -1
@@ -392,7 +407,8 @@ check_lists :: proc(c: ^Checker) -> bool {
 		}
 		entries := 0
 		// Entry and Result are what the registers of the machine hold when the interpreter comes to them,
-		// and a call changes these. An intrinsic, a load or a store does not.
+		// and a call changes these. An intrinsic, a load or a store does not, and the result of an ordered write
+		// comes from its argument.
 		last_call := NO_VALUE
 		for id, k in b.values {
 			at.value = id
@@ -407,9 +423,8 @@ check_lists :: proc(c: ^Checker) -> bool {
 			case .Call:
 				last_call = id
 			case .Result:
-				of := f.values[v.args[0]]
-				first := of.kind == .Call ? 0 : space_var(f, 0)
-				if of.block != at.block || int(v.imm) != first + results[v.args[0]] do at.kind = .Bad_Result
+				of := &f.values[v.args[0]]
+				if of.block != at.block || int(v.imm) != result_var(f, of, results[v.args[0]]) do at.kind = .Bad_Result
 				if of.kind == .Call && v.args[0] != last_call do at.kind = .Bad_Result
 				results[v.args[0]] += 1
 			}
@@ -426,6 +441,8 @@ check_lists :: proc(c: ^Checker) -> bool {
 			if results[i] != n_vars do at.kind = .Bad_Result
 		case .Intrinsic:
 			if results[i] != len(f.arch.spaces) do at.kind = .Bad_Result
+		case .Ordered_Write:
+			if results[i] != 1 + len(f.arch.spaces) do at.kind = .Bad_Result
 		}
 		if c.index[i] == 0 do at.kind = .Wrong_Block
 		if at.kind != .None do return fail(c, at)

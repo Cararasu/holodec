@@ -13,7 +13,8 @@ import "../ir"
 // so the same value can have another number in the complete text.
 
 Detail :: enum u8 {
-	// Leaves out what only the state handed to a call or exit needs, memory values, and what only
+	// Has a line for every load, store, call, intrinsic and ordered write, but for loads of only a return
+	// address. Leaves out what only the state handed to a call or exit needs, memory values, and what only
 	// computes a return address. A call or exit lists the registers that this function has written,
 	// without flags (and without the stack pointer at a return); "..." stands for the rest.
 	Short,
@@ -78,7 +79,8 @@ find_untouched :: proc(p: ^Printer) {
 	f := p.f
 	for &v, i in f.values {
 		#partial switch v.kind {
-		case .Entry, .Result, .Phi: p.untouched[i] = v.type == .Bits
+		case .Entry, .Phi: p.untouched[i] = v.type == .Bits
+		case .Result:      p.untouched[i] = v.type == .Bits && f.values[v.args[0]].kind == .Call
 		}
 	}
 	for b in f.blocks do for phi in b.phis do append(&p.work, phi)
@@ -149,10 +151,33 @@ find_shown :: proc(p: ^Printer) {
 			show(p, a[0])
 			show_state(p, a[1:], false)
 		case .Result: // the call is there anyway
+		case .Ordered_Write:
+			// Its line has the name of the new value, also if nothing uses that.
+			if r := set_result(f, id); r != NO_VALUE do p.shown[r] = true
+			if in_place(p, a[0]) do for arg in args(f, a[0]) do show(p, arg)
+			else do show(p, a[0])
 		case:
 			for arg in a do show(p, arg)
 		}
 	}
+}
+
+// The register's new value after an ordered write.
+@(private = "file")
+set_result :: proc(f: ^Function, write: Value_Id) -> Value_Id {
+	for use := f.values[write].users; use != 0; use = f.uses[use].next {
+		id, _ := user_value(f.uses[use].user) or_continue
+		if f.values[id].kind == .Result && f.values[id].type == .Bits do return id
+	}
+	return NO_VALUE
+}
+
+// Whether what an ordered write sets the register to is written in its line and has none itself: a bit
+// taken out of a status register for only that. A line "if.1 = r0.1[7:1]" would look like a branch.
+@(private = "file")
+in_place :: proc(p: ^Printer, written: Value_Id) -> bool {
+	v := &p.f.values[written]
+	return p.detail == .Short && v.kind == .Op && v.code == .Extract && p.f.uses[v.users].next == 0
 }
 
 // The loads whose values are used for nothing but the target of a return.
@@ -298,7 +323,10 @@ write_block :: proc(p: ^Printer, block: Block_Id) {
 
 @(private = "file")
 has_line :: proc(p: ^Printer, id: Value_Id) -> bool {
-	return p.shown[id] && p.f.values[id].kind != .Entry
+	v := &p.f.values[id]
+	if !p.shown[id] || v.kind == .Entry do return false
+	// This one is in the line of its write.
+	return v.kind != .Result || v.type != .Bits || p.f.values[v.args[0]].kind != .Ordered_Write
 }
 
 @(private = "file")
@@ -332,6 +360,17 @@ write_value :: proc(p: ^Printer, id: Value_Id) {
 		if p.detail == .Complete {
 			strings.write_string(sb, "  ")
 			write_names(p, a)
+		}
+	case .Ordered_Write:
+		strings.write_string(sb, "set ")
+		if r := set_result(f, id); r != NO_VALUE do write_name(p, sb, r)
+		else do strings.write_string(sb, f.arch.registers[f.vars[v.imm].reg].name)
+		strings.write_string(sb, " = ")
+		if in_place(p, a[0]) do write_op(p, &f.values[a[0]], args(f, a[0]))
+		else do write_name(p, sb, a[0])
+		if p.detail == .Complete {
+			strings.write_string(sb, "  ")
+			write_names(p, a[1:])
 		}
 	case .Result:
 		var := f.vars[v.imm]

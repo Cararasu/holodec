@@ -556,6 +556,15 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   after a branch in the same instruction gets a block of its own.
 * Loads and stores keep their order and stay, used or not. A **call** takes and gives every register and
   every space; an intrinsic takes and gives every space. A call that does not return ends its block.
+* **Ordered writes.** A write to a register that `arch.Register` marks with `write_orders_memory`, or to anything
+  that overlaps it, is a step of its own (`Ordered_Write`): it takes the new value of the root register and every space, and
+  its results are the register's value from then on and a new value for every space. So no access can pass it
+  without breaking the chain of memory values, and it stays, whether its results are used or not. The place
+  (instruction, register) leads to the result. On AVR only the I flag is marked, which `cli`, `sei`, `reti` and every
+  write to SREG at a constant address change: what is between two of them can be a protected section. A write to SREG through a
+  pointer is an ordinary store, like all accesses through pointers. The interpreter only passes the value on.
+  On real hardware `sei` takes effect only after the next instruction, which is still protected. Nothing here models that: the
+  step is where the instruction is.
 * An **exit** has a kind (`Return`, `Tail_Call`, `Unknown_Jump`, `Not_Lifted`), a target and the value of
   every variable. One side of a branch, or one target of a switch, that has no code here goes to a
   block with only an exit. `unknown_exit` is the same as in `functions.Function`.
@@ -568,14 +577,17 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   part and one for the root. **Origins** are the instructions a value comes from. Memory has no places.
 * Values change their users only through `replace(old, new, piece)`, which moves origins and places along.
   It refuses to replace an `add` or `sub` that a `carry` or `overflow` asks about by anything but the same
-  operation, and to remove a phi without the name of the pass, which its place keeps as the reason.
+  operation, to replace a memory that an ordered write gives, and to remove a phi without the name of the pass,
+  which its place keeps as the reason.
+  A pass must also never replace the memory that a call, an intrinsic or a store gives by an older one, which
+  would take the access out of the order. Nothing notices that.
   The caller must make sure that `new` is computed before the users of `old`, and with a piece before
   `old` itself.
 * `validate` checks the rules of the form and returns the first thing that is wrong, with its value, block,
   argument or place: every value in exactly one block, arguments that are live and have the type, space
   and width their user needs (the rules of `ir.validate`), computed on every way to their use, one phi
   argument per edge and no trivial phi, edges the same from both ends, exits and calls with all
-  variables, intrinsics with all spaces, lists of users, origins and places. It needs only the function,
+  variables, intrinsics and ordered writes with all spaces, the latter with the right register, lists of users, origins and places. It needs only the function,
   so a pass can be followed by it. `validate_places` also needs the store and the `functions.Function`: it
   compares the table with the code, where every register write and every register after a call must have
   its place, with a live value or marked with the pass that removed it, and no other place of these two
@@ -594,9 +606,11 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   registers this function has written, so not those with what they had at the entry or after a call, and
   at a return not the stack pointer.
   `.Complete` hides nothing. The numbers are made for the text and differ between the two.
-  The short text does not show what `sei`, `cli` and `reti` do to the interrupt flag, as it is one of the flags. The complete one
-  (`-ssa=all`) has the flag at every call and exit, but no line for a constant written to it: a `cli` whose
-  flag is written again before the next call or exit is not there either.
+  An ordered write always has a line in its place, in both: `set if.1 = 0x0` for `cli`, `set if.2 = r0.1[7:1]` for
+  `out SREG, r0`. The write itself starts with `set`, as `if.1 = 0x0` would look like a branch. A line like
+  `if.1 = r0.1[7:1]` can still come before it, where the bit is computed: in the complete text, or if something else uses it, too.
+  The complete text (`-ssa=all`) adds the memory values that it takes, and has a `result` line for each that it gives. Other flags are only in the short text
+  if something shown uses them.
 
 **Running it.** `run` runs the program from an address until it comes to a `Stop`: an address, and
 the stack pointer there if it matters. With the return address as the stop that is one call of a function.
@@ -1354,6 +1368,8 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
   to registers, but only for registers the profile has; an absent one is plain memory;
   pointer-based accesses do not map (simavr and the hardware reach the registers there).
   RAMPD is not modelled;
+* every write to the I flag orders memory accesses in SSA form. That `sei` takes effect only after the next
+  instruction is not modelled;
 * the core check is off without a known device (no `-device`, no ELF core), so then every
   decodable instruction is lifted;
 * `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins";
@@ -1367,6 +1383,9 @@ the lifter does what simavr does, so the two agree.
 
 ## Known bugs
 
+* `reti` sets the I flag on every core (`avr/lift.odin`). On AVRxm and AVRxt cores the hardware does not: there it
+  only ends the interrupt level. So on these the SSA form has a `set if.N = 0x1` before the return that is not
+  real. Not fixed.
 * `des` (XMEGA only) prints its operand in hex, `des 0x09`, where avr-objdump prints it in
   decimal, `des 9` (`avr/decode.odin` `format`). The corpus has no `des`, so
   `disassembly_matches_objdump` never reaches it. Not fixed.

@@ -177,19 +177,19 @@ STACK :: arch.Space_Id(2)
 
 @(private = "file")
 fake_registers := [?]arch.Register{
-	{"a", 32, arch.REG_NONE, 0, false},
-	{"aw", 16, 0, 0, false},
-	{"al", 8, 0, 0, false},
-	{"ah", 8, 0, 8, false},
-	{"q", 64, arch.REG_NONE, 0, false},
-	{"qd", 32, 4, 0, true},
-	{"qh", 8, 4, 8, true},
-	{"b", 8, arch.REG_NONE, 0, false},
-	{"c", 8, arch.REG_NONE, 0, false},
-	{"z", 1, arch.REG_NONE, 0, false},
-	{"y", 1, arch.REG_NONE, 0, false},
-	{"lr", 16, arch.REG_NONE, 0, false},
-	{"sp", 32, arch.REG_NONE, 0, false},
+	{"a", 32, arch.REG_NONE, 0, false, false},
+	{"aw", 16, 0, 0, false, false},
+	{"al", 8, 0, 0, false, false},
+	{"ah", 8, 0, 8, false, false},
+	{"q", 64, arch.REG_NONE, 0, false, false},
+	{"qd", 32, 4, 0, true, false},
+	{"qh", 8, 4, 8, true, false},
+	{"b", 8, arch.REG_NONE, 0, false, false},
+	{"c", 8, arch.REG_NONE, 0, false, false},
+	{"z", 1, arch.REG_NONE, 0, false, false},
+	{"y", 1, arch.REG_NONE, 0, false, false},
+	{"lr", 16, arch.REG_NONE, 0, false, false},
+	{"sp", 32, arch.REG_NONE, 0, false, false},
 }
 
 @(private = "file")
@@ -435,6 +435,46 @@ ssa_run_sub_registers :: proc(t: ^testing.T) {
 	expect_reg(t, x, A, 0xAABB33CC)
 	expect_reg(t, x, Q, 0xAABB3311)
 	expect_reg(t, x, B, 0xCC)
+}
+
+// The registers, but writes to ah and z order memory accesses.
+@(private = "file")
+ordered_registers :: proc() -> []arch.Register {
+	registers := slice.clone(fake_registers[:], context.temp_allocator)
+	registers[AH].write_orders_memory = true
+	registers[Z].write_orders_memory = true
+	return registers
+}
+
+@(test)
+ssa_run_ordered_writes :: proc(t: ^testing.T) {
+	w: World
+	world_init(&w, {
+		ins(set(Z, k(1, 1)), store(DATA, k(0x100, 16), reg(B)), set(AH, reg(B)), op(.ZExt, tmp(0), reg(Z)), set(C, tmp(0))),
+		ins(set(Z, k(0, 1)), branch(0x40)),      // the new value decides
+		call(0x12, k(0x15, 16)),                 // the callee gets the flag as it is
+		ins(set(Z, k(1, 1)), set(Z, k(0, 1)), set(Z, k(1, 1))), // the last one counts
+		ret(),
+		ins(op(.ZExt, reg(Q), reg(Z)), set(AH, k(0x77)), load(reg(B), DATA, k(0x100, 16))),
+		ret(),
+	})
+	defer world_destroy(&w)
+	w.arch.registers = ordered_registers()
+	ir.write_reg(&w.m, A, 0xAABBCCDD)
+	ir.write_reg(&w.m, B, 0x12)
+	ir.write_reg(&w.m, Q, 9)
+	r, x := run_world(t, &w, {0x10, 0x15})
+	expect_end(t, r, .Reached_Stop, DONE, 0)
+	expect_reg(t, x, A, 0xAABB77DD)
+	expect_reg(t, x, C, 1)
+	expect_reg(t, x, Q, 0)
+	expect_reg(t, x, Z, 1)
+	expect_reg(t, x, B, 0x12)
+	steps := 0
+	for _, f in w.fns.built do for v in f.values do if v.kind == .Ordered_Write do steps += 1
+	testing.expect_value(t, steps, 7)
+	testing.expect_value(t, x.m.intrinsics, 0)
+	free_all(context.temp_allocator)
 }
 
 @(test)
@@ -1369,6 +1409,8 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 		world_init(&w, code)
 		defer world_destroy(&w)
 		gen_program(t, &w, code)
+		// Some registers are written in steps of their own, which must change nothing.
+		if seed % 2 == 0 do w.arch.registers = ordered_registers()
 
 		// Every target of a call is a function, some without an SSA form, and a few more are.
 		entries := make([dynamic]u64, context.temp_allocator)
