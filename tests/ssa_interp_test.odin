@@ -1622,6 +1622,82 @@ ssa_run_avr_functions :: proc(t: ^testing.T) {
 	testing.expect(t, ends[.Reached_Stop] > 200)
 }
 
+// The corpus has only 0 in RAMPZ and EIND, and no intrinsics before main returns. Here calls and returns hand over
+// other values, between forms and, with some of the functions left to it, the flat IR.
+@(test)
+ssa_run_avr_rampz_and_eind :: proc(t: ^testing.T) {
+	MAIN :: BASE
+	READ :: BASE + 0x20
+	FAR  :: u64(0x20000)
+	profile, known := avr.find_profile("atmega2560")
+	if !testing.expect(t, known) do return
+	f: Fixture
+	defer fixture_destroy(&f)
+	fixture_init(&f, {
+		// MAIN:
+		enc_ri(LDI, 16, 1), enc_ri(LDI, 17, 1),
+		0xBE0B | 16 << 4, // out RAMPZ, r16
+		0xBE0C | 17 << 4, // out EIND, r17
+		enc_ri(LDI, 30, 0xFF), enc_ri(LDI, 31, 0xFF),
+		0x940E, u16(READ / 2), // call READ
+		enc_ri(LDI, 30, 0), enc_ri(LDI, 31, 0),
+		0x9519, // eicall: to FAR
+		0xB60C | 24 << 4, // in r24, EIND
+		0xB60B | 25 << 4, // in r25, RAMPZ
+		0x95A8, // wdr
+		0x9508, // ret
+		0x0000,
+		// READ:
+		0x9007 | 20 << 4, // elpm r20, Z+: the last byte before FAR, and RAMPZ is 2 then
+		0x9006 | 21 << 4, // elpm r21, Z
+		0x9508, // ret
+	}, avr.config_for(profile))
+	far := []u16{
+		0xAA55, // data for READ
+		// FAR:
+		0xB60B | 22 << 4, // in r22, RAMPZ
+		0xB60C | 23 << 4, // in r23, EIND
+		enc_ri(LDI, 18, 3),
+		0xBE0C | 18 << 4, // out EIND, r18
+		0x9508, // ret
+	}
+	data := make([]u8, len(far) * 2)
+	for w, i in far do data[2 * i], data[2 * i + 1] = u8(w), u8(w >> 8)
+	loader.add_segment(&f.bin.memory, {space = avr.PMEM, base = FAR - 2, data = data, perms = {.Read, .Exec}})
+
+	entries := [?]u64{MAIN, READ, FAR}
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	for entry in entries {
+		_, err := facts.set_user(&fs, facts.make_key(.Function_Entry, facts.code(entry)), facts.Entry_Info{is_entry = true})
+		testing.expect_value(t, err, facts.Error.None)
+	}
+	a: functions.Analysis
+	functions.analysis_init(&a, &fs)
+	defer functions.analysis_destroy(&a)
+	err := functions.update(&a, &f.store, &fs)
+	if !testing.expectf(t, err.kind == .None, "%v", err) do return
+
+	SP_TOP :: u64(0x21FF)
+	for i in 0 ..< u64(3) do poke(&f, SP_TOP - i, u8(RETURN_SENTINEL / 2 >> (8 * i)))
+	set_sp(&f, SP_TOP - 3)
+	for from_flat in 0 ..< 1 << len(entries) {
+		forms := Ssa_Functions{s = &f.store, fns = &a.fns}
+		defer ssa_functions_destroy(&forms)
+		for entry, i in entries do if from_flat >> uint(i) & 1 != 0 do forms.built[entry] = nil
+		r, x, _ := run_both(t, &f.store, ssa_functions_lookup, &forms, &f.m, MAIN, {RETURN_SENTINEL, SP_TOP}, 1000)
+		testing.expectf(t, r.end == .Reached_Stop && (r.flat_steps > 0) == (from_flat != 0), "%03b: %v", from_flat, r)
+		testing.expect_value(t, forms.failed, 0)
+		testing.expect_value(t, x.m.intrinsics, 1)
+		// r20 to r25: the two bytes, RAMPZ and EIND in FAR, EIND and RAMPZ at the end
+		for want, i in ([?]u64{0xAA, 0x6B, 2, 1, 3, 2}) {
+			got := ir.read_reg(&x.m, arch.Reg_Id(20 + i))
+			testing.expectf(t, got == want, "%03b: r%d is %x, want %x", from_flat, 20 + i, got, want)
+		}
+	}
+}
+
 // --- the Fibonacci programs ---------------------------------------------------------------------
 
 // As the tests in fib_test.odin, but from the SSA forms, and with nothing left for the flat IR.

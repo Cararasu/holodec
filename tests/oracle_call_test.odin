@@ -10,6 +10,9 @@
 // IR cannot lift or execute it, or simavr refuses it or crashes in it) is not
 // counted, and the PC is its address, on both sides.
 //
+// Every call then runs a third time, in SSA form (ssa_call_test.odin), and must agree with
+// both. That file makes the same calls without simavr, too.
+//
 // The IR side loads the .hex and takes symbol addresses from the .sym file
 // (avr-nm). Follow-up: switch to the ELF loader once the elf stream has landed.
 package tests
@@ -107,7 +110,6 @@ oracle_call_backing :: proc(user: rawptr, space: arch.Space_Id, addr: u64) -> (u
 // `min_sp` is given, the lowest SP after a step. A step that cannot be lifted or
 // executed is not counted and leaves `end_pc` at its address, as a crash in the
 // harness does.
-@(private="file")
 oracle_call_run :: proc(x: ^Oracle_Call_Ir, pc, stop: u64, max_steps: int,
 	min_sp: ^u64 = nil) -> (end_pc: u64, steps: int, res: blocks.Run_Result) {
 	end_pc = pc
@@ -125,31 +127,21 @@ oracle_call_run :: proc(x: ^Oracle_Call_Ir, pc, stop: u64, max_steps: int,
 	}
 }
 
-// Runs a call request through the IR exactly as the harness does (see the `call`
-// op in tools/oracle/avr_oracle.c) and answers in the harness's shape. Strings and
-// slices are allocated with `allocator`.
-oracle_ir_call :: proc(x: ^Oracle_Call_Ir, req: Oracle_Call_Request,
-	allocator := context.allocator) -> (r: Oracle_Call_Response) {
-	m := &x.m
-	r.id = req.id
+// simavr's reset: registers, RAM and SREG zero, SP = ramend. The PC is 0 then.
+oracle_call_reset :: proc(x: ^Oracle_Call_Ir, m: ^ir.Machine) {
 	for &v in m.regs do v = 0
 	clear(&m.written)
 	m.intrinsics = 0
-	// simavr's reset: registers, RAM and SREG zero, SP = ramend, PC 0.
 	ir.write_reg(m, avr.SP, u64(x.ramend))
-	pc, steps, res := oracle_call_run(x, 0, u64(req.init_until), ORACLE_CALL_INIT_MAX_STEPS)
-	r.init_steps = steps
-	if res != .Reached_Stop {
-		r.error = fmt.aprintf("IR init stopped with %v at 0x%x after %d steps", res, pc, steps,
-			allocator = allocator)
-		return
-	}
+}
 
+// Sets the arguments, r1 and the return address for the call. Returns SP at the entry.
+oracle_call_enter :: proc(x: ^Oracle_Call_Ir, m: ^ir.Machine, req: Oracle_Call_Request) -> (sp: u64) {
 	for w in req.args {
 		for b, j in w.bytes do ir.write_reg(m, arch.Reg_Id(w.addr + j), u64(b))
 	}
 	ir.write_reg(m, arch.Reg_Id(1), 0) // avr-gcc's zero register
-	sp := ir.read_reg(m, avr.SP)
+	sp = ir.read_reg(m, avr.SP)
 	for b, i in req.stack {
 		ir.write_byte(m, avr.DMEM, (sp - u64(len(req.stack)) + 1 + u64(i)) & 0xFFFF, b)
 	}
@@ -160,8 +152,46 @@ oracle_ir_call :: proc(x: ^Oracle_Call_Ir, req: Oracle_Call_Request,
 	}
 	sp = (sp - u64(x.cfg.profile.pc_bytes)) & 0xFFFF
 	ir.write_reg(m, avr.SP, sp)
+	return
+}
 
-	min_sp := sp
+// The registers of the machine, the dump range, and the stack from `stack_lo` to ramend.
+oracle_call_collect :: proc(x: ^Oracle_Call_Ir, m: ^ir.Machine, req: Oracle_Call_Request, stack_lo: int,
+	r: ^Oracle_Call_Response, allocator := context.allocator) {
+	for i in 0 ..< 32 do r.regs[i] = u8(ir.read_reg(m, arch.Reg_Id(i)))
+	r.sp = u16(ir.read_reg(m, avr.SP))
+	r.rampz = u8(ir.read_reg(m, avr.RAMPZ))
+	r.eind = u8(ir.read_reg(m, avr.EIND))
+	r.sreg = 0
+	for f in avr.Flag do r.sreg |= u8(ir.read_reg(m, avr.flag_reg(f)) & 1) << u8(f)
+	r.data = make([]Oracle_Window, 2, allocator)
+	r.data[0] = oracle_call_ir_window(m, req.dump_lo, req.dump_hi, allocator)
+	r.data[1] = oracle_call_ir_window(m, stack_lo, x.ramend + 1, allocator)
+}
+
+// Runs a call request through the IR exactly as the harness does (see the `call`
+// op in tools/oracle/avr_oracle.c) and answers in the harness's shape. Strings and
+// slices are allocated with `allocator`. The loads and stores of the call itself go to
+// `accesses`, if given.
+oracle_ir_call :: proc(x: ^Oracle_Call_Ir, req: Oracle_Call_Request,
+	allocator := context.allocator, accesses: ^[dynamic]ir.Access = nil) -> (r: Oracle_Call_Response) {
+	m := &x.m
+	r.id = req.id
+	oracle_call_reset(x, m)
+	pc, steps, res := oracle_call_run(x, 0, u64(req.init_until), ORACLE_CALL_INIT_MAX_STEPS)
+	r.init_steps = steps
+	if res != .Reached_Stop {
+		r.error = fmt.aprintf("IR init stopped with %v at 0x%x after %d steps", res, pc, steps,
+			allocator = allocator)
+		return
+	}
+
+	min_sp := oracle_call_enter(x, m, req)
+	if accesses != nil {
+		clear(accesses)
+		m.observer, m.observer_user = oracle_call_record, accesses
+	}
+	defer m.observer, m.observer_user = nil, nil
 	pc, steps, res = oracle_call_run(x, u64(req.entry), u64(req.sentinel), req.max_steps, &min_sp)
 	r.steps = steps
 	r.pc = int(pc)
@@ -175,18 +205,15 @@ oracle_ir_call :: proc(x: ^Oracle_Call_Ir, req: Oracle_Call_Request,
 		r.result = "crashed"
 		r.reason = fmt.aprintf("IR execution error at 0x%x", pc, allocator = allocator)
 	}
-	for i in 0 ..< 32 do r.regs[i] = u8(ir.read_reg(m, arch.Reg_Id(i)))
-	r.sp = u16(ir.read_reg(m, avr.SP))
-	r.rampz = u8(ir.read_reg(m, avr.RAMPZ))
-	r.eind = u8(ir.read_reg(m, avr.EIND))
-	for f in avr.Flag do r.sreg |= u8(ir.read_reg(m, avr.flag_reg(f)) & 1) << u8(f)
-	// The dump range and the stack, as the harness bounds it: from the lowest byte a
-	// push or call can have written, not below RAM, to ramend.
-	stack_lo := max(int(min_sp) + 1, x.ramstart)
-	r.data = make([]Oracle_Window, 2, allocator)
-	r.data[0] = oracle_call_ir_window(m, req.dump_lo, req.dump_hi, allocator)
-	r.data[1] = oracle_call_ir_window(m, stack_lo, x.ramend + 1, allocator)
+	// The harness bounds the stack so: from the lowest byte a push or call can have
+	// written, not below RAM, to ramend.
+	oracle_call_collect(x, m, req, max(int(min_sp) + 1, x.ramstart), &r, allocator)
 	return
+}
+
+@(private="file")
+oracle_call_record :: proc(user: rawptr, access: ir.Access) {
+	append((^[dynamic]ir.Access)(user), access)
 }
 
 @(private="file")
@@ -251,6 +278,137 @@ oracle_call_abi :: proc(f: Corpus_Function, values: []i128,
 	return wins[:], st[:]
 }
 
+// What is called: the manifest's functions with their inputs.
+Oracle_Call_Plan :: struct {
+	fns:        []Corpus_Function,
+	programs:   []string,   // in manifest order
+	inputs:     [][][]i128, // per function, per call: the argument values
+	skips:      []Corpus_Skip,
+	calls:      int, // per function, level and device
+	seed:       u64,
+	max_report: int,
+}
+
+// The number of calls and the seed can be changed by the environment.
+oracle_call_is_default :: proc(p: ^Oracle_Call_Plan) -> bool {
+	return p.calls >= ORACLE_DEFAULT_CALLS && p.seed == ORACLE_DEFAULT_SEED
+}
+
+// Everything is allocated in `keep`, an arena. Needs corpus/out.
+oracle_call_plan :: proc(t: ^testing.T, keep: runtime.Allocator) -> (p: Oracle_Call_Plan, ok: bool) {
+	calls_ok, seed_ok, mr_ok: bool
+	p.calls, calls_ok = oracle_calls()
+	p.seed, seed_ok = oracle_seed()
+	p.max_report, mr_ok = oracle_max_report()
+	testing.expectf(t, calls_ok && seed_ok && mr_ok, "%s, %s or %s is malformed",
+		ORACLE_ENV_CALLS, ORACLE_ENV_SEED, ORACLE_ENV_MAX_REPORT) or_return
+
+	manifest_text := corpus_read(t, CORPUS_MANIFEST, keep) or_return
+	merr: Corpus_Manifest_Error
+	p.fns, merr = corpus_parse_manifest(manifest_text, keep)
+	testing.expectf(t, merr.kind == .None, "%s:%d: %v", CORPUS_MANIFEST, merr.line, merr.kind) or_return
+	toolchain_text := corpus_read(t, CORPUS_TOOLCHAIN, keep) or_return
+	sok: bool
+	p.skips, sok = corpus_parse_skips(toolchain_text, keep)
+	testing.expectf(t, sok, "%s: malformed skip line", CORPUS_TOOLCHAIN) or_return
+
+	// A function's inputs are the same everywhere.
+	programs := make([dynamic]string, keep)
+	p.inputs = make([][][]i128, len(p.fns), keep)
+	for f, fi in p.fns {
+		found := false
+		for name in programs do found ||= name == f.program
+		if !found do append(&programs, f.program)
+		rs: rand.Xoshiro256_Random_State
+		gen := rand.xoshiro256_random_generator(&rs)
+		rand.reset_u64(oracle_call_seed(p.seed, f.program, f.name), gen)
+		p.inputs[fi] = make([][]i128, p.calls, keep)
+		for k in 0 ..< p.calls {
+			p.inputs[fi][k] = make([]i128, len(f.args), keep)
+			for a, ai in f.args do p.inputs[fi][k][ai] = oracle_call_value(a, gen)
+		}
+	}
+	p.programs = programs[:]
+	return p, true
+}
+
+// A symbol's address; data symbols without avr-gcc's offset.
+oracle_call_symbol :: proc(t: ^testing.T, syms: []Corpus_Symbol,
+	name, path: string) -> (addr: int, ok: bool) {
+	s, found := corpus_symbol_lookup(syms, name)
+	if !testing.expectf(t, found, "%s: no symbol %s", path, name) do return 0, false
+	return int(s.addr - ORACLE_DATA_OFFSET) if s.addr >= ORACLE_DATA_OFFSET else int(s.addr), true
+}
+
+// One corpus binary with the calls to make in it.
+Oracle_Call_Build :: struct {
+	program, level: string,
+	elf_path:       string,
+	x:              ^Oracle_Call_Ir,
+	syms:           []Corpus_Symbol,
+	main_addr:      int,
+	reqs:           []Oracle_Call_Request,
+	owner:          []int, // the function of each request, in Oracle_Call_Plan.fns
+}
+
+// Everything is allocated in `allocator`, an arena the caller resets, but b.x needs
+// oracle_call_ir_destroy, also if ok is false. Without requests there is nothing to call.
+oracle_call_load :: proc(t: ^testing.T, p: ^Oracle_Call_Plan, dev: Corpus_Device, cfg: avr.Config,
+	flashend, ramstart, ramend: int, program, level: string,
+	allocator: runtime.Allocator) -> (b: Oracle_Call_Build, ok: bool) {
+	context.allocator = allocator
+	b = {program = program, level = level, x = new(Oracle_Call_Ir)}
+	sym_path := corpus_output_path(dev, program, level, "sym")
+	hex_path := corpus_output_path(dev, program, level, "hex")
+	b.elf_path = corpus_output_path(dev, program, level, "elf")
+	sym_text := corpus_read(t, sym_path) or_return
+	line: int
+	sok: bool
+	b.syms, line, sok = corpus_parse_sym(sym_text)
+	testing.expectf(t, sok, "%s:%d: malformed line", sym_path, line) or_return
+	hex_text := corpus_read(t, hex_path) or_return
+	b.main_addr = oracle_call_symbol(t, b.syms, "main", sym_path) or_return
+	data_start := oracle_call_symbol(t, b.syms, "__data_start", sym_path) or_return
+	bss_end := oracle_call_symbol(t, b.syms, "__bss_end", sym_path) or_return
+	ierr := oracle_call_ir_init(b.x, hex_text, cfg, flashend, ramstart, ramend)
+	testing.expectf(t, ierr.kind == .None, "%s:%d: %v", hex_path, ierr.line, ierr.kind) or_return
+
+	reqs := make([dynamic]Oracle_Call_Request)
+	owner := make([dynamic]int)
+	for f, fi in p.fns {
+		if f.program != program || dev not_in f.devices do continue
+		entry := oracle_call_symbol(t, b.syms, f.name, sym_path) or_continue
+		for values in p.inputs[fi] {
+			args, stack := oracle_call_abi(f, values)
+			append(&reqs, Oracle_Call_Request {
+				id = len(reqs), elf = b.elf_path, mcu = corpus_device_names[dev],
+				// The last flash word: inside flash on both sides, never code in the corpus.
+				init_until = b.main_addr, entry = entry, sentinel = flashend + 1 - 2,
+				max_steps = ORACLE_CALL_MAX_STEPS,
+				args = args, stack = stack, dump_lo = data_start, dump_hi = bss_end,
+			})
+			append(&owner, fi)
+		}
+	}
+	b.reqs, b.owner = reqs[:], owner[:]
+	return b, true
+}
+
+// "prog/f-O2 on atmega328p, seed 42, input 3: f(1, 2)" for the request `i`.
+oracle_call_title :: proc(b: ^strings.Builder, p: ^Oracle_Call_Plan, x: ^Oracle_Call_Build, i: int) {
+	fi := x.owner[i]
+	k := i
+	for k > 0 && x.owner[k - 1] == fi do k -= 1
+	f := p.fns[fi]
+	fmt.sbprintf(b, "%s/%s-%s on %s, seed %d, input %d: %s(", x.program, f.name, x.level,
+		x.reqs[i].mcu, p.seed, i - k, f.name)
+	for v, j in p.inputs[fi][i - k] {
+		if j > 0 do strings.write_string(b, ", ")
+		fmt.sbprintf(b, "%v", v)
+	}
+	strings.write_string(b, ")")
+}
+
 // --- comparison and report ---------------------------------------------------------
 
 @(private="file")
@@ -268,7 +426,6 @@ oracle_call_result_text :: proc(r: ^Oracle_Call_Response) -> string {
 // Writes a table row for every compared field that differs and returns their
 // number. With `outcome`, the result kind, step counts and the harness log count
 // too; without, only the machine state (for the bisection).
-@(private="file")
 oracle_call_diffs :: proc(b: ^strings.Builder, cfg: avr.Config, o, r: ^Oracle_Call_Response,
 	outcome: bool) -> (n: int) {
 	if outcome {
@@ -453,15 +610,12 @@ Oracle_Call_Run :: struct {
 	flashend:   int,
 	ramstart:   int,
 	ramend:     int,
-	sentinel:   int,
-	seed:       u64,
-	max_report: int,
-	fns:        []Corpus_Function,
-	inputs:     [][][]i128, // per function, per call: the argument values
+	plan:       ^Oracle_Call_Plan,
 	reported:   []int,      // failures per function on this device
 	use:        []Oracle_Call_Allow_Use, // per oracle_call_allow_list entry
 
 	binaries, calls, steps, init_steps, mismatches, not_returned, allowed: int,
+	ssa:        Ssa_Call_Counts,
 }
 
 // A failed call: its report so far, finished with a bisection after its batch.
@@ -474,15 +628,6 @@ Oracle_Call_Failure :: struct {
 	not_returned: bool,
 }
 
-// A symbol's address; data symbols without avr-gcc's offset.
-@(private="file")
-oracle_call_symbol :: proc(t: ^testing.T, syms: []Corpus_Symbol,
-	name, path: string) -> (addr: int, ok: bool) {
-	s, found := corpus_symbol_lookup(syms, name)
-	if !testing.expectf(t, found, "%s: no symbol %s", path, name) do return 0, false
-	return int(s.addr - ORACLE_DATA_OFFSET) if s.addr >= ORACLE_DATA_OFFSET else int(s.addr), true
-}
-
 // Runs every manifest function of `program` at `level` on the run's device: all
 // its calls in one batch, then the IR, then the bisections of the failures that
 // are reported or that an allow-list entry may explain. Everything is allocated in
@@ -493,79 +638,43 @@ oracle_call_binary :: proc(run: ^Oracle_Call_Run, program, level: string,
 	allocator: runtime.Allocator) -> bool {
 	context.allocator = allocator
 	t := run.t
-	sym_path := corpus_output_path(run.dev, program, level, "sym")
-	hex_path := corpus_output_path(run.dev, program, level, "hex")
-	elf_path := corpus_output_path(run.dev, program, level, "elf")
-	sym_text, serr := os.read_entire_file(sym_path, allocator)
-	if !testing.expectf(t, serr == nil, "cannot read %s: %v", sym_path, serr) do return true
-	syms, line, sok := corpus_parse_sym(string(sym_text))
-	if !testing.expectf(t, sok, "%s:%d: malformed line", sym_path, line) do return true
-	hex_text, herr := os.read_entire_file(hex_path, allocator)
-	if !testing.expectf(t, herr == nil, "cannot read %s: %v", hex_path, herr) do return true
-	main_addr, ok_main := oracle_call_symbol(t, syms, "main", sym_path)
-	data_start, ok_data := oracle_call_symbol(t, syms, "__data_start", sym_path)
-	bss_end, ok_bss := oracle_call_symbol(t, syms, "__bss_end", sym_path)
-	if !ok_main || !ok_data || !ok_bss do return true
-
-	x := new(Oracle_Call_Ir)
-	defer oracle_call_ir_destroy(x)
-	ierr := oracle_call_ir_init(x, string(hex_text), run.cfg, run.flashend, run.ramstart, run.ramend)
-	if !testing.expectf(t, ierr.kind == .None, "%s:%d: %v", hex_path, ierr.line, ierr.kind) {
-		return true
-	}
-
-	reqs := make([dynamic]Oracle_Call_Request)
-	owner := make([dynamic]int) // the function of each request
-	for f, fi in run.fns {
-		if f.program != program || run.dev not_in f.devices do continue
-		entry, found := oracle_call_symbol(t, syms, f.name, sym_path)
-		if !found do continue
-		for values in run.inputs[fi] {
-			args, stack := oracle_call_abi(f, values)
-			append(&reqs, Oracle_Call_Request {
-				id = len(reqs), elf = elf_path, mcu = run.mcu,
-				init_until = main_addr, entry = entry, sentinel = run.sentinel,
-				max_steps = ORACLE_CALL_MAX_STEPS,
-				args = args, stack = stack, dump_lo = data_start, dump_hi = bss_end,
-			})
-			append(&owner, fi)
-		}
-	}
-	if len(reqs) == 0 do return true
+	build, ok := oracle_call_load(t, run.plan, run.dev, run.cfg, run.flashend, run.ramstart, run.ramend,
+		program, level, allocator)
+	defer oracle_call_ir_destroy(build.x)
+	if !ok || len(build.reqs) == 0 do return true
+	x, reqs, owner, elf_path := build.x, build.reqs, build.owner, build.elf_path
 	run.binaries += 1
 
-	resps, err := oracle_call_batch(run.c, reqs[:])
+	resps, err := oracle_call_batch(run.c, reqs)
 	if !testing.expectf(t, err == .None, "%s: call batch: %v (%v) %s", elf_path, err, run.c.err_os,
 		run.c.err_line) {
 		return false
 	}
+	forms: Ssa_Calls
+	defer ssa_calls_destroy(&forms)
+	forms_ok := ssa_calls_init(t, &forms, &build, &run.ssa, false)
 	failures := make([dynamic]Oracle_Call_Failure)
 	b := strings.builder_make()
 	table := strings.builder_make()
 	for &o, i in resps {
 		req := reqs[i]
-		r := oracle_ir_call(x, req)
+		r := oracle_ir_call(x, req, allocator, &forms.flat)
+		if forms_ok do ssa_calls_check(&forms, run.plan, i, &r, &o)
 		run.calls += 1
 		run.steps += o.steps
 		run.init_steps += o.init_steps
 		fi := owner[i]
-		f := run.fns[fi]
+		f := run.plan.fns[fi]
 		allow := oracle_call_allow_find(run.mcu, program, level, f.name)
 		if allow >= 0 do run.use[allow].applied += 1
 		strings.builder_reset(&table)
 		n := oracle_call_diffs(&table, run.cfg, &o, &r, true)
 		if n == 0 && o.result == "returned" do continue
 
-		k := i
-		for k > 0 && owner[k - 1] == fi do k -= 1
 		strings.builder_reset(&b)
-		fmt.sbprintf(&b, "mismatch %s/%s-%s on %s, seed %d, input %d: %s(", program, f.name, level,
-			run.mcu, run.seed, i - k, f.name)
-		for v, j in run.inputs[fi][i - k] {
-			if j > 0 do strings.write_string(&b, ", ")
-			fmt.sbprintf(&b, "%v", v)
-		}
-		strings.write_string(&b, ")\n")
+		strings.write_string(&b, "mismatch ")
+		oracle_call_title(&b, run.plan, &build, i)
+		strings.write_string(&b, "\n")
 		if n == 0 {
 			fmt.sbprintf(&b, "  both sides: %s after %d steps (a corpus function must return)\n",
 				oracle_call_result_text(&o), o.steps)
@@ -583,7 +692,7 @@ oracle_call_binary :: proc(run: ^Oracle_Call_Run, program, level: string,
 	// After the batch: a bisection talks to the harness, which ends the batch's answers.
 	for fl in failures {
 		fi := owner[fl.req]
-		shown := run.reported[fi] < run.max_report
+		shown := run.reported[fi] < run.plan.max_report
 		strings.builder_reset(&b)
 		strings.write_string(&b, fl.report)
 		d: Oracle_Call_Divergence
@@ -625,14 +734,6 @@ oracle_corpus_functions_agree :: proc(t: ^testing.T) {
 	if !oracle_start(t, &c) do return
 	defer testing.expect(t, oracle_close(&c), "the harness did not exit cleanly")
 
-	calls, calls_ok := oracle_calls()
-	seed, seed_ok := oracle_seed()
-	max_report, mr_ok := oracle_max_report()
-	if !testing.expectf(t, calls_ok && seed_ok && mr_ok, "%s, %s or %s is malformed",
-		ORACLE_ENV_CALLS, ORACLE_ENV_SEED, ORACLE_ENV_MAX_REPORT) {
-		return
-	}
-
 	arena: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "arena") do return
 	defer virtual.arena_destroy(&arena)
@@ -641,33 +742,8 @@ oracle_corpus_functions_agree :: proc(t: ^testing.T) {
 	if !testing.expect(t, virtual.arena_init_growing(&batch_arena) == nil, "batch arena") do return
 	defer virtual.arena_destroy(&batch_arena)
 
-	manifest_text, rerr := os.read_entire_file(CORPUS_MANIFEST, keep)
-	if !testing.expectf(t, rerr == nil, "cannot read %s: %v", CORPUS_MANIFEST, rerr) do return
-	fns, merr := corpus_parse_manifest(string(manifest_text), keep)
-	if !testing.expectf(t, merr.kind == .None, "%s:%d: %v", CORPUS_MANIFEST, merr.line, merr.kind) {
-		return
-	}
-	toolchain_text, terr := os.read_entire_file(CORPUS_TOOLCHAIN, keep)
-	if !testing.expectf(t, terr == nil, "cannot read %s: %v", CORPUS_TOOLCHAIN, terr) do return
-	skips, sok := corpus_parse_skips(string(toolchain_text), keep)
-	if !testing.expectf(t, sok, "%s: malformed skip line", CORPUS_TOOLCHAIN) do return
-
-	// Programs in manifest order; a function's inputs are the same everywhere.
-	programs := make([dynamic]string, keep)
-	inputs := make([][][]i128, len(fns), keep)
-	for f, fi in fns {
-		found := false
-		for p in programs do found ||= p == f.program
-		if !found do append(&programs, f.program)
-		rs: rand.Xoshiro256_Random_State
-		gen := rand.xoshiro256_random_generator(&rs)
-		rand.reset_u64(oracle_call_seed(seed, f.program, f.name), gen)
-		inputs[fi] = make([][]i128, calls, keep)
-		for k in 0 ..< calls {
-			inputs[fi][k] = make([]i128, len(f.args), keep)
-			for a, ai in f.args do inputs[fi][k][ai] = oracle_call_value(a, gen)
-		}
-	}
+	plan, plan_ok := oracle_call_plan(t, keep)
+	if !plan_ok do return
 
 	total_calls, total_mismatches := 0, 0
 	start := time.tick_now()
@@ -684,22 +760,24 @@ oracle_corpus_functions_agree :: proc(t: ^testing.T) {
 			"%s: the harness has a %d-byte PC, the Config %d", mcu, info.pc_bytes, cfg.profile.pc_bytes) {
 			continue
 		}
+		// So the calls without simavr are the same.
+		p := cfg.profile
+		testing.expectf(t, info.flashend + 1 == int(p.flash_bytes) && info.ramstart == int(p.ram_start) &&
+			info.ramend == int(p.ram_end), "%s: the harness has other bounds than the profile: %v", mcu, info)
 		run := Oracle_Call_Run {
 			t = t, c = &c, dev = dev, mcu = mcu, cfg = cfg,
 			flashend = info.flashend, ramstart = info.ramstart, ramend = info.ramend,
-			// The last flash word: inside flash on both sides, never code in the corpus.
-			sentinel = info.flashend + 1 - 2,
-			seed = seed, max_report = max_report, fns = fns, inputs = inputs,
-			reported = make([]int, len(fns), keep),
+			plan = &plan,
+			reported = make([]int, len(plan.fns), keep),
 			use = make([]Oracle_Call_Allow_Use, len(oracle_call_allow_list), keep),
 		}
 		n_functions, n_skipped := 0, 0
-		for f in fns {
+		for f in plan.fns {
 			if dev in f.devices do n_functions += 1
 		}
 		dev_start := time.tick_now()
-		for program in programs {
-			if corpus_is_skipped(skips, dev, program) {
+		for program in plan.programs {
+			if corpus_is_skipped(plan.skips, dev, program) {
 				n_skipped += 1
 				continue
 			}
@@ -714,9 +792,12 @@ oracle_corpus_functions_agree :: proc(t: ^testing.T) {
 			"%d failed calls (%d did not return), %d allowed, %d inputs per function, " +
 			"seed %d, %.1f s",
 			mcu, n_functions, run.binaries, n_skipped, run.calls, run.steps, run.init_steps,
-			run.mismatches, run.not_returned, run.allowed, calls, seed,
+			run.mismatches, run.not_returned, run.allowed, plan.calls, plan.seed,
 			time.duration_seconds(time.tick_since(dev_start)))
-		default_run := calls >= ORACLE_DEFAULT_CALLS && seed == ORACLE_DEFAULT_SEED
+		ssa_calls_expect(t, &plan, dev, &run.ssa, false)
+		testing.expectf(t, run.ssa.with_simavr == run.calls, "%s: %d of %d calls in SSA form were compared with simavr",
+			mcu, run.ssa.with_simavr, run.calls)
+		default_run := oracle_call_is_default(&plan)
 		if use := oracle_call_allow_expect_used(t, mcu, run.use, default_run); use != "" {
 			log.infof("%s: call allow-list use (checked: %v):%s", mcu, default_run, use)
 		}
@@ -727,7 +808,7 @@ oracle_corpus_functions_agree :: proc(t: ^testing.T) {
 		time.duration_seconds(time.tick_since(start)))
 	testing.expectf(t, total_mismatches == 0, "%d calls differ between simavr and the IR or " +
 		"did not return (at most %d reported per function and device)", total_mismatches,
-		max_report)
+		plan.max_report)
 	testing.expectf(t, total_calls > 0, "no calls were made")
 }
 

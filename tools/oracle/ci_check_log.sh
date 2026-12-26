@@ -62,6 +62,7 @@ for mcu in atmega328p atmega2560; do
 done
 for mcu in atmega328p atmega2560 attiny85; do
 	need "call mode $mcu" "$mcu: [0-9]+ functions in [1-9][0-9]* binaries .*, [1-9][0-9]* calls compared"
+	need "calls in SSA form $mcu" "$mcu in SSA form: .* calls compared with the flat IR, [1-9][0-9]* with simavr, 0 differ"
 done
 # tests/objdump_test.odin and tests/corpus_test.odin: every built file checked.
 need "objdump" "objdump: $listings listings, [1-9][0-9]* instructions"

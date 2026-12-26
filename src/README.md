@@ -1137,6 +1137,17 @@ Package `session` decides which file that is.
     program and its seed.
   * `ssa_run_avr_functions`: every function of `media_unit_fw.hex` and of some corpus builds, called with
     random registers and memory. `ssa_run_fibonacci_*`: the Fibonacci functions, with nothing left to the flat IR.
+    `ssa_run_avr_rampz_and_eind`: calls and returns with values in RAMPZ and EIND, which are always 0 in the corpus.
+* `ssa_calls_agree_<device>` (`tests/ssa_call_test.odin`): the exit criterion of phase 3, without simavr. All
+  calls of `oracle_corpus_functions_agree` below, 7200 per device, and each of the 80 programs per device from reset
+  until `main` returns, in SSA form and from the flat IR. End address, registers, all written memory and the loads
+  and stores with their order and values must agree. `HOLODEC_ORACLE_CALLS` and `HOLODEC_ORACLE_SEED` work here, too.
+  * The forms come from the analysis of the `.elf` with its symbols, as in a session, and each is validated, places
+    included, when a run first comes to it.
+  * The test fails if a call leaves a single instruction to the flat IR, except `dense` of switch_dense: the
+    targets of its jump table are not known, so the cases run from the flat IR, on the attiny85 at -Os with
+    `__mulhi3`, which only a case calls. That is 80 of the 7200 calls per device, and 0.02% of the instructions,
+    and in the whole programs 33 to 38 instructions per device, all in the 5 builds of switch_dense.
 * `decode_matches_thesis_*`: disassembly matches the listings from the thesis, which came from
   an independent disassembler.
 * Per-instruction tests with flag values from the AVR instruction set manual.
@@ -1201,6 +1212,9 @@ Against simavr 1.6 and avr-objdump (roadmap 1.2):
   reset to `main`, set the arguments as avr-gcc passes them, then run until the function
   returns. Result, step count, registers, SREG, SP, `.data`/`.bss` and the stack are compared.
   A failed call is bisected to the first step where the two differ.
+  Every call then runs in SSA form, too, and is compared with the flat IR as in `ssa_calls_agree_*` and with
+  simavr's answer. Only the step count and the lowest stack pointer, which bounds the stack that is compared, are
+  those of the flat run: an SSA run counts values and has the stack pointer only where a function is left.
 * `disassembly_matches_objdump`: every `corpus/out/*/*.lst` (`avr-objdump -d -z`) against
   `avr.format`, line by line, after the seven normalisation rules of `objdump_rules` in
   `tests/objdump_test.odin`: `Whitespace`, `Comment`, `Relative`, `Hex_Case`, `Invalid_Word`,
