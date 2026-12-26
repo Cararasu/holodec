@@ -2,7 +2,10 @@ package tests
 
 import "core:fmt"
 import "core:log"
+import "core:math/rand"
+import "core:mem/virtual"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -186,108 +189,16 @@ place :: proc(f: ^ssa.Function, kind: ssa.Place_Kind, addr: u64, reg: arch.Reg_I
 	return ok ? p.value : ssa.NO_VALUE
 }
 
-// What has to hold for every function, as far as it shows without following dominance: every
-// argument is alive and knows its user, and is computed before it if both are in one block, phis have one argument per edge and are not trivial, edges
-// agree at both ends, and there is a place for every register at the entry, after every call and
-// for every register write of every instruction.
+// What has to hold for every function: the rules of the validator, and what is only so as long as no
+// pass has changed the control flow.
 @(private = "file")
 expect_sound :: proc(t: ^testing.T, s: ^blocks.Store, fn: ^functions.Function, f: ^ssa.Function, loc := #caller_location) {
-	alive :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> bool {
-		return id != ssa.NO_VALUE && int(id) < len(f.values) && f.values[id].kind != .Removed && f.values[id].kind != .None
-	}
-	// In how many lists of users each argument is; `uses` counts what is there.
-	listed, uses := 0, 0
-	for v, i in f.values {
-		if v.kind == .Removed {
-			testing.expect(t, alive(f, ssa.resolve(f, ssa.Value_Id(i))) && v.users == 0, loc = loc)
-			continue
-		}
-		uses += int(v.n_args)
-		for arg in ssa.args(f, ssa.Value_Id(i)) do testing.expectf(t, alive(f, arg), "0x%x: an argument of value %d is not alive", f.entry, i, loc = loc)
-		prev: u32
-		for use := v.users; use != 0; use = f.uses[use].next {
-			listed += 1
-			testing.expect_value(t, f.uses[use].prev, prev, loc = loc)
-			prev = use
-			user, block, is_val := ssa.user_value(f.uses[use].user)
-			arg: ssa.Value_Id
-			if is_val do arg = ssa.args(f, user)[use - f.values[user].first_use]
-			else do arg = f.blocks[block].term.args[use - f.blocks[block].term.first_use]
-			testing.expectf(t, int(arg) == i, "0x%x: value %d is not used where it says", f.entry, i, loc = loc)
-		}
-		if v.kind == .Phi {
-			block := f.blocks[v.block]
-			testing.expect_value(t, int(v.n_args), len(block.preds), loc = loc)
-			first, second := ssa.NO_VALUE, ssa.NO_VALUE
-			for arg in ssa.args(f, ssa.Value_Id(i)) {
-				a := f.values[arg]
-				testing.expect(t, a.type == v.type && a.bits == v.bits && (a.type != .Memory || a.space == v.space), "a phi of different types", loc = loc)
-				if int(arg) == i || arg == first do continue
-				if first == ssa.NO_VALUE do first = arg
-				else do second = arg
-			}
-			testing.expectf(t, second != ssa.NO_VALUE, "0x%x: phi %d is trivial", f.entry, i, loc = loc)
-		}
-		if v.kind == .Op && (v.code == .Carry || v.code == .Overflow) {
-			asked := f.values[ssa.args(f, ssa.Value_Id(i))[0]]
-			testing.expect(t, asked.kind == .Op && (asked.code == .Add || asked.code == .Sub), "a carry of something else", loc = loc)
-		}
-	}
-	index := make([]int, len(f.values), context.temp_allocator) // in the values of its block
-	for b in f.blocks do for id, i in b.values do index[id] = i
-	for b, i in f.blocks {
-		for id in b.values do for arg in ssa.args(f, id) {
-			a := f.values[arg]
-			if a.kind == .Const || a.kind == .Phi || int(a.block) != i do continue
-			testing.expectf(t, index[arg] < index[id], "0x%x: value %d is used before it is computed", f.entry, arg, loc = loc)
-		}
-		uses += len(b.term.args)
-		testing.expect(t, b.term.kind != .None, "no terminator", loc = loc)
-		testing.expect_value(t, len(b.preds) == 0, i == 0, loc = loc)
-		for p in b.preds do testing.expect_value(t, f.blocks[p.block].term.succs[p.slot], ssa.Block_Id(i), loc = loc)
-		for list, k in ([2][]ssa.Value_Id{b.phis[:], b.values[:]}) do for id in list {
-			testing.expect(t, alive(f, id) && int(f.values[id].block) == i && (f.values[id].kind == .Phi) == (k == 0), loc = loc)
-		}
-	}
-	testing.expect_value(t, listed, uses, loc = loc)
+	err := ssa.validate(f)
+	testing.expectf(t, err.kind == .None, "0x%x: %v", f.entry, err, loc = loc)
+	err = ssa.validate_places(f, s, fn)
+	testing.expectf(t, err.kind == .None, "0x%x: %v", f.entry, err, loc = loc)
 	testing.expect_value(t, f.unknown_exit, fn.unknown_exit, loc = loc)
-
-	gone := 0
-	for p, i in f.places[1:] {
-		if p.gone != .None {
-			testing.expect_value(t, p.value, ssa.NO_VALUE, loc = loc)
-			gone += 1
-		} else do testing.expectf(t, alive(f, p.value) && int(p.offset) + int(p.bits) <= int(f.values[p.value].bits), "0x%x: bad place %v", f.entry, p, loc = loc)
-		if i == 0 do continue
-		q := f.places[i] // the one before
-		ordered := q.addr < p.addr || q.addr == p.addr && (q.kind < p.kind || q.kind == p.kind && q.reg < p.reg)
-		testing.expectf(t, ordered, "0x%x: %v and %v are the same place or not sorted", f.entry, q, p, loc = loc)
-	}
-	chained := 0
-	for m, i in f.meta do for at := m.places; at != 0; at = f.places[at].next {
-		chained += 1
-		testing.expect_value(t, int(f.places[at].value), i, loc = loc)
-	}
-	testing.expect_value(t, chained, len(f.places) - 1 - gone, loc = loc)
-
-	for idx in fn.instrs {
-		addr := s.instrs[idx].addr
-		for op in blocks.instr_ops(s, idx) {
-			if op.dst.kind != .Reg do continue
-			p, found := ssa.find_place(f, .Write, addr, op.dst.reg)
-			testing.expectf(t, found && p.bits == op.dst.bits && alive(f, p.value), "0x%x: no place for the write at 0x%x", f.entry, addr, loc = loc)
-			root := arch.root_of(f.arch, op.dst.reg)
-			p, found = ssa.find_place(f, .Write, addr, root)
-			testing.expectf(t, found && p.bits == f.arch.registers[root].bits && alive(f, p.value), "0x%x: no place for the root written at 0x%x", f.entry, addr, loc = loc)
-		}
-	}
-	for r, i in f.arch.registers {
-		if r.parent != arch.REG_NONE do continue
-		testing.expect(t, place(f, .Entry, f.entry, arch.Reg_Id(i)) != ssa.NO_VALUE, "no place at the entry", loc = loc)
-		for v in f.values {
-			if v.kind == .Call do testing.expect(t, place(f, .Call_Result, v.addr, arch.Reg_Id(i)) != ssa.NO_VALUE, "no place for a call result", loc = loc)
-		}
-	}
+	for b, i in f.blocks do testing.expect_value(t, len(b.preds) == 0, i == 0, loc = loc)
 }
 
 // --- short ways to write operations -------------------------------------------------------------
@@ -1533,6 +1444,7 @@ ssa_long_chains :: proc(t: ^testing.T) {
 		Joins,    // every block can be skipped, so each has two predecessors
 		Loop,     // the same in a loop, whose start is sealed last
 		Copies,   // the same, and b goes through another register in every block
+		One_Exit, // every block can go to the last one
 	}
 	for shape in Shape {
 		code := make([]Instr, N + 3)
@@ -1548,6 +1460,9 @@ ssa_long_chains :: proc(t: ^testing.T) {
 				i.ops = o[1:]
 			case .Joins, .Loop:
 				o[1] = branch(next + 1)
+				i.ops = o[1:]
+			case .One_Exit:
+				o[1] = branch(START + N + 2)
 				i.ops = o[1:]
 			case .Copies:
 				o[0] = n % 2 == 0 ? set(B, r(C)) : set(C, r(B))
@@ -1570,7 +1485,10 @@ ssa_long_chains :: proc(t: ^testing.T) {
 		f, err := ssa.build(&c.s, &fn)
 		defer ssa.destroy(f)
 		if !testing.expect_value(t, err.kind, ssa.Build_Error_Kind.None) do continue
-		if shape == .Copies do continue
+		// Nor may the validator recurse.
+		testing.expect_value(t, ssa.validate(f), ssa.Invalid{})
+		testing.expect_value(t, ssa.validate_places(f, &c.s, &fn), ssa.Invalid{})
+		if shape == .Copies || shape == .One_Exit do continue
 		for b in f.blocks do testing.expect_value(t, len(b.phis), 0)
 	}
 	free_all(context.temp_allocator)
@@ -1632,19 +1550,6 @@ ssa_builds_real_programs :: proc(t: ^testing.T) {
 		log.infof("skipped the corpus: %s is absent; build it with corpus/build.sh (Linux or WSL)", CORPUS_OUT)
 		return
 	}
-	// Loops, recursion, calls and jumps through registers, and much stack use.
-	for dev in Corpus_Device do for program in ([]string{"loops", "fibrec", "fnptr", "switch_dense", "structs"}) do for level in ([]string{"O0", "Os"}) {
-		free_all(context.temp_allocator)
-		path := corpus_output_path(dev, program, level, "elf", context.temp_allocator)
-		data := corpus_read(t, path, context.temp_allocator) or_continue
-		profile, known := avr.find_profile(corpus_device_names[dev])
-		if !testing.expect(t, known) do return
-		x: Fixture
-		defer fixture_destroy(&x)
-		if !testing.expectf(t, fixture_init_elf(&x, transmute([]u8)data, avr.config_for(profile)), "%s does not load", path) do continue
-		testing.expectf(t, build_all(t, &x, path) > 5, "%s: hardly any functions", path)
-	}
-
 	// The approved form again, from the real file.
 	x: Fixture
 	defer fixture_destroy(&x)
@@ -1656,4 +1561,1557 @@ ssa_builds_real_programs :: proc(t: ^testing.T) {
 	f := build(t, &x.store, &fs, 0xA6)
 	defer ssa.destroy(f)
 	if f != nil do expect_text(t, f, SUM_TO)
+}
+
+// One test per device, so that they run beside each other.
+@(test)
+ssa_builds_the_corpus_atmega328p :: proc(t: ^testing.T) { build_corpus(t, .Atmega328p) }
+@(test)
+ssa_builds_the_corpus_atmega2560 :: proc(t: ^testing.T) { build_corpus(t, .Atmega2560) }
+@(test)
+ssa_builds_the_corpus_attiny85 :: proc(t: ^testing.T) { build_corpus(t, .Attiny85) }
+
+// Every function of every build for a device.
+@(private = "file")
+build_corpus :: proc(t: ^testing.T, dev: Corpus_Device) {
+	if !os.is_dir(CORPUS_OUT) {
+		log.infof("skipped: %s is absent; build it with corpus/build.sh (Linux or WSL)", CORPUS_OUT)
+		return
+	}
+	testing.set_fail_timeout(t, 120 * time.Second)
+	toolchain_text := corpus_read(t, CORPUS_TOOLCHAIN) or_else ""
+	defer delete(toolchain_text)
+	skips, skips_ok := corpus_parse_skips(toolchain_text)
+	defer delete(skips)
+	if !testing.expectf(t, skips_ok, "%s: malformed skip line", CORPUS_TOOLCHAIN) do return
+	profile, known := avr.find_profile(corpus_device_names[dev])
+	if !testing.expect(t, known) do return
+	arena: virtual.Arena // for the names
+	defer virtual.arena_destroy(&arena)
+	programs, listed := corpus_programs(t, virtual.arena_allocator(&arena))
+	if !listed do return
+
+	builds, count := 0, 0
+	for program in programs {
+		if corpus_is_skipped(skips, dev, program) do continue
+		for level in corpus_levels {
+			free_all(context.temp_allocator)
+			path := corpus_output_path(dev, program, level, "elf", context.temp_allocator)
+			data := corpus_read(t, path, context.temp_allocator) or_continue
+			x: Fixture
+			defer fixture_destroy(&x)
+			if !testing.expectf(t, fixture_init_elf(&x, transmute([]u8)data, avr.config_for(profile)), "%s does not load", path) do continue
+			n := build_all(t, &x, path)
+			testing.expectf(t, n > 5, "%s: hardly any functions", path)
+			builds += 1
+			count += n
+		}
+	}
+	free_all(context.temp_allocator)
+	log.infof("%s: %d functions of %d builds", corpus_device_names[dev], count, builds)
+}
+
+// --- the validator ------------------------------------------------------------------------------
+
+// Something of everything, for the tests that damage it. 0x40 and 0x60 are other functions. The code is
+// in the temporary allocator. The caller destroys all three.
+@(private = "file")
+zoo_init :: proc(t: ^testing.T, c: ^Case, loc := #caller_location) -> (fn: functions.Function, f: ^ssa.Function) {
+	i :: proc(ops: ..ir.Op) -> Instr { return {ops = slice.clone(ops, context.temp_allocator)} }
+	code := [?]Instr{
+		i(op(.Add, tmp(0), r(B), r(C)), op(.Carry, r(Z), tmp(0), k(8)), set(B, tmp(0))),
+		i(op(.Sub, tmp(0), r(B), r(C), r(Z)), op(.Overflow, tmp(1, 1), tmp(0)), op(.ZExt, tmp(2), tmp(1, 1)), op(.Xor, r(C), tmp(0), tmp(2))),
+		i(op(.Not, r(AH), r(B)), {code = .Undefined, dst = r(Q)}, op(.Add, tmp(0, 1), r(Z), k(1, 1))),
+		i({code = .Load, space = DATA, dst = r(B), a = r(SP)}, {code = .Store, space = DATA, a = r(SP), b = r(C)}),
+		i(op(.Shl, r(C), r(C), r(SP))),
+		i(op(.ULt, r(Z), r(B), r(C)), branch(0x17)),
+		i(op(.And, r(B), r(B), k(1)), op(.Or, r(C), r(C), k(2))),
+		i(op(.Neg, r(B), r(B)), op(.Mul, r(C), r(C), k(3))), // three edges come here
+		i(branch(0x17)),
+		i({code = .Intrinsic, a = k(0, 16)}),
+		i(op(.Sub, r(SP), r(SP), k(2, 16)), jump(0x40, .Call)),
+		i(jump_to(r(SP))), // to one of the next two, or elsewhere
+		i(ret()),
+		i(jump(0x60)),
+	}
+	case_init(c, slice.clone(code[:], context.temp_allocator))
+	_, err := facts.set_user(&c.fs, facts.make_key(.Jump_Targets, facts.code(0x1B)), facts.Targets{addrs = {0x1C, 0x1D}, complete = false})
+	testing.expect_value(t, err, facts.Error.None, loc = loc)
+	fn = function_at(&c.s, &c.fs, START, {0x40, 0x60})
+	f = build(t, &c.s, &c.fs, START, {0x40, 0x60}, loc)
+	return
+}
+
+// Its blocks.
+@(private = "file")
+FIRST :: ssa.Block_Id(0) // branches to SIDE and LOOP
+@(private = "file")
+SIDE :: ssa.Block_Id(1)
+@(private = "file")
+LOOP :: ssa.Block_Id(2) // from FIRST, SIDE and itself, with phis for b and c
+@(private = "file")
+CALL :: ssa.Block_Id(3) // the intrinsic and the call
+@(private = "file")
+JUMP :: ssa.Block_Id(4) // the switch
+@(private = "file")
+RETURN :: ssa.Block_Id(5)
+@(private = "file")
+TAIL :: ssa.Block_Id(6)
+@(private = "file")
+ELSEWHERE :: ssa.Block_Id(7)
+
+@(private = "file")
+find :: proc(f: ^ssa.Function, kind: ssa.Kind, nth := 0) -> ssa.Value_Id {
+	n := nth
+	for v, i in f.values {
+		if v.kind != kind || i == 0 do continue
+		if n == 0 do return ssa.Value_Id(i)
+		n -= 1
+	}
+	panic("no such value")
+}
+
+@(private = "file")
+find_op :: proc(f: ^ssa.Function, code: ir.Op_Code, nth := 0) -> ssa.Value_Id {
+	n := nth
+	for v, i in f.values {
+		if v.kind != .Op || v.code != code do continue
+		if n == 0 do return ssa.Value_Id(i)
+		n -= 1
+	}
+	panic("no such operation")
+}
+
+// The entry value of a variable.
+@(private = "file")
+entry_of :: proc(f: ^ssa.Function, var: int) -> ssa.Value_Id { return f.blocks[0].values[var] }
+@(private = "file")
+memory_at_entry :: proc(f: ^ssa.Function, space: arch.Space_Id) -> ssa.Value_Id { return entry_of(f, ssa.space_var(f, space)) }
+
+@(private = "file")
+wrong :: proc(f: ^ssa.Function, kind: ssa.Invalid_Kind, id: ssa.Value_Id, arg := 0) -> ssa.Invalid {
+	return {kind = kind, value = id, block = f.values[id].block, arg = arg}
+}
+
+// Gives argument `i` of an operation another value, and says what is wrong with it.
+@(private = "file")
+wrong_arg :: proc(f: ^ssa.Function, kind: ssa.Invalid_Kind, id: ssa.Value_Id, i: int, to: ssa.Value_Id) -> ssa.Invalid {
+	ssa.args(f, id)[i] = to
+	return wrong(f, kind, id, i)
+}
+
+@(private = "file")
+wrong_term_arg :: proc(f: ^ssa.Function, kind: ssa.Invalid_Kind, block: ssa.Block_Id, i: int, to: ssa.Value_Id) -> ssa.Invalid {
+	f.blocks[block].term.args[i] = to
+	return {kind = kind, block = block, arg = i}
+}
+
+@(private = "file")
+wrong_place :: proc(f: ^ssa.Function, kind: ssa.Invalid_Kind, p: ssa.Place) -> ssa.Invalid {
+	block := int(p.value) < len(f.values) ? f.values[p.value].block : ssa.NO_BLOCK
+	return {kind = kind, value = p.value, block = block, place = p.kind, addr = p.addr, reg = p.reg}
+}
+
+// Makes the lists of users what the arguments say.
+@(private = "file")
+relink_users :: proc(f: ^ssa.Function) {
+	add :: proc(f: ^ssa.Function, user: ssa.User, list: []ssa.Value_Id) -> u32 {
+		first := u32(len(f.uses))
+		for arg, i in list {
+			at, head := first + u32(i), f.values[arg].users
+			append(&f.uses, ssa.Use{user = user, next = head})
+			if head != 0 do f.uses[head].prev = at
+			f.values[arg].users = at
+		}
+		return first
+	}
+	resize(&f.uses, 1)
+	for &v in f.values do v.users = 0
+	for &v, i in f.values {
+		if v.kind != .Removed do v.first_use = add(f, ssa.User(i), ssa.args(f, ssa.Value_Id(i)))
+	}
+	for &b, i in f.blocks do b.term.first_use = add(f, ssa.User(i) | ssa.User(1 << 31), b.term.args)
+}
+
+// Makes the lists of places what the table says.
+@(private = "file")
+relink_places :: proc(f: ^ssa.Function) {
+	for &m in f.meta do m.places = 0
+	for &p, i in f.places {
+		if p.value == ssa.NO_VALUE do continue
+		p.next = f.meta[p.value].places
+		f.meta[p.value].places = u32(i)
+	}
+}
+
+// Takes an edge out, with the arguments of the phis, but not out of the lists of users.
+@(private = "file")
+cut_edge :: proc(f: ^ssa.Function, from: ssa.Block_Id, slot: u32) {
+	to := &f.blocks[f.blocks[from].term.succs[slot]]
+	ordered_remove(&f.blocks[from].term.succs, int(slot))
+	at, _ := slice.linear_search(to.preds[:], ssa.Pred{from, slot})
+	ordered_remove(&to.preds, at)
+	for phi in to.phis {
+		v := &f.values[phi]
+		list := ssa.args(f, phi)
+		copy(list[at:], list[at + 1:])
+		v.n_args -= 1
+		if int(v.n_args) > len(v.args) do v.list = list[:v.n_args]
+		else do copy(v.args[:], list[:v.n_args])
+	}
+	for &b in f.blocks do for &p in b.preds do if p.block == from && p.slot > slot do p.slot -= 1
+}
+
+// Takes a use out of the list of its value.
+@(private = "file")
+unlink_use :: proc(f: ^ssa.Function, use: u32, value: ssa.Value_Id) {
+	u := f.uses[use]
+	if u.prev != 0 do f.uses[u.prev].next = u.next
+	else do f.values[value].users = u.next
+	if u.next != 0 do f.uses[u.next].prev = u.prev
+}
+
+// Each makes one thing wrong in the zoo and returns what `validate` has to say to it.
+@(private = "file")
+Damage :: proc(f: ^ssa.Function) -> ssa.Invalid
+
+@(private = "file")
+expect_damage :: proc(t: ^testing.T, damages: []Damage, loc := #caller_location) {
+	for damage, i in damages {
+		c: Case
+		fn, f := zoo_init(t, &c, loc)
+		defer case_destroy(&c)
+		defer functions.function_destroy(&fn)
+		defer ssa.destroy(f)
+		if f == nil do return
+		want := damage(f)
+		got := ssa.validate(f)
+		testing.expectf(t, got == want, "number %d: got %v, want %v", i, got, want, loc = loc)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
+ssa_validate_values :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		// Number 0 is no value.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[0].kind = .Const
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[0].type = .Bits
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[0].bits = 8
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[0].reg = B
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // or a removed value could lead over it to a live one
+			f.values[0].args[0] = entry_of(f, 0)
+			f.values[find(f, .Removed)].args[0] = ssa.NO_VALUE
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[0].n_args = 1
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[0].users = 1
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.values[0].block = FIRST
+			return wrong(f, .Bad_Value, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			clear(&f.values)
+			return {kind = .Bad_Value, block = ssa.NO_BLOCK}
+		},
+
+		// What replaced a value.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Removed)
+			f.values[id].users = 1
+			return wrong(f, .Bad_Removed, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Removed)
+			f.values[id].args[0] = ssa.NO_VALUE
+			return wrong(f, .Bad_Removed, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Removed)
+			f.values[id].args[0] = 100000
+			return wrong(f, .Bad_Removed, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			x, y := find(f, .Removed), find(f, .Removed, 1)
+			f.values[x].args[0], f.values[y].args[0] = y, x
+			return wrong(f, .Bad_Removed, x)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // two to one place, one over the other
+			x, y := find(f, .Removed), find(f, .Removed, 1)
+			f.values[y].args[0] = x
+			return {}
+		},
+
+		// Types and widths of the value itself.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].kind = .None
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].type, f.values[id].bits, f.values[id].reg = .None, 0, arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].bits, f.values[id].reg = 0, arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].bits, f.values[id].reg = 65, arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Store)
+			f.values[id].bits = 8
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].reg = 99
+			return wrong(f, .Bad_Value, id)
+		},
+		// The register of its name: of another width, for a memory, and not that of the variable.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].reg = B
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Store)
+			f.values[id].reg = B
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := entry_of(f, 2)
+			f.values[id].reg = C
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Phi)
+			f.values[id].reg = AL
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := place(f, .Call_Result, 0x1A, B)
+			f.values[id].reg = arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Entry)
+			f.values[id].bits = 8
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := memory_at_entry(f, DATA)
+			f.values[id].space = CODE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Phi)
+			f.values[id].imm = 99
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Call)
+			f.values[id].type, f.values[id].bits = .Bits, 8
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Intrinsic)
+			f.values[id].type, f.values[id].bits = .Bits, 8
+			return wrong(f, .Bad_Value, id)
+		},
+
+		// Constants.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := ssa.constant(f, 1, 8)
+			f.values[id].type, f.values[id].bits = .Memory, 0
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := ssa.constant(f, 1, 8)
+			f.values[id].imm = 0x101
+			f.consts[{0x101, 8}] = id
+			return wrong(f, .Bad_Constant, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := ssa.constant(f, 1, 8)
+			f.values[id].imm = 77
+			return wrong(f, .Bad_Constant, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // a second one of the same value
+			id := ssa.Value_Id(len(f.values))
+			append(&f.values, f.values[ssa.constant(f, 1, 8)])
+			return wrong(f, .Bad_Constant, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.consts[{77, 8}] = ssa.constant(f, 1, 8)
+			return {kind = .Bad_Constant, block = ssa.NO_BLOCK}
+		},
+
+		// The block that a value names.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := ssa.constant(f, 1, 8)
+			f.values[id].block = FIRST
+			return wrong(f, .Wrong_Block, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].block = ssa.NO_BLOCK
+			return wrong(f, .Wrong_Block, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Undefined)
+			f.values[id].block = 99
+			return wrong(f, .Wrong_Block, id)
+		},
+
+		// Arguments.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.values[id].code = .Copy
+			return wrong(f, .Bad_Operation, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Xor)
+			f.values[id].n_args = 1
+			return wrong(f, .Argument_Count, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // only an Add or Sub has a third
+			id := find_op(f, .Xor)
+			f.values[id].n_args = 3
+			f.values[id].args[2] = ssa.constant(f, 1, 1)
+			return wrong(f, .Argument_Count, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Phi)
+			f.values[id].n_args -= 1
+			return wrong(f, .Argument_Count, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Call)
+			f.values[id].list = f.values[id].list[1:]
+			return wrong(f, .Argument_Count, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Call)
+			f.values[id].n_args -= 1
+			return wrong(f, .Argument_Count, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Intrinsic)
+			f.values[id].n_args -= 1
+			return wrong(f, .Argument_Count, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Result)
+			f.values[id].n_args = 0
+			return wrong(f, .Argument_Count, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Dead_Argument, find_op(f, .Xor), 1, ssa.NO_VALUE) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Dead_Argument, find_op(f, .Xor), 1, find(f, .Removed)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Dead_Argument, find_op(f, .Xor), 1, 100000) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find(f, .Phi), 1, ssa.constant(f, 1, 16)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find(f, .Result), 0, entry_of(f, 0)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .Not), 0, find(f, .Call)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find(f, .Call), 0, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find(f, .Call), 1, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			return wrong_arg(f, .Wrong_Space, find(f, .Call), 1 + ssa.space_var(f, DATA), memory_at_entry(f, CODE))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Space, find(f, .Intrinsic), 1, memory_at_entry(f, CODE)) },
+	})
+}
+
+@(test)
+ssa_validate_operations :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.values[id].type, f.values[id].bits, f.values[id].reg = .Memory, 0, arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Store)
+			f.values[id].type, f.values[id].bits = .Bits, 8
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Load)
+			f.values[id].space = 9
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Load)
+			f.values[id].bits, f.values[id].reg = 4, arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Space, find_op(f, .Load), 0, memory_at_entry(f, CODE)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .Load), 0, entry_of(f, 0)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Load), 1, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Space, find_op(f, .Store), 0, memory_at_entry(f, CODE)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Store), 1, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .Store), 2, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Store), 2, ssa.constant(f, 1, 1)) },
+
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Not), 0, ssa.constant(f, 1, 16)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Neg), 0, ssa.constant(f, 1, 16)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .ZExt), 0, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .ZExt), 0, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // 24 bits from 8 on, of 32
+			id := find_op(f, .Extract)
+			for f.values[id].bits + u8(f.values[id].imm) != 32 do id += 1
+			f.values[id].imm += 1
+			return wrong(f, .Out_Of_Range, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // the sum wraps around
+			id := find_op(f, .Extract)
+			f.values[id].imm = max(u64)
+			return wrong(f, .Out_Of_Range, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .Extract), 0, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Concat)
+			f.values[id].bits += 1
+			f.values[id].reg = arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .Concat), 0, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .Concat), 1, memory_at_entry(f, DATA)) },
+
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Carry)
+			f.values[id].bits, f.values[id].reg = 8, arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Not_Add_Or_Sub, find_op(f, .Carry), 0, find_op(f, .Not)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // no operation at all, whatever its code says
+			f.values[ssa.constant(f, 1, 8)].code = .Add
+			return wrong_arg(f, .Not_Add_Or_Sub, find_op(f, .Overflow), 0, ssa.constant(f, 1, 8))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Carry)
+			f.values[id].imm = 0
+			return wrong(f, .Out_Of_Range, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Carry)
+			f.values[id].imm = 9
+			return wrong(f, .Out_Of_Range, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Overflow), 0, find_op(f, .Add, 1)) }, // 1 bit
+
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Xor), 0, ssa.constant(f, 1, 16)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Xor), 1, ssa.constant(f, 1, 16)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Sub), 2, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .Shl), 0, ssa.constant(f, 1, 16)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .Shl), 1, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, find_op(f, .ULt), 0, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, find_op(f, .ULt), 1, ssa.constant(f, 1, 16)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .ULt)
+			f.values[id].bits, f.values[id].reg = 8, arch.REG_NONE
+			return wrong(f, .Bad_Value, id)
+		},
+	})
+}
+
+@(test)
+ssa_validate_blocks :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			clear(&f.blocks)
+			resize(&f.values, 1)
+			clear(&f.consts)
+			return {kind = .No_Terminator, block = ssa.NO_BLOCK}
+		},
+
+		// Values in the wrong list, in none, and in two.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			b := &f.blocks[LOOP]
+			inject_at(&b.phis, 0, b.values[0])
+			ordered_remove(&b.values, 0)
+			return wrong(f, .Misplaced_Phi, b.phis[0])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			b := &f.blocks[LOOP]
+			inject_at(&b.values, 0, pop(&b.phis))
+			return wrong(f, .Misplaced_Phi, b.values[0])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			b := &f.blocks[SIDE]
+			id := pop(&b.values)
+			return wrong(f, .Wrong_Block, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			b := &f.blocks[SIDE]
+			append(&b.values, b.values[0])
+			return wrong(f, .Wrong_Block, b.values[0])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := pop(&f.blocks[SIDE].values)
+			append(&f.blocks[LOOP].values, id)
+			want := wrong(f, .Wrong_Block, id)
+			want.block = LOOP // where it is
+			return want
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			append(&f.blocks[SIDE].values, find(f, .Removed))
+			return {kind = .Wrong_Block, value = find(f, .Removed), block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			append(&f.blocks[SIDE].values, 100000)
+			return {kind = .Wrong_Block, value = 100000, block = SIDE}
+		},
+
+		// One phi per variable, in order.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			b := &f.blocks[LOOP]
+			b.phis[0], b.phis[1] = b.phis[1], b.phis[0]
+			return wrong(f, .Phi_Order, b.phis[1])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			b := &f.blocks[LOOP]
+			again := ssa.Value_Id(len(f.values))
+			append(&f.values, f.values[b.phis[0]])
+			inject_at(&b.phis, 1, again)
+			return wrong(f, .Phi_Order, again)
+		},
+
+		// One Entry value and one result per variable, in order.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			list := f.blocks[FIRST].values[:]
+			list[0], list[1] = list[1], list[0]
+			return wrong(f, .Bad_Entry, list[0])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			ordered_remove(&f.blocks[FIRST].values, len(f.vars) - 1)
+			return {kind = .Bad_Entry}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			again := ssa.Value_Id(len(f.values))
+			append(&f.values, f.values[entry_of(f, 0)])
+			f.values[again].block = SIDE
+			append(&f.blocks[SIDE].values, again)
+			return wrong(f, .Bad_Entry, again)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			list := f.blocks[CALL].values[:]
+			n := len(list)
+			list[n - 1], list[n - 2] = list[n - 2], list[n - 1]
+			return wrong(f, .Bad_Result, list[n - 2])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			pop(&f.blocks[CALL].values)
+			return wrong(f, .Bad_Result, find(f, .Call))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // in another block than the call
+			id := pop(&f.blocks[CALL].values)
+			inject_at(&f.blocks[JUMP].values, 0, id)
+			f.values[id].block = JUMP
+			return wrong(f, .Bad_Result, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Intrinsic)
+			list := &f.blocks[CALL].values
+			at, _ := slice.linear_search(list[:], id)
+			ordered_remove(list, at + 2)
+			return wrong(f, .Bad_Result, id)
+		},
+
+		// A call changes the registers, so its results are between it and the next one.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			list := f.blocks[CALL].values[:]
+			at, _ := slice.linear_search(list, find(f, .Call))
+			list[at], list[at + 1] = list[at + 1], list[at]
+			return wrong(f, .Bad_Result, list[at])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			call_again(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			call_again(f)
+			list := &f.blocks[CALL].values
+			at, _ := slice.linear_search(list[:], find(f, .Call, 1))
+			late := list[at - 1]
+			ordered_remove(list, at - 1)
+			append(list, late)
+			return wrong(f, .Bad_Result, late)
+		},
+		// An access or an intrinsic does not change them.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			late := pop(&f.blocks[CALL].values)
+			load := ssa.Value_Id(len(f.values))
+			v := f.values[find_op(f, .Load)]
+			v.block, v.reg = CALL, arch.REG_NONE
+			append(&f.values, v)
+			append(&f.meta, ssa.Meta{})
+			append(&f.blocks[CALL].values, load, late)
+			relink_users(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			list := &f.blocks[CALL].values
+			late := pop(list)
+			at, _ := slice.linear_search(list[:], find(f, .Intrinsic))
+			n := 1 + len(f.arch.spaces)
+			intrinsic := slice.clone(list[at:][:n], context.temp_allocator)
+			remove_range(list, at, at + n)
+			// The call takes the memory from before now.
+			before := ssa.args(f, intrinsic[0])
+			copy(ssa.args(f, find(f, .Call))[1 + ssa.space_var(f, 0):], before)
+			append(list, ..intrinsic)
+			append(list, late)
+			relink_users(f)
+			return {}
+		},
+	})
+}
+
+// Appends a copy of the call in CALL, with its results.
+@(private = "file")
+call_again :: proc(f: ^ssa.Function) {
+	first := find(f, .Call)
+	list := &f.blocks[CALL].values
+	at, _ := slice.linear_search(list[:], first)
+	again := ssa.Value_Id(len(f.values))
+	for id in slice.clone(list[at:], context.temp_allocator) {
+		append(&f.values, f.values[id])
+		append(&f.meta, ssa.Meta{})
+		new := ssa.Value_Id(len(f.values) - 1)
+		if id != first do ssa.args(f, new)[0] = again
+		append(list, new)
+	}
+	relink_users(f)
+}
+
+// What the registers hold at the entry is read before a call changes them.
+@(test)
+ssa_validate_entry_after_a_call :: proc(t: ^testing.T) {
+	c: Case
+	case_init(&c, {{ops = {jump(0x40, .Call)}}, {ops = {ret()}}})
+	defer case_destroy(&c)
+	f := build(t, &c.s, &c.fs, START, {0x40})
+	defer ssa.destroy(f)
+	if f == nil do return
+	list := f.blocks[FIRST].values[:]
+	last := len(f.vars) - 1
+	testing.expect_value(t, list[last + 1], find(f, .Call))
+	list[last], list[last + 1] = list[last + 1], list[last]
+	testing.expect_value(t, ssa.validate(f), wrong(f, .Bad_Entry, list[last + 1]))
+}
+
+@(test)
+ssa_validate_control_flow :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[SIDE].term.kind = .None
+			return {kind = .No_Terminator, block = SIDE}
+		},
+		// What kind of block.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[SIDE].kind = .Entry
+			return {kind = .Bad_Block, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[FIRST].kind = .Rest
+			return {kind = .Bad_Block, block = FIRST}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // there is more than one way to it
+			f.blocks[LOOP].kind = .Rest
+			return {kind = .Bad_Block, block = LOOP}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[SIDE].kind = .Exit
+			return {kind = .Bad_Block, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			loop_unreachable(f)
+			f.blocks[FIRST].kind = .Exit
+			return {kind = .Bad_Block, block = FIRST}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[FIRST].addr += 1
+			return {kind = .Bad_Block, block = FIRST}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // these fit
+			f.blocks[FIRST].kind, f.blocks[SIDE].kind = .Entry, .Rest
+			return {}
+		},
+		// Numbers of successors, arguments and cases.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			append(&f.blocks[SIDE].term.succs, LOOP)
+			return {kind = .Bad_Terminator, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[LOOP].term.args = nil
+			return {kind = .Bad_Terminator, block = LOOP}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[LOOP].term.cases = f.blocks[JUMP].term.cases
+			return {kind = .Bad_Terminator, block = LOOP}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			cut_edge(f, JUMP, 2)
+			cut_edge(f, JUMP, 1)
+			return {kind = .Bad_Terminator, block = JUMP}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			cut_edge(f, JUMP, 2)
+			cut_edge(f, JUMP, 1)
+			f.blocks[JUMP].term.cases = nil
+			return {kind = .Bad_Terminator, block = JUMP}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[RETURN].term.args = f.blocks[RETURN].term.args[1:]
+			return {kind = .Bad_Terminator, block = RETURN}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[RETURN].term.kind, f.blocks[RETURN].term.exit = .No_Return, .None
+			f.blocks[RETURN].term.args = nil
+			return {kind = .Bad_Terminator, block = RETURN}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			cases := f.blocks[JUMP].term.cases
+			cases[1] = cases[0]
+			return {kind = .Bad_Terminator, block = JUMP}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // any other target is not one that is known
+			term := &f.blocks[JUMP].term
+			last := &f.blocks[ELSEWHERE].preds[0]
+			first := &f.blocks[term.succs[0]].preds[0]
+			term.succs[0], term.succs[2] = term.succs[2], term.succs[0]
+			first.slot, last.slot = last.slot, first.slot
+			return {kind = .Bad_Terminator, block = JUMP}
+		},
+
+		// What kind of exit.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[RETURN].term.exit = .None
+			return {kind = .Bad_Exit, block = RETURN}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[SIDE].term.exit = .Return
+			return {kind = .Bad_Exit, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[TAIL].term.args[0] = entry_of(f, ssa.space_var(f, 0) - 1) // sp
+			return {kind = .Bad_Exit, block = TAIL}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[ELSEWHERE].term.exit = .Not_Lifted
+			return {kind = .Bad_Exit, block = ELSEWHERE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.unknown_exit = false
+			return {kind = .Unknown_Exit, block = ssa.NO_BLOCK}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[ELSEWHERE].term.exit = .Return
+			return {kind = .Unknown_Exit, block = ssa.NO_BLOCK}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // also unknown
+			cut_edge(f, JUMP, 2)
+			f.blocks[ELSEWHERE].term.exit = .Not_Lifted
+			f.blocks[ELSEWHERE].term.args[0] = ssa.constant(f, 1, 16)
+			relink_users(f)
+			return {}
+		},
+
+		// Arguments.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_term_arg(f, .Dead_Argument, LOOP, 0, find(f, .Removed)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_term_arg(f, .Wrong_Width, LOOP, 0, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_term_arg(f, .Wrong_Width, JUMP, 0, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_term_arg(f, .Wrong_Width, RETURN, 0, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_term_arg(f, .Wrong_Width, RETURN, 2, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			return wrong_term_arg(f, .Wrong_Space, RETURN, 1 + ssa.space_var(f, DATA), memory_at_entry(f, CODE))
+		},
+
+		// Edges.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[SIDE].term.succs[0] = 99
+			return {kind = .Bad_Edge, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // consistent, but the first block has no predecessors
+			f.blocks[RETURN].term = {kind = .Goto, succs = f.blocks[RETURN].term.succs}
+			append(&f.blocks[RETURN].term.succs, FIRST)
+			append(&f.blocks[FIRST].preds, ssa.Pred{RETURN, 0})
+			return {kind = .Bad_Edge, block = FIRST}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[SIDE].preds[0].block = 99
+			return {kind = .Bad_Edge, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.blocks[SIDE].preds[0].slot = 99
+			return {kind = .Bad_Edge, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // the edge to the other block
+			f.blocks[SIDE].preds[0].slot = 0
+			return {kind = .Bad_Edge, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			append(&f.blocks[SIDE].preds, f.blocks[SIDE].preds[0])
+			return {kind = .Bad_Edge, block = SIDE}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			pop(&f.blocks[SIDE].preds)
+			return {kind = .Bad_Edge, block = FIRST}
+		},
+	})
+}
+
+// Only inside one switch may no target be there twice.
+@(test)
+ssa_validate_two_switches :: proc(t: ^testing.T) {
+	c: Case
+	case_init(&c, {{ops = {jump_to(r(SP))}}, {ops = {jump_to(r(SP))}}, {ops = {ret()}}})
+	defer case_destroy(&c)
+	for addr in ([]u64{0x10, 0x11}) {
+		_, err := facts.set_user(&c.fs, facts.make_key(.Jump_Targets, facts.code(addr)), facts.Targets{addrs = {0x11, 0x12}, complete = true})
+		testing.expect_value(t, err, facts.Error.None)
+	}
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	testing.expect_value(t, len(f.blocks[0].term.cases), 2)
+	testing.expect_value(t, len(f.blocks[1].term.cases), 2)
+}
+
+@(test)
+ssa_validate_order :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Phi)
+			for &arg in ssa.args(f, id) do arg = arg == id ? id : entry_of(f, 2) // b
+			return wrong(f, .Trivial_Phi, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Phi)
+			for &arg in ssa.args(f, id) do arg = id
+			return wrong(f, .Trivial_Phi, id)
+		},
+		// Inside one block: later, by itself, and by the terminator, which is after all.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Not_Dominated, find_op(f, .Xor), 0, find_op(f, .Shl)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Not_Dominated, find_op(f, .Xor), 1, find_op(f, .Xor)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // also a result before its intrinsic
+			list := f.blocks[CALL].values[:]
+			at, _ := slice.linear_search(list, find(f, .Intrinsic))
+			list[at], list[at + 1] = list[at + 1], list[at]
+			return wrong(f, .Not_Dominated, list[at])
+		},
+		// In a block that comes later, and on the other way here.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Not_Dominated, find_op(f, .Xor), 0, find_op(f, .And)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Not_Dominated, find_op(f, .Neg), 0, find_op(f, .And)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_term_arg(f, .Not_Dominated, RETURN, 3, find_op(f, .And)) },
+		// A phi's argument has to be there at the end of the block that the edge is from. The first is
+		// from FIRST, the second from SIDE.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Not_Dominated, find(f, .Phi), 0, find_op(f, .And)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Not_Dominated, find(f, .Phi), 1, find_op(f, .Neg)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // one of the first block over the second edge
+			ssa.args(f, find(f, .Phi))[1] = find_op(f, .Xor)
+			relink_users(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // another phi of the same block, over the edge of the loop
+			ssa.args(f, find(f, .Phi))[2] = find(f, .Phi, 1)
+			relink_users(f)
+			return {}
+		},
+
+		// Without its edge SIDE cannot be reached. It keeps its edge to LOOP and the phis' arguments.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			side_unreachable(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // also if it is the rest of an instruction
+			side_unreachable(f)
+			f.blocks[SIDE].kind = .Rest
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // what it uses says nothing
+			side_unreachable(f)
+			ssa.args(f, find_op(f, .And))[0] = find_op(f, .Neg)
+			relink_users(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // nor does what comes over an edge from there
+			side_unreachable(f)
+			ssa.args(f, find(f, .Phi))[1] = find_op(f, .Neg)
+			relink_users(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // but nobody else can use what is in it
+			side_unreachable(f)
+			return wrong_arg(f, .Not_Dominated, find_op(f, .Neg), 0, find_op(f, .And))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // not even the first block
+			side_unreachable(f)
+			ssa.args(f, find_op(f, .Xor))[0] = find_op(f, .And)
+			relink_users(f)
+			return wrong(f, .Not_Dominated, find_op(f, .Xor))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // nor a phi over the edge from there
+			side_unreachable(f)
+			ssa.args(f, find(f, .Phi))[0] = find_op(f, .And)
+			relink_users(f)
+			return wrong(f, .Not_Dominated, find(f, .Phi))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // nor its terminator
+			loop_unreachable(f)
+			for id in f.blocks[LOOP].phis do for &arg in ssa.args(f, id) do arg = id
+			f.blocks[FIRST].term.args[3] = find_op(f, .And) // b
+			relink_users(f)
+			return {kind = .Not_Dominated, block = FIRST, arg = 3}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // and its arguments have to be values
+			side_unreachable(f)
+			return wrong_arg(f, .Dead_Argument, find_op(f, .And), 0, ssa.NO_VALUE)
+		},
+		// A loop that cannot be reached: LOOP and everything after it.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			loop_unreachable(f)
+			for id in f.blocks[LOOP].phis do for &arg in ssa.args(f, id) do arg = id
+			relink_users(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // there a phi can be trivial
+			loop_unreachable(f)
+			return {}
+		},
+	})
+}
+
+// A pass decides the branch before a loop, so that nothing comes in. The phi is left with the value that
+// the loop computes from it, and `replace` cannot take that for the phi.
+@(test)
+ssa_validate_a_loop_that_is_cut_off :: proc(t: ^testing.T) {
+	c: Case
+	case_init(&c, {{ops = {branch(0x14)}}, {ops = {op(.Add, r(B), r(B), k(1))}}, {ops = {branch(0x11)}}, {ops = {ret()}}, {ops = {ret()}}})
+	defer case_destroy(&c)
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	cut_edge(f, FIRST, 1)
+	f.blocks[FIRST].term.kind, f.blocks[FIRST].term.args = .Goto, nil
+	relink_users(f)
+	phi, sum := find(f, .Phi), find_op(f, .Add)
+	if !testing.expect(t, slice.equal(ssa.args(f, phi), []ssa.Value_Id{sum}) && ssa.args(f, sum)[0] == phi) do return
+	testing.expect_value(t, ssa.validate(f), ssa.Invalid{})
+	testing.expect_value(t, ssa.replace(f, phi, sum, pass = .Trivial_Phis), ssa.Replace_Error.Cyclic)
+	testing.expect_value(t, ssa.validate(f), ssa.Invalid{})
+}
+
+@(private = "file")
+side_unreachable :: proc(f: ^ssa.Function) {
+	cut_edge(f, FIRST, 1)
+	f.blocks[FIRST].term.kind, f.blocks[FIRST].term.args = .Goto, nil
+	relink_users(f)
+}
+
+// FIRST ends the function, and SIDE is a loop with itself.
+@(private = "file")
+loop_unreachable :: proc(f: ^ssa.Function) {
+	side_unreachable(f)
+	cut_edge(f, FIRST, 0)
+	cut_edge(f, SIDE, 0)
+	first, side := &f.blocks[FIRST].term, &f.blocks[SIDE]
+	append(&side.term.succs, SIDE)
+	append(&side.preds, ssa.Pred{SIDE, 0})
+	first.kind, first.exit = .Exit, .Return
+	first.args = make([]ssa.Value_Id, 1 + len(f.vars), context.temp_allocator)
+	first.args[0] = ssa.constant(f, 0, 16)
+	copy(first.args[1:], f.blocks[FIRST].values[:len(f.vars)])
+	relink_users(f)
+}
+
+@(test)
+ssa_validate_users :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.uses[f.values[id].users].prev = 1
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.values[id].users = 100000
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // a user that is none
+			id := find_op(f, .Not)
+			f.uses[f.values[id].users].user = ssa.User(find(f, .Removed))
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.uses[f.values[id].users].user = 100000
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.uses[f.values[id].users].user = 99 | ssa.User(1 << 31)
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // the use is before the arguments of its user, and after them
+			id := find_op(f, .Not)
+			f.uses[f.values[id].users].user = ssa.User(find_op(f, .Neg))
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.uses[f.values[id].users].user = ssa.User(find_op(f, .Xor))
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // an argument that was not changed with `replace`
+			id := find_op(f, .Xor)
+			was := ssa.args(f, id)[0]
+			ssa.args(f, id)[0] = entry_of(f, 2)
+			return wrong(f, .Bad_Users, was)
+		},
+		// Arguments that are in no list, of a value and of a terminator.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Xor)
+			unlink_use(f, f.values[id].first_use + 1, ssa.args(f, id)[1])
+			return wrong(f, .Bad_Users, id, 1)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			term := f.blocks[LOOP].term
+			unlink_use(f, term.first_use, term.args[0])
+			return {kind = .Bad_Users, block = LOOP}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Xor)
+			f.values[id].first_use = 100000
+			for arg, i in ssa.args(f, id) do unlink_use(f, u32(find_use(f, id, i)), arg)
+			return wrong(f, .Bad_Users, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // the same argument, but it is the use of somebody else
+			id, other := find_op(f, .Not), find_op(f, .Sub)
+			unlink_use(f, f.values[id].first_use, ssa.args(f, id)[0])
+			f.values[id].first_use = f.values[other].first_use
+			return wrong(f, .Bad_Users, id)
+		},
+	})
+}
+
+@(private = "file")
+find_use :: proc(f: ^ssa.Function, user: ssa.Value_Id, nth: int) -> int {
+	n := nth
+	for u, i in f.uses {
+		if i == 0 || u.user != ssa.User(user) do continue
+		if n == 0 do return i
+		n -= 1
+	}
+	panic("no such use")
+}
+
+@(test)
+ssa_validate_origins :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			pop(&f.meta)
+			return {kind = .Bad_Meta, block = ssa.NO_BLOCK}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			gone, id := find(f, .Removed), find_op(f, .Not)
+			f.meta[gone].origins, f.meta[id].origins = f.meta[id].origins, 0
+			return wrong(f, .Bad_Origin, gone)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.meta[id].origins = 100000
+			return wrong(f, .Bad_Origin, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // in two lists
+			id := find_op(f, .Neg)
+			f.meta[id].origins = f.meta[find_op(f, .Not)].origins
+			return wrong(f, .Bad_Origin, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // in none
+			f.meta[find_op(f, .Neg)].origins = 0
+			return {kind = .Bad_Origin, block = ssa.NO_BLOCK}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			o := &f.origins[f.meta[id].origins]
+			o.offset = 1
+			want := wrong(f, .Bad_Origin, id)
+			want.addr, want.reg = o.addr, o.reg
+			return want
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			o := &f.origins[f.meta[id].origins]
+			o.reg = 99
+			want := wrong(f, .Bad_Origin, id)
+			want.addr, want.reg = o.addr, 99
+			return want
+		},
+	})
+}
+
+@(private = "file")
+find_place_index :: proc(f: ^ssa.Function, kind: ssa.Place_Kind, reg: arch.Reg_Id) -> int {
+	for p, i in f.places do if i != 0 && p.kind == kind && p.reg == reg do return i
+	panic("no such place")
+}
+
+@(test)
+ssa_validate_table :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.places[1], f.places[2] = f.places[2], f.places[1]
+			relink_places(f)
+			return wrong_place(f, .Place_Order, f.places[2])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			inject_at(&f.places, 2, f.places[1])
+			relink_places(f)
+			return wrong_place(f, .Place_Order, f.places[2])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			p := &f.places[len(f.places) - 1]
+			p.reg = 99
+			return wrong_place(f, .Bad_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.gone = .Trivial_Phis
+			return wrong_place(f, .Bad_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value = ssa.NO_VALUE
+			relink_places(f)
+			return {kind = .Dead_Place, block = ssa.NO_BLOCK, place = .Write, addr = p.addr, reg = AH}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value = find(f, .Removed)
+			relink_places(f)
+			return wrong_place(f, .Dead_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.bits = 7
+			return wrong_place(f, .Bad_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.offset = 1
+			return wrong_place(f, .Bad_Place, p^)
+		},
+
+		// The lists.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.meta[id].places = 100000
+			return wrong(f, .Place_List, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.meta[id].places = f.meta[find_op(f, .Neg)].places
+			return wrong(f, .Place_List, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // one that is gone is in no list
+			at := find_place_index(f, .Write, AH)
+			f.places[at].value, f.places[at].gone = ssa.NO_VALUE, .Trivial_Phis
+			relink_places(f)
+			f.meta[0].places = u32(at)
+			return wrong(f, .Place_List, ssa.NO_VALUE)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.places[f.meta[id].places].next = f.meta[id].places
+			return wrong(f, .Place_List, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Not)
+			f.meta[id].places = 0
+			return wrong_place(f, .Place_List, f.places[find_place_index(f, .Write, AH)])
+		},
+
+		// Definitions that the function shows, without a place.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return drop_place(f, find_place_index(f, .Entry, Q)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return drop_place(f, find_place_index(f, .Call_Result, Q)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			at := find_place_index(f, .Phi, B)
+			phi := f.places[at].value
+			want := drop_place(f, at)
+			want.value, want.block = phi, LOOP
+			return want
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // a phi's place that leads elsewhere
+			at := find_place_index(f, .Phi, B)
+			phi := f.places[at].value
+			f.places[at].value = find_op(f, .Neg)
+			relink_places(f)
+			return {kind = .Missing_Place, value = phi, block = LOOP, place = .Phi, addr = 0x17, reg = B}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // one of a register write can be gone
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value, p.gone = ssa.NO_VALUE, .Trivial_Phis
+			relink_places(f)
+			return {}
+		},
+
+		// Places for no definition.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_place(f, .Entry) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_place(f, .Phi) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_place(f, .Call_Result) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // unless they are gone
+			_ = add_gone_place(f, .Phi)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // that needs the code
+			_ = add_gone_place(f, .Call_Result)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_gone_place(f, .Entry) }, // the entry stays where it is
+		proc(f: ^ssa.Function) -> ssa.Invalid { // that needs the code
+			_ = add_place(f, .Write)
+			return {}
+		},
+	})
+}
+
+@(private = "file")
+drop_place :: proc(f: ^ssa.Function, at: int) -> ssa.Invalid {
+	p := f.places[at]
+	ordered_remove(&f.places, at)
+	relink_places(f)
+	return {kind = .Missing_Place, block = ssa.NO_BLOCK, place = p.kind, addr = p.addr, reg = p.reg}
+}
+
+// For b at the end of the table, where nothing is.
+@(private = "file")
+add_place :: proc(f: ^ssa.Function, kind: ssa.Place_Kind) -> ssa.Invalid {
+	p := ssa.Place{addr = 0xFFFF, kind = kind, reg = B, value = entry_of(f, 2), bits = 8}
+	append(&f.places, p)
+	relink_places(f)
+	return wrong_place(f, .Unexpected_Place, p)
+}
+
+@(private = "file")
+add_gone_place :: proc(f: ^ssa.Function, kind: ssa.Place_Kind) -> ssa.Invalid {
+	_ = add_place(f, kind)
+	p := &f.places[len(f.places) - 1]
+	p.value, p.gone = ssa.NO_VALUE, .Trivial_Phis
+	relink_places(f)
+	return wrong_place(f, .Unexpected_Place, p^)
+}
+
+@(test)
+ssa_validate_places_of_the_code :: proc(t: ^testing.T) {
+	for damage, i in ([]Damage{
+		proc(f: ^ssa.Function) -> ssa.Invalid { return {} },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return drop_place(f, find_place_index(f, .Write, Q)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return drop_place(f, find_place_index(f, .Write, AH)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return drop_place(f, find_place_index(f, .Write, A)) }, // the root of ah
+		proc(f: ^ssa.Function) -> ssa.Invalid { return drop_place(f, find_place_index(f, .Call_Result, Q)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_place(f, .Write) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_place(f, .Call_Result) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // marked, so it is there
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value, p.gone = ssa.NO_VALUE, .Trivial_Phis
+			relink_places(f)
+			return {}
+		},
+		// Marked, but the code has no such definition.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_gone_place(f, .Write) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return add_gone_place(f, .Call_Result) },
+		// What a pass has cut off or removed is still in the code.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			side_unreachable(f)
+			for &p in f.places[1:] do if p.addr == 0x16 do p.value, p.gone = ssa.NO_VALUE, .Trivial_Phis
+			relink_places(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			for &p in f.places[1:] do if p.kind == .Call_Result do p.value, p.gone = ssa.NO_VALUE, .Trivial_Phis
+			relink_places(f)
+			return {}
+		},
+	}) {
+		c: Case
+		fn, f := zoo_init(t, &c)
+		defer case_destroy(&c)
+		defer functions.function_destroy(&fn)
+		defer ssa.destroy(f)
+		if f == nil do return
+		want := damage(f)
+		got := ssa.validate_places(f, &c.s, &fn)
+		testing.expectf(t, got == want, "number %d: got %v, want %v", i, got, want)
+	}
+	free_all(context.temp_allocator)
+}
+
+// Whether a value of one block can be used in another is compared with the plain meaning of it: there
+// is no way from the first block to the use that avoids the definition.
+@(test)
+ssa_validate_dominance_on_random_graphs :: proc(t: ^testing.T) {
+	state := rand.create(20261226)
+	context.random_generator = rand.default_random_generator(&state)
+	refused, accepted, cut_off := 0, 0, 0
+	for graph in 0 ..< 200 {
+		defer free_all(context.temp_allocator)
+		// Every instruction computes something and jumps anywhere, or goes on, or both.
+		N :: 12
+		code: [N + 1]Instr
+		ops: [N + 1][2]ir.Op
+		for &o, i in ops {
+			to := START + u64(rand.int_max(N + 1))
+			o[0] = op(.Not, r(AL), r(B))
+			o[1] = i == N ? ret() : rand.int_max(3) == 0 ? jump(to) : branch(to)
+			code[i].ops = o[:]
+		}
+		c: Case
+		case_init(&c, code[:])
+		defer case_destroy(&c)
+		f := build(t, &c.s, &c.fs, START)
+		defer ssa.destroy(f)
+		if f == nil do return
+
+		// In every second one a pass has decided some branches, so that blocks cannot be reached.
+		if graph % 2 == 1 {
+			for &b, i in f.blocks {
+				if b.term.kind != .Branch || rand.int_max(3) != 0 do continue
+				cut_edge(f, ssa.Block_Id(i), u32(rand.int_max(2)))
+				b.term.kind, b.term.args = .Goto, nil
+			}
+			relink_users(f)
+			if !testing.expect_value(t, validate_without_trivial_phis(t, f), ssa.Invalid{}) do return
+		}
+		reachable := reachable_without(f, ssa.NO_BLOCK)
+
+		nots := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		for v, i in f.values do if v.kind == .Op && v.code == .Not do append(&nots, ssa.Value_Id(i))
+		for def in nots {
+			a := f.values[def].block
+			avoiding := reachable_without(f, a)
+			for use in nots {
+				if use == def do continue
+				b := f.values[use].block
+				was := ssa.args(f, use)[0]
+				want := wrong(f, .Not_Dominated, use)
+				if !avoiding[b] do want = {}
+				if want.kind == .None do accepted += 1
+				else do refused += 1
+				if !reachable[a] && reachable[b] do cut_off += 1
+				ssa.args(f, use)[0] = def
+				relink_users(f)
+				got := ssa.validate(f)
+				ssa.args(f, use)[0] = was
+				if !testing.expectf(t, got == want, "got %v, want %v, %d in b%d by b%d in\n%s", got, want, def, a, b, text_of(f)) do return
+			}
+		}
+	}
+	testing.expectf(
+		t, refused > 1000 && accepted > 1000 && cut_off > 100,
+		"%d refused, %d of them from unreachable blocks, %d accepted", refused, cut_off, accepted,
+	)
+}
+
+// Removes the phis that have become trivial, one after the other, and returns what else is wrong.
+@(private = "file")
+validate_without_trivial_phis :: proc(t: ^testing.T, f: ^ssa.Function, loc := #caller_location) -> ssa.Invalid {
+	for {
+		invalid := ssa.validate(f)
+		if invalid.kind != .Trivial_Phi do return invalid
+		only := invalid.value
+		for arg in ssa.args(f, invalid.value) do if arg != invalid.value do only = arg
+		err := ssa.replace(f, invalid.value, only, pass = .Trivial_Phis)
+		if !testing.expect_value(t, err, ssa.Replace_Error.None, loc = loc) do return invalid
+	}
+}
+
+@(private = "file")
+reachable_without :: proc(f: ^ssa.Function, without: ssa.Block_Id) -> []bool {
+	seen := make([]bool, len(f.blocks), context.temp_allocator)
+	work := make([dynamic]ssa.Block_Id, context.temp_allocator)
+	append(&work, FIRST)
+	for len(work) > 0 {
+		b := pop(&work)
+		if b == without || seen[b] do continue
+		seen[b] = true
+		append(&work, ..f.blocks[b].term.succs[:])
+	}
+	return seen
+}
+
+// Whatever `replace` lets through as long as `new` is computed before `old` leaves a valid function,
+// but for phis that have become trivial.
+@(test)
+ssa_valid_after_random_replaces :: proc(t: ^testing.T) {
+	x: Fixture
+	if !testing.expect(t, fixture_init_hex(&x, MEDIA_UNIT_FW)) do return
+	defer fixture_destroy(&x)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	testing.expect_value(t, session.add_seeds(&fs, &x.bin, &x.cfg), facts.Error.None)
+	a: functions.Analysis
+	functions.analysis_init(&a, &fs)
+	defer functions.analysis_destroy(&a)
+	testing.expect(t, functions.update(&a, &x.store, &fs).kind == .None)
+
+	state := rand.create(20261226)
+	context.random_generator = rand.default_random_generator(&state)
+	whole, pieces := 0, 0
+	for &fn in a.fns.list {
+		free_all(context.temp_allocator)
+		f, err := ssa.build(&x.store, &fn)
+		defer ssa.destroy(f)
+		if !testing.expect_value(t, err.kind, ssa.Build_Error_Kind.None) do return
+		for _ in 0 ..< 200 {
+			old := ssa.Value_Id(rand.int_max(len(f.values)))
+			v := f.values[old]
+			if v.block == ssa.NO_BLOCK do continue
+			// Before it in its block, or at the entry.
+			list := f.blocks[rand.int_max(2) == 0 ? v.block : FIRST].values[:]
+			if v.kind == .Phi do list = f.blocks[FIRST].values[:len(f.vars)]
+			at, found := slice.linear_search(list, old)
+			if found do list = list[:at]
+			else if v.block == FIRST do continue
+			if len(list) == 0 do continue
+			new := rand.choice(list)
+			bits, wide := v.bits, f.values[new].bits
+			if v.type == .Bits && wide > bits {
+				piece := ssa.Piece{u8(rand.int_max(int(wide - bits) + 1)), bits}
+				if ssa.replace(f, old, new, piece, .Trivial_Phis) == .None do pieces += 1
+			} else {
+				if ssa.replace(f, old, new, pass = .Trivial_Phis) == .None do whole += 1
+			}
+		}
+		invalid := validate_without_trivial_phis(t, f)
+		testing.expectf(t, invalid.kind == .None, "0x%x: %v", fn.entry, invalid)
+		invalid = ssa.validate_places(f, &x.store, &fn)
+		testing.expectf(t, invalid.kind == .None, "0x%x: %v", fn.entry, invalid)
+	}
+	testing.expectf(t, whole > 1000 && pieces > 1000, "%d values and %d pieces replaced", whole, pieces)
+	free_all(context.temp_allocator)
 }

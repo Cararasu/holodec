@@ -1,7 +1,8 @@
 # holodec (Odin rewrite)
 
 Layered decompiler. Layers 0 to 2 exist for classic AVR; layer 2 is the fact store and function
-composition. Of layer 3 there is the construction of the SSA form, which nothing uses yet.
+composition. Of layer 3 there is the construction of the SSA form and its validator, which nothing
+uses yet.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -562,12 +563,30 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
 * Values change their users only through `replace(old, new, piece)`, which moves origins and places along.
   It refuses to replace an `add` or `sub` that a `carry` or `overflow` asks about by anything but the same
   operation, and to remove a phi without the name of the pass, which its place keeps as the reason.
-  The caller must make sure that `new` is computed before the users of `old`.
+  The caller must make sure that `new` is computed before the users of `old`, and with a piece before
+  `old` itself.
+* `validate` checks the rules of the form and returns the first thing that is wrong, with its value, block,
+  argument or place: every value in exactly one block, arguments that are live and have the type, space
+  and width their user needs (the rules of `ir.validate`), computed on every way to their use, one phi
+  argument per edge and no trivial phi, edges the same from both ends, exits and calls with all
+  variables, intrinsics with all spaces, lists of users, origins and places. It needs only the function,
+  so a pass can be followed by it. `validate_places` also needs the store and the `functions.Function`: it
+  compares the table with the code, where every register write and every register after a call must have
+  its place, with a live value or marked with the pass that removed it, and no other place of these two
+  kinds may be there, marked or not. Blocks that cannot be reached are allowed; there
+  the arguments must be live values, but need not come before their use, and a phi can be trivial: in a loop
+  that is cut off, its only other value can be computed from the phi itself. What a call leaves in the registers
+  must be taken before the next call. `build` calls neither.
+  They do not show that a value is the right one. The order of memory versions is not checked: a load can
+  have any memory of its space that is computed before it. A place other than that of a phi can lead to
+  a wrong live value, as only the width and the bits are compared. Wrong values are for the comparison of
+  the interpreters to find, but that does not look at the table of places.
 * `write_function` prints it. A value is named after the register it was first written to, `r24.2`, with
   `.0` for the value at the entry; others are `tN:width`, without a width for 1 bit. The short text hides
   flags, memory values and whatever else only the state handed to a call or exit needs, and the
   computation of a return address; `...` stands for the hidden part of a state. A state lists the
-  registers this function has written, so not those with what they had at the entry or after a call.
+  registers this function has written, so not those with what they had at the entry or after a call, and
+  at a return not the stack pointer.
   `.Complete` hides nothing. The numbers are made for the text and differ between the two.
   The short text does not show what `sei`, `cli` and `reti` do to the interrupt flag, as it is one of the flags. The complete one
   (`-ssa=all`) has the flag at every call and exit, but no line for a constant written to it: a `cli` whose
@@ -1056,8 +1075,10 @@ Package `session` decides which file that is.
 * `device_values_match_datasheets`: the device profiles against values copied from the
   avr-libc headers (the headers are not needed at test time).
 * `ssa_*` (`tests/ssa_build_test.odin`): the SSA form of small functions, mostly for a made-up
-  architecture with sub-registers, compared as text; every function of `media_unit_fw.hex` and of some
-  corpus programs is built and checked for consistency (users, edges, phis, places).
+  architecture with sub-registers, compared as text; every function of `media_unit_fw.hex` and of the
+  whole corpus is built and validated, those of the first also after random replaces. For every rule of
+  the validator there are functions damaged in one place, with the exact error expected, and its
+  dominance is compared with plain reachability on random graphs.
 * `decode_matches_thesis_*`: disassembly matches the listings from the thesis, which came from
   an independent disassembler.
 * Per-instruction tests with flag values from the AVR instruction set manual.

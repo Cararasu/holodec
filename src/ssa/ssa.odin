@@ -78,7 +78,7 @@ Var :: struct {
 
 Block_Kind :: enum u8 {
 	Code,
-	Entry, // the first block, if it can not be the code at the entry as something jumps there
+	Entry, // the first block, if it cannot be the code at the entry: something jumps there, or it cannot be lifted
 	Rest,  // goes on inside the instruction at `addr` after a branch that is not its last operation
 	Exit,  // only an exit, for one side of a branch or one target of a switch
 }

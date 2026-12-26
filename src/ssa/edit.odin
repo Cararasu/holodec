@@ -109,8 +109,8 @@ Replace_Error :: enum u8 {
 //
 // The origins and places of `old` go to `new`. If `old` has no effect, it is removed: `resolve` finds
 // from it what its users have now, `new` or an Extract of the piece, so always as many bits as `old`.
-// The place of a phi is then gone, with `pass` as the reason, so a phi needs one. Loads, stores, results and entry values
-// stay where they are, without users.
+// The place of a phi is then gone, with `pass` as the reason, so a phi needs one. Loads, stores, results
+// and entry values stay where they are, without users.
 //
 // A Carry or Overflow asks about the operation and not only about the value. So if one uses `old`,
 // `new` must be the same operation on the same operands.

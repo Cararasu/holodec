@@ -412,7 +412,7 @@ fill_blocks :: proc(b: ^Builder) {
 		b.defs[i] = id
 	}
 
-	for block in reverse_postorder(b) {
+	for block in reverse_postorder(b.f) {
 		// The rest of an instruction and exits are filled together with the block before them.
 		if b.state[block].filled do continue
 		switch f.blocks[block].kind {
@@ -427,35 +427,6 @@ fill_blocks :: proc(b: ^Builder) {
 		if b.err.kind != .None do return
 	}
 	for s, i in b.state do if !s.filled || !s.sealed do fail(b, .Bad_Function, f.blocks[i].addr)
-}
-
-@(private = "file")
-reverse_postorder :: proc(b: ^Builder) -> []Block_Id {
-	Frame :: struct {
-		block: Block_Id,
-		next:  int,
-	}
-	order := make([dynamic]Block_Id, 0, len(b.f.blocks))
-	seen := make([]bool, len(b.f.blocks))
-	stack := make([dynamic]Frame)
-	append(&stack, Frame{})
-	seen[0] = true
-	for len(stack) > 0 {
-		top := &stack[len(stack) - 1]
-		succs := b.f.blocks[top.block].term.succs[:]
-		if top.next == len(succs) {
-			append(&order, top.block)
-			pop(&stack)
-			continue
-		}
-		to := succs[top.next]
-		top.next += 1
-		if seen[to] do continue
-		seen[to] = true
-		append(&stack, Frame{block = to})
-	}
-	slice.reverse(order[:])
-	return order[:]
 }
 
 @(private = "file")

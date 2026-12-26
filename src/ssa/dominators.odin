@@ -1,0 +1,109 @@
+package ssa
+
+import "core:slice"
+
+// Which block is on every way from the first block to which other one. The algorithm is that of Cooper,
+// Harvey and Kennedy, "A Simple, Fast Dominance Algorithm". Nothing here recurses.
+//
+// Blocks are numbered by their rank, their place in reverse postorder from 1 on.
+@(private)
+Dominators :: struct {
+	rank:  []u32, // per block, 0 if it cannot be reached
+	first: []u32, // per rank, from 1 on. The blocks that r dominates are those with a `first` in
+	size:  []u32, // [first[r], first[r] + size[r])
+}
+
+// The edges must be in order. Allocates with context.allocator, and nothing is freed.
+@(private)
+find_dominators :: proc(f: ^Function) -> (d: Dominators) {
+	order := reverse_postorder(f)
+	n := u32(len(order))
+	d.rank = make([]u32, len(f.blocks))
+	for b, i in order do d.rank[b] = u32(i) + 1
+
+	// The closest dominator of each, as ranks, 0 as long as it is not known. It has the lower rank.
+	above := make([]u32, n + 1)
+	above[1] = 1
+	// Per rank, those of its predecessors, the highest first, which mostly is the deepest. If every block
+	// of a long chain can go to one exit, any other order would walk up the whole chain for each. That still
+	// happens, so the time is quadratic, if a side block shares that exit (32000 blocks take 1.2 s), and
+	// in a ladder of irreducible loops.
+	preds := make([][dynamic]u32, n + 1)
+	for b, i in order do preds[i + 1] = make([dynamic]u32, 0, len(f.blocks[b].preds))
+	#reverse for b, i in order {
+		for to in f.blocks[b].term.succs do append(&preds[d.rank[to]], u32(i) + 1)
+	}
+	for changed := true; changed; {
+		changed = false
+		for r in 2 ..= n {
+			best: u32
+			for p in preds[r] {
+				q := p
+				if above[q] == 0 do continue
+				if best == 0 do best = q
+				for q != best {
+					if q > best do q = above[q]
+					else do best = above[best]
+				}
+			}
+			if above[r] != best {
+				above[r] = best
+				changed = true
+			}
+		}
+	}
+
+	// Numbers for the tree, so that a question takes no walk: every subtree is one range.
+	d.first = make([]u32, n + 1)
+	d.size = make([]u32, n + 1)
+	next := make([]u32, n + 1)
+	slice.fill(d.size, 1)
+	for r := n; r > 1; r -= 1 do d.size[above[r]] += d.size[r]
+	d.first[1] = 1
+	next[1] = 2
+	for r in 2 ..= n {
+		d.first[r] = next[above[r]]
+		next[above[r]] += d.size[r]
+		next[r] = d.first[r] + 1
+	}
+	return
+}
+
+// Whether every way from the first block to `b`, which must be reachable, goes through `a`. No if `a`
+// cannot be reached: its range is only the number 0, which no reachable block has.
+@(private)
+dominates :: proc(d: ^Dominators, a, b: Block_Id) -> bool {
+	x, y := d.rank[a], d.rank[b]
+	return d.first[x] <= d.first[y] && d.first[y] < d.first[x] + d.size[x]
+}
+
+// The blocks that can be reached from the first one. Allocates with context.allocator, and nothing is
+// freed.
+@(private)
+reverse_postorder :: proc(f: ^Function) -> []Block_Id {
+	Frame :: struct {
+		block: Block_Id,
+		next:  int,
+	}
+	order := make([dynamic]Block_Id, 0, len(f.blocks))
+	seen := make([]bool, len(f.blocks))
+	stack := make([dynamic]Frame)
+	append(&stack, Frame{})
+	seen[0] = true
+	for len(stack) > 0 {
+		top := &stack[len(stack) - 1]
+		succs := f.blocks[top.block].term.succs[:]
+		if top.next == len(succs) {
+			append(&order, top.block)
+			pop(&stack)
+			continue
+		}
+		to := succs[top.next]
+		top.next += 1
+		if seen[to] do continue
+		seen[to] = true
+		append(&stack, Frame{block = to})
+	}
+	slice.reverse(order[:])
+	return order[:]
+}
