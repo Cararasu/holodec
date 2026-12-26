@@ -508,13 +508,11 @@ web_answers_outlive_the_session :: proc(t: ^testing.T) {
 }
 
 // Fails at one call, and counts what is allocated.
-@(private = "file")
 Failing_Allocator :: struct {
 	backing:               mem.Allocator,
 	calls, fail_at, alive: int, // fail_at 0: never
 }
 
-@(private = "file")
 failing_allocator_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
 	f := (^Failing_Allocator)(data)
 	#partial switch mode {

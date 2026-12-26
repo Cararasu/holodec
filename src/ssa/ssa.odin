@@ -46,7 +46,7 @@ Type :: enum u8 {
 // the new memory.
 Value :: struct {
 	imm:       u64,
-	addr:      u64,         // of the instruction that made it, else 0
+	addr:      u64,         // of the instruction that made it; 0 is one like any other, see `no_addr`
 	list:      []Value_Id,  // the arguments if there are more than fit in `args`
 	args:      [3]Value_Id, // use the proc `args`
 	n_args:    u32,
@@ -59,6 +59,10 @@ Value :: struct {
 	type:      Type,
 	bits:      u8,          // 0 unless type == .Bits
 	space:     arch.Space_Id, // type == .Memory, and for a Load
+	// No instruction made it, and `addr` is 0: a constant, an entry value, a phi, the Extract that `replace`
+	// puts in the place of one of the last two or of such an Extract, and what is Removed. The origins do
+	// not tell: they move with `replace`.
+	no_addr:   bool,
 }
 
 // Who uses a value: a value, or the terminator of a block.

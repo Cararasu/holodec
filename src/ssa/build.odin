@@ -410,11 +410,11 @@ fill_blocks :: proc(b: ^Builder) {
 		id := NO_VALUE
 		if v.reg != REG_NONE {
 			bits := f.arch.registers[v.reg].bits
-			id = add_value(f, Value{kind = .Entry, type = .Bits, bits = bits, reg = v.reg, imm = u64(i), block = 0}, nil)
+			id = add_value(f, Value{kind = .Entry, type = .Bits, bits = bits, reg = v.reg, imm = u64(i), block = 0, no_addr = true}, nil)
 			add_origin(f, id, Origin{addr = f.entry, reg = v.reg, bits = bits})
 			append(&f.places, Place{addr = f.entry, kind = .Entry, reg = v.reg, value = id, bits = bits})
 		} else {
-			id = add_value(f, Value{kind = .Entry, type = .Memory, space = v.space, reg = REG_NONE, imm = u64(i), block = 0}, nil)
+			id = add_value(f, Value{kind = .Entry, type = .Memory, space = v.space, reg = REG_NONE, imm = u64(i), block = 0, no_addr = true}, nil)
 		}
 		b.defs[i] = id
 	}
@@ -485,7 +485,7 @@ look_up :: proc(b: ^Builder, block: Block_Id, var: int) -> (v: Value_Id) {
 @(private = "file")
 add_phi :: proc(b: ^Builder, block: Block_Id, var: int) -> Value_Id {
 	v := b.f.vars[var]
-	phi := Value{kind = .Phi, type = .Memory, space = v.space, reg = v.reg, imm = u64(var), block = block}
+	phi := Value{kind = .Phi, type = .Memory, space = v.space, reg = v.reg, imm = u64(var), block = block, no_addr = true}
 	if v.reg != REG_NONE {
 		phi.type = .Bits
 		phi.bits = b.f.arch.registers[v.reg].bits

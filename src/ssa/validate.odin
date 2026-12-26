@@ -19,10 +19,10 @@ Invalid_Kind :: enum u8 {
 	None,
 
 	// Values
-	Bad_Value,      // a type, width, space, variable or register that its kind or operation cannot have, or a values[0]
+	Bad_Value,      // a type, width, space, variable, register or `no_addr` that its kind or operation cannot have, or a values[0]
 	Bad_Constant,   // not masked to its width, or not the one that Function.consts has for it
 	Bad_Operation,  // an ir operation that makes no value
-	Bad_Removed,    // replaced, but has users, or does not lead to a live value
+	Bad_Removed,    // replaced, but has users or an address, or does not lead to a live value
 	Argument_Count, // for a phi: not one per edge into its block
 	Dead_Argument,  // an argument that is no value or a replaced one
 	Wrong_Type,     // an argument: a memory for bits, bits for a memory, or a Call or the like outside of a Result
@@ -92,8 +92,8 @@ Checker :: struct {
 //
 // Not checked: whether a value is the right one, and with it whether a load, store, call or exit has the
 // latest memory. Any memory of the space that is computed before it will do. Also not the addresses of
-// values, terminators and blocks, except where a place needs them, the id of an Intrinsic, which case
-// belongs to which successor, and whether a value has origins at all.
+// values, terminators and blocks, except where a place needs them or there must be none, the id of an
+// Intrinsic, which case belongs to which successor, and whether a value has origins at all.
 //
 // Memory that cannot be had is not reported, as in `build`.
 validate :: proc(f: ^Function) -> Invalid {
@@ -215,7 +215,7 @@ check_values :: proc(c: ^Checker) -> bool {
 		at := Invalid{value = id, block = v.block}
 		if v.kind == .Removed {
 			at.kind = .Bad_Removed
-			if v.users != 0 do return fail(c, at)
+			if v.users != 0 || !v.no_addr || v.addr != 0 do return fail(c, at)
 			// `resolve` would not come back from a circle. values[0] leads to itself.
 			for to := id; !is_live(f, to); to = f.values[to].args[0] {
 				if int(to) >= len(f.values) || followed[to] == i do return fail(c, at)
@@ -250,6 +250,14 @@ check_value :: proc(c: ^Checker, at: Invalid, v: ^Value) -> bool {
 		bad.kind = .Wrong_Block
 		return fail(c, bad)
 	}
+
+	// Whether an instruction made it, see Value.no_addr. An Op without one can only be a piece.
+	may, must: bool
+	#partial switch v.kind {
+	case .Const, .Entry, .Phi: may, must = true, true
+	case .Op:                  may = v.code == .Extract
+	}
+	if (v.no_addr && (!may || v.addr != 0)) || (must && !v.no_addr) do return fail(c, bad)
 
 	list := args(f, at.value)
 	n := 0

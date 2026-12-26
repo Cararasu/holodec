@@ -88,7 +88,7 @@ Instr :: struct {
 	size: u32, // 0 is 1
 }
 
-// The instructions from address 0x10 on, one per address. Without operations and with size 0 it cannot be
+// The instructions from address 0x10 on (or Case.start), one per address. Without operations and with size 0 it cannot be
 // lifted; NOP is an empty one.
 @(private = "file")
 NOP :: Instr{size = 1}
@@ -99,18 +99,19 @@ START :: u64(0x10)
 
 @(private = "file")
 Case :: struct {
-	code: []Instr,
-	arch: arch.Architecture,
-	fe:   blocks.Frontend,
-	s:    blocks.Store,
-	fs:   facts.Store,
+	code:  []Instr,
+	start: u64, // the address of the first one
+	arch:  arch.Architecture,
+	fe:    blocks.Frontend,
+	s:     blocks.Store,
+	fs:    facts.Store,
 }
 
 @(private = "file")
 fake_lift :: proc(fe: ^blocks.Frontend, addr: u64, b: ^ir.Builder, text: ^strings.Builder) -> (size: u32, ok: bool) {
-	code := (^Case)(fe.user).code
-	if addr < START || addr >= START + u64(len(code)) do return 1, false
-	i := code[addr - START]
+	c := (^Case)(fe.user)
+	if addr < c.start || addr >= c.start + u64(len(c.code)) do return 1, false
+	i := c.code[addr - c.start]
 	if i.size == 0 && len(i.ops) == 0 do return 1, false
 	for op in i.ops {
 		ir.emit(b, op)
@@ -121,8 +122,8 @@ fake_lift :: proc(fe: ^blocks.Frontend, addr: u64, b: ^ir.Builder, text: ^string
 
 // `c` must not move afterwards, and `code` must live as long.
 @(private = "file")
-case_init :: proc(c: ^Case, code: []Instr) {
-	c.code = code
+case_init :: proc(c: ^Case, code: []Instr, start := START) {
+	c.code, c.start = code, start
 	c.arch = fake_arch
 	c.fe = {arch = &c.arch, lift = fake_lift, user = c}
 	blocks.store_init(&c.s, &c.fe)
@@ -190,8 +191,8 @@ place :: proc(f: ^ssa.Function, kind: ssa.Place_Kind, addr: u64, reg: arch.Reg_I
 	return ok ? p.value : ssa.NO_VALUE
 }
 
-// What has to hold for every function: the rules of the validator, and what is only so as long as no
-// pass has changed the control flow.
+// What has to hold for every function: the rules of the validator and of its text, and what is only so
+// as long as no pass has changed the control flow.
 @(private = "file")
 expect_sound :: proc(t: ^testing.T, s: ^blocks.Store, fn: ^functions.Function, f: ^ssa.Function, loc := #caller_location) {
 	err := ssa.validate(f)
@@ -220,6 +221,7 @@ expect_sound :: proc(t: ^testing.T, s: ^blocks.Store, fn: ^functions.Function, f
 	wrong := 0
 	for _, n in missing do if n != 0 do wrong += 1
 	testing.expectf(t, wrong == 0, "0x%x: %d writes that order memory without their step", f.entry, wrong, loc = loc)
+	for detail in ssa.Detail do expect_sound_text(t, f, detail, loc)
 }
 
 // --- short ways to write operations -------------------------------------------------------------
@@ -1187,7 +1189,7 @@ b0:  0x0010
 // After changes to a function that was built from `c` without other entries.
 @(private = "file")
 expect_still_sound :: proc(t: ^testing.T, c: ^Case, f: ^ssa.Function, loc := #caller_location) {
-	fn := function_at(&c.s, &c.fs, START, nil)
+	fn := function_at(&c.s, &c.fs, c.start, nil)
 	defer functions.function_destroy(&fn)
 	expect_sound(t, &c.s, &fn, f, loc)
 }
@@ -1453,6 +1455,105 @@ ssa_text_goes_to_the_callers_builder :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.to_string(sb), text_of(f, detail))
 		strings.builder_destroy(&sb)
 	}
+}
+
+// The text as data for forms that no real program has; see ssa_text_test.odin.
+@(test)
+ssa_text_of_made_up_functions :: proc(t: ^testing.T) {
+	load := ir.Op{code = .Load, space = DATA, dst = tmp(0, 16), a = r(SP)}
+	halt := ir.Op{code = .Intrinsic, a = k(0)}
+	for code in ([][]Instr{
+		// A loop to the entry, a flag in the state, sub-registers, an intrinsic.
+		{{ops = {load, op(.Eq, r(Z), tmp(0, 16), k(0, 16)), op(.Not, r(AH), r(B)), branch(START)}}, {ops = {halt, set(QH, r(C))}}, {ops = {ret()}}},
+		{{ops = {jump_to(r(AW))}}}, // unknown jump
+		{BAD},                      // not lifted, in a block that is not code
+		{{ops = {branch(0x40)}}, {ops = {jump(0x50)}}},
+	}) {
+		c: Case
+		case_init(&c, code)
+		defer case_destroy(&c)
+		ssa.destroy(build(t, &c.s, &c.fs, START)) // checks the text, too
+	}
+	free_all(context.temp_allocator)
+}
+
+// The address of the one line that defines `id`.
+@(private = "file")
+expect_line_addr :: proc(t: ^testing.T, f: ^ssa.Function, id: ssa.Value_Id, want: Maybe(u64), loc := #caller_location) {
+	text, err := ssa.function_text(f, .Short, context.temp_allocator)
+	testing.expect_value(t, err, nil, loc = loc)
+	found := 0
+	for l in text.lines {
+		if l.value != id do continue
+		testing.expect_value(t, l.addr, want, loc = loc)
+		found += 1
+	}
+	testing.expect_value(t, found, 1, loc = loc)
+}
+
+// The Extract that `replace` puts in the place of a value has the address of that, or none like it.
+@(test)
+ssa_text_address_of_a_piece :: proc(t: ^testing.T) {
+	// Of an instruction. At 0, too.
+	for start in ([]u64{0, START}) {
+		c: Case
+		case_init(&c, {
+			{ops = {op(.Not, tmp(0, 16), r(SP)), op(.Not, r(B), r(B)), op(.Not, r(SP), tmp(0, 16))}},
+			{ops = {op(.Not, r(C), r(B))}},
+			{ops = {ret()}},
+		}, start)
+		defer case_destroy(&c)
+		f := build(t, &c.s, &c.fs, start)
+		defer ssa.destroy(f)
+		if f == nil do return
+		old, not_c := place(f, .Write, start, B), place(f, .Write, start + 1, C)
+		wide := ssa.args(f, place(f, .Write, start, SP))[0]
+		testing.expect_value(t, ssa.replace(f, old, wide, {8, 8}), ssa.Replace_Error.None)
+		expect_still_sound(t, &c, f)
+		expect_line_addr(t, f, ssa.resolve(f, old), start)
+		expect_line_addr(t, f, not_c, start + 1)
+	}
+
+	// Of a phi, also when the piece has got origins from another value.
+	{
+		c: Case
+		case_init(&c, {
+			{ops = {op(.Not, r(SP), r(SP)), branch(0x12)}},
+			{ops = {op(.Not, r(B), r(B))}},
+			{ops = {op(.Not, r(C), r(B))}},
+			{ops = {op(.Not, r(AH), r(C))}},
+			{ops = {ret()}},
+		})
+		defer case_destroy(&c)
+		f := build(t, &c.s, &c.fs, START)
+		defer ssa.destroy(f)
+		if f == nil do return
+		phi := place(f, .Phi, 0x12, B)
+		testing.expect_value(t, ssa.replace(f, phi, place(f, .Write, 0x10, SP), {8, 8}, .Trivial_Phis), ssa.Replace_Error.None)
+		piece := ssa.resolve(f, phi)
+		expect_still_sound(t, &c, f)
+		expect_line_addr(t, f, piece, nil)
+		expect_line_addr(t, f, place(f, .Write, 0x12, C), 0x12)
+		testing.expect_value(t, ssa.replace(f, place(f, .Write, 0x13, AH), piece), ssa.Replace_Error.None)
+		testing.expect(t, count_origins(f, piece) > 0)
+		expect_still_sound(t, &c, f)
+		expect_line_addr(t, f, piece, nil)
+	}
+
+	// Of a value at the entry.
+	{
+		c: Case
+		case_init(&c, {{ops = {op(.Not, r(C), r(B))}}, {ops = {ret()}}})
+		defer case_destroy(&c)
+		f := build(t, &c.s, &c.fs, START)
+		defer ssa.destroy(f)
+		if f == nil do return
+		not_c := place(f, .Write, 0x10, C)
+		testing.expect_value(t, ssa.replace(f, place(f, .Entry, 0x10, B), place(f, .Entry, 0x10, A), {8, 8}), ssa.Replace_Error.None)
+		expect_still_sound(t, &c, f)
+		expect_line_addr(t, f, ssa.args(f, not_c)[0], nil)
+	}
+	free_all(context.temp_allocator)
 }
 
 // With a recursive construction these need a frame per block, which no stack has room for.
@@ -1835,6 +1936,7 @@ ssa_validate_ordered_writes :: proc(t: ^testing.T) {
 			f.values[step(f)].type, f.values[step(f)].bits = .Bits, 1
 			return wrong(f, .Bad_Value, step(f))
 		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_no_address(f, step(f)) },
 		// A register whose writes order nothing, a space, and no variable.
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			f.values[step(f)].imm = u64(f.var_of[B])
@@ -2185,6 +2287,18 @@ unlink_use :: proc(f: ^ssa.Function, use: u32, value: ssa.Value_Id) {
 Damage :: proc(f: ^ssa.Function) -> ssa.Invalid
 
 @(private = "file")
+has_address :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> ssa.Invalid {
+	f.values[id].no_addr = false
+	return wrong(f, .Bad_Value, id)
+}
+
+@(private = "file")
+has_no_address :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> ssa.Invalid {
+	f.values[id].addr, f.values[id].no_addr = 0, true
+	return wrong(f, .Bad_Value, id)
+}
+
+@(private = "file")
 expect_damage :: proc(t: ^testing.T, damages: []Damage, loc := #caller_location) {
 	for damage, i in damages {
 		c: Case
@@ -2246,6 +2360,16 @@ ssa_validate_values :: proc(t: ^testing.T) {
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			id := find(f, .Removed)
 			f.values[id].users = 1
+			return wrong(f, .Bad_Removed, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Removed)
+			f.values[id].no_addr = false
+			return wrong(f, .Bad_Removed, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Removed)
+			f.values[id].addr = 2
 			return wrong(f, .Bad_Removed, id)
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
@@ -2349,6 +2473,24 @@ ssa_validate_values :: proc(t: ^testing.T) {
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			id := find(f, .Intrinsic)
 			f.values[id].type, f.values[id].bits = .Bits, 8
+			return wrong(f, .Bad_Value, id)
+		},
+
+		// Whether an instruction made it.
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_address(f, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_address(f, find(f, .Entry)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_address(f, find(f, .Phi)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_no_address(f, find(f, .Call)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_no_address(f, find(f, .Intrinsic)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_no_address(f, find(f, .Result)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_no_address(f, find_op(f, .Undefined)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // a piece can be of a phi, and then it has none
+			has_no_address(f, find_op(f, .Extract))
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Phi)
+			f.values[id].addr = 0x10
 			return wrong(f, .Bad_Value, id)
 		},
 
@@ -3520,6 +3662,7 @@ ssa_valid_after_random_replaces :: proc(t: ^testing.T) {
 		testing.expectf(t, invalid.kind == .None, "0x%x: %v", fn.entry, invalid)
 		invalid = ssa.validate_places(f, &x.store, &fn)
 		testing.expectf(t, invalid.kind == .None, "0x%x: %v", fn.entry, invalid)
+		for detail in ssa.Detail do expect_sound_text(t, f, detail)
 	}
 	testing.expectf(t, whole > 1000 && pieces > 1000, "%d values and %d pieces replaced", whole, pieces)
 	free_all(context.temp_allocator)

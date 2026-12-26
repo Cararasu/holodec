@@ -73,7 +73,7 @@ unlink :: proc(f: ^Function, value: Value_Id, use: u32) {
 constant :: proc(f: ^Function, value: u64, bits: u8) -> Value_Id {
 	key := Const_Key{value & ir.mask(bits), bits}
 	if id, ok := f.consts[key]; ok do return id
-	id := add_value(f, Value{kind = .Const, type = .Bits, bits = bits, imm = key.value, reg = REG_NONE, block = NO_BLOCK}, nil)
+	id := add_value(f, Value{kind = .Const, type = .Bits, bits = bits, imm = key.value, reg = REG_NONE, block = NO_BLOCK, no_addr = true}, nil)
 	f.consts[key] = id
 	return id
 }
@@ -141,7 +141,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	if !whole && (removed || o.users != 0) {
 		by = new_value(f, Value{
 			kind = .Op, code = .Extract, type = .Bits, bits = o.bits, imm = u64(offset),
-			reg = o.reg, addr = o.addr, block = o.block,
+			reg = o.reg, addr = o.addr, no_addr = o.no_addr, block = o.block,
 		}, {new})
 		list := &f.blocks[o.block].values
 		at, found := slice.linear_search(list[:], old)
@@ -205,7 +205,7 @@ remove :: proc(f: ^Function, id, by: Value_Id) {
 	b := &f.blocks[v.block]
 	list := v.kind == .Phi ? &b.phis : &b.values
 	if at, found := slice.linear_search(list[:], id); found do ordered_remove(list, at)
-	v^ = Value{kind = .Removed, args = {0 = by}, reg = REG_NONE, block = NO_BLOCK}
+	v^ = Value{kind = .Removed, args = {0 = by}, reg = REG_NONE, block = NO_BLOCK, no_addr = true}
 }
 
 @(private = "file")

@@ -595,8 +595,9 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   argument or place: every value in exactly one block, arguments that are live and have the type, space
   and width their user needs (the rules of `ir.validate`), computed on every way to their use, one phi
   argument per edge and no trivial phi, edges the same from both ends, exits and calls with all
-  variables, intrinsics and ordered writes with all spaces, the latter with the right register, lists of users, origins and places. It needs only the function,
-  so a pass can be followed by it. `validate_places` also needs the store and the `functions.Function`: it
+  variables, intrinsics and ordered writes with all spaces, the latter with the right register, `no_addr` exactly
+  where no instruction made the value (an Extract can have it or not), lists of users, origins and places. It needs
+  only the function, so a pass can be followed by it. `validate_places` also needs the store and the `functions.Function`: it
   compares the table with the code, where every register write and every register after a call must have
   its place, with a live value or marked with the pass that removed it, and no other place of these two
   kinds may be there, marked or not. Blocks that cannot be reached are allowed; there
@@ -619,6 +620,14 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   `if.1 = r0.1[7:1]` can still come before it, where the bit is computed: in the complete text, or if something else uses it, too.
   The complete text (`-ssa=all`) adds the memory values that it takes, and has a `result` line for each that it gives. Other flags are only in the short text
   if something shown uses them.
+* `function_text` gives the same text as data, for a reader that must not parse it: blocks (with the indices of
+  `Function.blocks`), lines and pieces, all as offsets into one text. Both procs run the same printer. A piece is
+  plain or names a value or a block. The name of a value (`write_value_name`) has no padding and no width: these
+  are plain text after it. Constants are pieces that name a value, too, although no line defines them. Every other value
+  that is named has a line that defines it, but for those at the entry. A line has the address of its instruction, and 0 is one like
+  any other. These have none: the head of a block, the list of the values at the entry, a phi, the piece of another value that
+  `replace` puts in the place of a phi or a value at the entry (`Value.no_addr`), and the end of a block that is there only for
+  the entry (`Block_Kind.Entry`) or has no terminator.
 
 **Running it.** `run` runs the program from an address until it comes to a `Stop`: an address, and
 the stack pointer there if it matters. With the return address as the stop that is one call of a function.
@@ -1286,6 +1295,8 @@ Package `session` decides which file that is.
   whole corpus is built and validated, those of the first also after random replaces. For every rule of
   the validator there are functions damaged in one place, with the exact error expected, and its
   dominance is compared with plain reachability on random graphs.
+* `ssa_text_*` (`tests/ssa_text_test.odin`): the text as data. For real and made-up functions, short and complete: the pieces
+  put together are the lines that `write_function` writes, and what they name exists and is defined.
 * `ssa_run_*` (`tests/ssa_interp_test.odin`): the SSA interpreter against the flat IR, from the same state. The
   end, its address, the registers, all written memory, and the loads and stores with their order and values
   must agree (`ir.Machine.observer` records them). If a run ends in the middle of a function's form, the
