@@ -240,6 +240,9 @@ rejected (test).
 
 ## Phase 3: SSA construction (layer 3)
 
+- [ ] First: a simpler IR per instruction. `add` and `sub` take an optional carry-in, `carry t, n` and
+      `overflow t` give the flags of the operation that made `t`, and results go straight into
+      registers. Today `cpi` lifts to 23 operations, then to 7. Checked against simavr as before.
 - [ ] SSA data structure: per function, an arena (`virtual.Arena`) so rebuilding means
       `free_all`. Blocks with phis listed separately and terminators on the block, as the
       `main2` sketch already had.
@@ -371,6 +374,11 @@ Start only after phase 6 works for AVR.
       today; port AVR to it as the first test, and check the generated IR is identical.
 - [ ] Sub-registers with `zero_extends_parent` (already in `arch.Register`), flags as separate
       registers, segment registers.
+- [ ] Builtins: named operations with declared inputs, outputs and memory effects and their own
+      evaluator, for instructions that would only be noise as plain arithmetic: crypto (AES, SHA,
+      CRC32, carry-less multiply) and string instructions. `repne scasb` lifts to a general memory
+      scan; that it is a `strlen` (al = 0, no limit) is recognised later, on SSA. On AVR only `des`
+      would need one.
 - [ ] Loaders: ELF64 and PE.
 - [ ] Calling conventions: SysV x86-64, Microsoft x64, cdecl/stdcall.
 - [ ] Stack-pointer delta analysis becomes essential (x86 `ret` is just a load and a jump).
