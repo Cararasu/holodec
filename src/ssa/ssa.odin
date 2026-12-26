@@ -193,8 +193,14 @@ Function :: struct {
 	consts:       map[Const_Key]Value_Id,
 }
 
+// How many functions this thread has built and not destroyed. Only counted in test builds: the memory
+// comes from the system, so their report of leaks does not see it.
+@(thread_local)
+live_functions: int
+
 destroy :: proc(f: ^Function) {
 	if f == nil do return
+	when ODIN_TEST do live_functions -= 1
 	arena := f.arena // `f` is in it
 	virtual.arena_destroy(&arena)
 }

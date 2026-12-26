@@ -159,6 +159,7 @@ def main():
 
     check_refused_start([program], 2, "usage: holodec-web")
     check_refused_start([program, binary, "-save"], 2, "use holodec for that")
+    check_refused_start([program, binary, "-ssa=all"], 2, "has no -ssa: use holodec for that")
     check_refused_start([program, binary, "-json=x.json"], 2, "use holodec for that")
     check_refused_start([program, binary, "-marker"], 2, "unknown option -marker")
     for port in ("", "65536", "-1", "0x50", "8_0"):

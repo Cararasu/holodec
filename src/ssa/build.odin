@@ -108,6 +108,7 @@ build :: proc(s: ^blocks.Store, fn: ^functions.Function) -> (f: ^Function, err: 
 	alloc_err: mem.Allocator_Error
 	f, alloc_err = virtual.arena_growing_bootstrap_new_by_name(Function, "arena", ARENA_BLOCK)
 	if alloc_err != nil do return nil, {kind = .Out_Of_Memory}
+	when ODIN_TEST do live_functions += 1
 	b, builder_err := new(Builder)
 	if builder_err != nil {
 		destroy(f)

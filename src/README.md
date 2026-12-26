@@ -1,8 +1,8 @@
 # holodec (Odin rewrite)
 
 Layered decompiler. Layers 0 to 2 exist for classic AVR; layer 2 is the fact store and function
-composition. Of layer 3 there is the construction of the SSA form, its validator and its interpreter,
-which only the tests use yet.
+composition. Of layer 3 there is the construction of the SSA form, which `-ssa` prints, and its validator
+and interpreter, which only the tests use yet.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -44,6 +44,7 @@ odin test tests -vet -strict-style
 
 build/holodec.exe workingdir/fibrec.hex -ir
 build/holodec.exe workingdir/fibrec.elf -functions
+build/holodec.exe workingdir/fibrec.hex -ssa
 ```
 
 `holodec.exe <file> [options]`: the file is Intel HEX or AVR ELF, told apart by content, not by
@@ -94,7 +95,7 @@ prints the options (see below).
   themselves are found from their symbols (all 26 in `notes.elf`), and `-noentry=0` drops the
   bogus seed.
 
-`holodec.exe` with no arguments prints the options: `-ir`, `-functions`, `-device=NAME`, `-no-isa-check`,
+`holodec.exe` with no arguments prints the options: `-ir`, `-functions`, `-ssa`, `-ssa=all`, `-device=NAME`, `-no-isa-check`,
 `-pc3`, `-rampz`, `-eind` and `-no-default-entry`, and the fact
 flags `-entry=ADDR`, `-noentry=ADDR`, `-noreturn=ADDR`, `-returns=ADDR`, `-no-heuristic`,
 `-no-guess`, `-no-proven`, `-facts`, `-project=FILE`, `-save`, `-replace-binary`, and for saved decisions
@@ -106,9 +107,9 @@ be a project itself, see "Session library".
 name exits 2 and lists the known ones.
 The inputs are checked in the order project file, input file, device, and only the first error is
 printed. The exit code is 2 for a bad option, no input file given, two input files, `-project=`, `-import=`
-`-export=` or `-json=` given twice, the same file for the last two, `-json=-` with `-functions` or `-facts`,
-two projects (one as the input and
-one with `-project`), `-replace-binary` without a binary, an unknown name in `-forget=`, another option
+`-export=` or `-json=` given twice, the same file for the last two, `-json=-` with `-functions`, `-ssa` or `-facts`,
+another word than `all` in `-ssa=`, two projects (one as the input and one with `-project`),
+`-replace-binary` without a binary, an unknown name in `-forget=`, another option
 beside `-decisions`, an unknown `-device`, an ELF for a
 core that is not supported (avrtiny, where no other argument helps) and no entry points, and 1 for
 any other error, also for an unknown device in a project.
@@ -527,6 +528,10 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
   function with an `unknown_exit`: an unresolved jump, or code that could not be lifted. Its blocks
   and calls may be incomplete. A jump through `push; push; ret` counts as a return, so the mark is
   missing there. A function whose entry cannot be lifted has no blocks, and the line says only that.
+* `-ssa` prints the functions in SSA form after that and before `-facts`: for each an empty line, its line as
+  `-functions` prints it, and its blocks (see "SSA"). `-ssa=all` leaves nothing out; the last one given counts. Like
+  `-functions` it only adds to the listing. `-save` and `-json=FILE` write the same with and without it. If a
+  function has no SSA form, by a bug or for lack of memory, a line says why, the rest is printed, and the exit code is 1.
 * `.Not_Converged` prints a warning to stderr and the run goes on, exit code 0. `.Fact` is an
   internal error: exit code 1, before anything is printed or saved.
 
@@ -776,6 +781,14 @@ save_err := session.save(s)  // to fw.hex.holodec
 * The options are the decisions that are neither facts nor about the device: `No_Default_Entry`
   (`-no-default-entry`, saved as `no_default_entry`) and `No_Guesses` (`-no-guess`, `no_guess`). The
   overrides are saved as `pc3`, `rampz`, `eind` and `no_isa_check` (`avr.override_names`).
+* **SSA forms** (`src/session/ssa.odin`). `function_ssa` gives the form of the function at an entry, built when
+  somebody asks for it, so an update takes no longer. The session keeps it until an `update` builds that
+  function again or drops it, or the results go as a whole: with an import, a new fact store (below) or
+  `close`. That is enough, because a form depends only on its function and on lifted instructions, which never
+  change. Everything else that has a part in it (known targets of a jump, calls that do not return, what is an
+  entry) makes `update` build the function again. An error is `.Ssa`, or `.No_Function`; it is not
+  kept, so the next call tries again. `write_ssa` appends what `-ssa` prints and keeps all the forms.
+  `parse_ssa_flag` reads that flag.
 * `write_listing` and `write_facts` append what the command line prints (the listing, and `-facts` with
   its empty line in front) to a `strings.Builder` of the caller. Call `update` first, also after a
   change of the facts: they print the results as they are.
@@ -791,7 +804,8 @@ save_err := session.save(s)  // to fw.hex.holodec
   every function, and the counters of the analysis start from zero.
 * Ownership: `open` returns a pointer, as a session holds pointers into itself. Everything in it
   belongs to it and uses the allocator given to `open`, except for the texts and lists inside facts:
-  they are in the fact store's own arena, with pages from the system. `close` frees both. The caller
+  they are in the fact store's own arena, with pages from the system, and so is every SSA form in one of its
+  own. `close` frees them all. The caller
   keeps what it passed in, and frees error texts with `error_destroy`. The comment on `Session` says
   how long pointers into it are valid. No proc leaves scratch in the caller's
   `context.temp_allocator`.
@@ -1148,6 +1162,10 @@ Package `session` decides which file that is.
     targets of its jump table are not known, so the cases run from the flat IR, on the attiny85 at -Os with
     `__mulhi3`, which only a case calls. That is 80 of the 7200 calls per device, and 0.02% of the instructions,
     and in the whole programs 33 to 38 instructions per device, all in the 5 builds of switch_dense.
+* `session_ssa_*` (`tests/session_ssa_test.odin`): the forms that a session keeps. After random changes of facts, in
+  random programs and a real one, the complete text must be that of a new session with the same decisions. The
+  pages of a form come from the system, where the test runner sees no leak, so in test builds
+  `ssa.live_functions` counts the forms of each thread.
 * `decode_matches_thesis_*`: disassembly matches the listings from the thesis, which came from
   an independent disassembler.
 * Per-instruction tests with flag values from the AVR instruction set manual.

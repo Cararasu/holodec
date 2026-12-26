@@ -104,59 +104,68 @@ write_tail_call_note :: proc(sb: ^strings.Builder, a: ^Analysis, site, target: u
 // - the note of the guess, if it is a guessed function (see is_guessed).
 // Lists are never cut off: this is the place to look for all of it.
 write_functions :: proc(sb: ^strings.Builder, a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store, names: map[u64]string) {
-	guessed := make(map[u64]bool, context.temp_allocator)
+	guessed := guessed_entries(a, fs, context.temp_allocator)
+	for _, fn in a.fns.list do write_function(sb, a, s, fs, names, guessed, fn)
+}
+
+// The entries of the guessed functions, see is_guessed. The map is the caller's.
+guessed_entries :: proc(a: ^Analysis, fs: ^facts.Store, allocator := context.allocator) -> (guessed: map[u64]bool) {
+	guessed = make(map[u64]bool, allocator)
 	for start in a.discovery.functions do if is_guessed(a, fs, start) do guessed[start.addr] = true
+	return
+}
 
+// The line of write_functions for a.fns.list[fn]. `guessed` is from guessed_entries.
+write_function :: proc(sb: ^strings.Builder, a: ^Analysis, s: ^blocks.Store, fs: ^facts.Store, names: map[u64]string, guessed: map[u64]bool, fn: int) {
+	f := &a.fns.list[fn]
 	targets := make([dynamic]u64, context.temp_allocator)
-	for &f, fn in a.fns.list {
-		fmt.sbprintf(sb, "; function 0x%04x", f.entry)
-		if name, named := names[f.entry]; named do fmt.sbprintf(sb, " %s", name)
-		if len(f.blocks) == 0 {
-			fmt.sbprintf(sb, ": no blocks, could not lift 0x%04x", f.entry)
-		} else {
-			fmt.sbprintf(sb, ": %d block%s, ", len(f.blocks), plural(len(f.blocks)))
-			for r, i in ranges(&f, s, context.temp_allocator) {
-				fmt.sbprintf(sb, "%s0x%04x-0x%04x", i > 0 ? ", " : "", r[0], r[1])
+	fmt.sbprintf(sb, "; function 0x%04x", f.entry)
+	if name, named := names[f.entry]; named do fmt.sbprintf(sb, " %s", name)
+	if len(f.blocks) == 0 {
+		fmt.sbprintf(sb, ": no blocks, could not lift 0x%04x", f.entry)
+	} else {
+		fmt.sbprintf(sb, ": %d block%s, ", len(f.blocks), plural(len(f.blocks)))
+		for r, i in ranges(f, s, context.temp_allocator) {
+			fmt.sbprintf(sb, "%s0x%04x-0x%04x", i > 0 ? ", " : "", r[0], r[1])
+		}
+	}
+
+	for tail in ([?]bool{false, true}) {
+		clear(&targets)
+		for c in f.calls do if c.tail == tail do append(&targets, c.target)
+		if len(targets) == 0 do continue
+		sort_unique(&targets, proc(a, b: u64) -> bool { return a < b })
+		strings.write_string(sb, tail ? "; tail calls " : "; calls ")
+		for target, i in targets do write_address(sb, i, target)
+	}
+	if f.unknown_exit && len(f.blocks) > 0 do strings.write_string(sb, "; may continue in unknown code")
+
+	if scc := a.graph.sccs[a.graph.scc_of[fn]]; scc.recursive {
+		strings.write_string(sb, "; recursive")
+		if scc.count > 1 {
+			strings.write_string(sb, " (with ")
+			n := 0
+			for other in scc_members(&a.graph, scc) {
+				if int(other) == fn do continue
+				write_address(sb, n, a.fns.list[other].entry)
+				n += 1
 			}
-		}
-
-		for tail in ([?]bool{false, true}) {
-			clear(&targets)
-			for c in f.calls do if c.tail == tail do append(&targets, c.target)
-			if len(targets) == 0 do continue
-			sort_unique(&targets, proc(a, b: u64) -> bool { return a < b })
-			strings.write_string(sb, tail ? "; tail calls " : "; calls ")
-			for target, i in targets do write_address(sb, i, target)
-		}
-		if f.unknown_exit && len(f.blocks) > 0 do strings.write_string(sb, "; may continue in unknown code")
-
-		if scc := a.graph.sccs[a.graph.scc_of[fn]]; scc.recursive {
-			strings.write_string(sb, "; recursive")
-			if scc.count > 1 {
-				strings.write_string(sb, " (with ")
-				n := 0
-				for other in scc_members(&a.graph, scc) {
-					if int(other) == fn do continue
-					write_address(sb, n, a.fns.list[other].entry)
-					n += 1
-				}
-				strings.write_byte(sb, ')')
-			}
-		}
-
-		if nr, ok := no_return_fact(fs, f.entry); ok {
-			strings.write_string(sb, "; ")
-			facts.write_value(sb, nr.value)
-			fmt.sbprintf(sb, " (%v", nr.source)
-			if nr.note != "" do fmt.sbprintf(sb, ": %s", nr.note)
 			strings.write_byte(sb, ')')
 		}
-		if guessed[f.entry] {
-			guess, _ := facts.peek(fs, facts.make_key(.Function_Entry, facts.code(f.entry)))
-			fmt.sbprintf(sb, "; guessed (%s)", guess.note)
-		}
-		strings.write_byte(sb, '\n')
 	}
+
+	if nr, ok := no_return_fact(fs, f.entry); ok {
+		strings.write_string(sb, "; ")
+		facts.write_value(sb, nr.value)
+		fmt.sbprintf(sb, " (%v", nr.source)
+		if nr.note != "" do fmt.sbprintf(sb, ": %s", nr.note)
+		strings.write_byte(sb, ')')
+	}
+	if guessed[f.entry] {
+		guess, _ := facts.peek(fs, facts.make_key(.Function_Entry, facts.code(f.entry)))
+		fmt.sbprintf(sb, "; guessed (%s)", guess.note)
+	}
+	strings.write_byte(sb, '\n')
 }
 
 // What to tell the user about an error of `update`, without a newline; nothing for .None.

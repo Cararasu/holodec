@@ -7,6 +7,7 @@ import "core:strings"
 import "../facts"
 import "../loader"
 import "../project"
+import "../ssa"
 
 // For decisions: an exit code, an HTTP status, what to offer the user. The text says the rest.
 Error_Kind :: enum u8 {
@@ -31,6 +32,9 @@ Error_Kind :: enum u8 {
 	                // container; without an error there the text says whether the given positions, the contents
 	                // of layout.json or a lack of memory are the reason
 	Fact,           // open: a bug in holodec, the store refused an entry of the file; see fact
+	No_Function,    // function_ssa: no function starts at the address
+	Ssa,            // function_ssa, write_ssa: a function has no SSA form, which is a bug in holodec or a lack
+	                // of memory; see ssa
 }
 
 // `text` is owned: free it with error_destroy. The zero Error means success and owns nothing.
@@ -43,6 +47,7 @@ Error :: struct {
 	container: project.Error,       // State_Changed, _Locked, Layout; Binary_Unread: this one or os_err; State, Import, Export: or `project`
 	project:   facts.Project_Error, // State, Import: the decisions, or an old JSON file; Export; has an os_err of its own
 	fact:      facts.Error,         // Fact
+	ssa:       ssa.Build_Error,     // Ssa
 	allocator: mem.Allocator,       // of text: the one given to open
 }
 

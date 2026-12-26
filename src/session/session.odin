@@ -37,6 +37,7 @@ import "../facts"
 import "../functions"
 import "../loader"
 import "../project"
+import "../ssa"
 
 // The default of Session.growth_limit. A program that is analysed once never gets there.
 GROWTH_LIMIT :: 4096
@@ -101,7 +102,8 @@ Open_Options :: struct {
 // options are fixed until close. Never copy a Session: it holds pointers into itself.
 //
 // Pointers and slices into it, and ids from it, are valid until:
-// - analysis, code: the next update or import;
+// - analysis, code, ssa_forms: the next update or import. The next update keeps the forms of functions it
+//   does not build again;
 // - fs: the next update, import or change of a fact. Facts are named by key and source here because a
 //   Fact_Id lasts no longer either: update may move the decisions to a new store, where the same
 //   id is another fact;
@@ -116,6 +118,9 @@ Session :: struct {
 	code:         blocks.Store,
 	fs:           facts.Store,
 	analysis:     functions.Analysis, // the results; empty before the first update
+	// By entry, the functions whose SSA form somebody has asked for, see function_ssa. All of them are
+	// current for `analysis`.
+	ssa_forms:    map[u64]^ssa.Function,
 	names:        map[u64]string,  // symbol names in program memory, see loader.symbol_names
 
 	binary_path:  string,          // as given; "" for bytes without a name, and if the project has the binary
@@ -209,6 +214,8 @@ close :: proc(s: ^Session) {
 	// open calls this for a session it has only half built. All parts it has not come to are
 	// zero, and destroying a zero value does nothing.
 	context.allocator = s.allocator
+	drop_ssa_forms(s)
+	delete(s.ssa_forms)
 	functions.analysis_destroy(&s.analysis)
 	facts.store_destroy(&s.fs)
 	blocks.store_destroy(&s.code)
@@ -314,6 +321,7 @@ update :: proc(s: ^Session) -> functions.Update_Error {
 	// If that fails, which would be a bug in holodec, the old store is still right, only slower.
 	if has_outgrown(s) do _ = rebuild_facts(s, &s.fs)
 	err := functions.update(&s.analysis, &s.code, &s.fs)
+	drop_old_ssa_forms(s)
 	if s.fresh_facts == nil do s.fresh_facts = len(s.fs.facts)
 	return err
 }
@@ -559,6 +567,7 @@ rebuild_facts :: proc(s: ^Session, from: ^facts.Store) -> facts.Error {
 		facts.store_destroy(&fs)
 		return err
 	}
+	drop_ssa_forms(s) // of functions that go now
 	functions.analysis_destroy(&s.analysis) // it has ids of facts in the old store
 	facts.store_destroy(&s.fs)
 	s.fs = fs // may be moved: nothing points into a store but its readers

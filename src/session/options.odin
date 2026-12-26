@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:strings"
 import "../avr"
 import "../project"
+import "../ssa"
 
 // The decisions that are no facts, as a project has them: the device, its overrides and the options.
 
@@ -36,12 +37,13 @@ option_from_name :: proc(name: string) -> (option: Option, ok: bool) {
 }
 
 // What an argument of a command line was. For everything but .Handled nothing has changed, and
-// write_flag_error has the text for the last two.
+// write_flag_error has the text for the last three.
 Flag_Result :: enum u8 {
 	Handled,
 	Not_Ours,      // another flag: the caller goes on with facts.fact_from_flag and its own flags
 	Missing_Value, // nothing behind the "="
 	Given_Twice,   // a file that can be given only once
+	Unknown_Word,  // behind the "=", only parse_ssa_flag
 }
 
 // Puts one argument into `o`. This is for all programs that open what their command line names, so
@@ -90,7 +92,18 @@ parse_file_flag :: proc(name: ^string, arg, prefix: string) -> (result: Flag_Res
 	return .Handled, ""
 }
 
-// One line for the user, without a newline at the end, about what the two procs above say of `arg`.
+// Reads -ssa and -ssa=all into `show`, what to give write_ssa. The last one counts. Not every program
+// prints SSA, so parse_open_flag leaves it out.
+parse_ssa_flag :: proc(show: ^Maybe(ssa.Detail), arg: string) -> Flag_Result {
+	switch arg {
+	case "-ssa":     show^ = .Short
+	case "-ssa=all": show^ = .Complete
+	case:            return strings.has_prefix(arg, "-ssa=") ? .Unknown_Word : .Not_Ours
+	}
+	return .Handled
+}
+
+// One line for the user, without a newline at the end, about what the procs above say of `arg`.
 write_flag_error :: proc(sb: ^strings.Builder, result: Flag_Result, arg, earlier: string) {
 	switch result {
 	case .Handled, .Not_Ours: // no error
@@ -103,6 +116,8 @@ write_flag_error :: proc(sb: ^strings.Builder, result: Flag_Result, arg, earlier
 		}
 		value := strings.index_byte(arg, '=') + 1
 		fmt.sbprintf(sb, "%s given twice, with %s and %s: only one can be used", arg[:value], earlier, arg[value:])
+	case .Unknown_Word:
+		fmt.sbprintf(sb, "unknown name in %s; known: all", arg)
 	}
 }
 

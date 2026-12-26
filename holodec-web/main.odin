@@ -35,7 +35,7 @@ DEFAULT_PORT :: 8017
 // Flags of holodec that write something or choose what it prints.
 @(rodata)
 CLI_ONLY := [?]string{
-	"-save", "-export", "-import", "-forget", "-decisions", "-replace-binary", "-json", "-ir", "-functions", "-facts",
+	"-save", "-export", "-import", "-forget", "-decisions", "-replace-binary", "-json", "-ir", "-functions", "-facts", "-ssa",
 }
 
 main :: proc() {
@@ -60,7 +60,7 @@ run :: proc() -> (exit_code: int) {
 		switch result {
 		case .Handled:
 			continue
-		case .Missing_Value, .Given_Twice:
+		case .Missing_Value, .Given_Twice, .Unknown_Word:
 			session.write_flag_error(&text, result, arg, earlier)
 			fmt.eprintln(strings.to_string(text))
 			return 2

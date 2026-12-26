@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
+import "../arch"
 import "../ir"
 
 // The text of a function. A value is named after the register it was first written to, with a number
@@ -17,6 +18,17 @@ Detail :: enum u8 {
 	// without flags (and without the stack pointer at a return); "..." stands for the rest.
 	Short,
 	Complete,
+}
+
+// What to tell the user about an error of `build`, without a newline; nothing for .None.
+write_build_error :: proc(sb: ^strings.Builder, err: Build_Error, a: ^arch.Architecture) {
+	switch err.kind {
+	case .None:
+	case .Out_Of_Memory: strings.write_string(sb, "out of memory")
+	case .Bad_Register:  fmt.sbprintf(sb, "register %s has an impossible size or parent", a.registers[err.reg].name)
+	case .Bad_Op:        fmt.sbprintf(sb, "the instruction at 0x%04x has an invalid operation", err.addr)
+	case .Bad_Function:  fmt.sbprintf(sb, "its blocks do not fit together at 0x%04x", err.addr)
+	}
 }
 
 @(private = "file")

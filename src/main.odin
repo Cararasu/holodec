@@ -8,6 +8,7 @@ import "facts"
 import "functions"
 import "project"
 import "session"
+import "ssa"
 
 // The command line tool: it parses arguments, calls the session library, prints and picks the exit
 // code. Everything else belongs in the library, where other programs can use it too.
@@ -23,6 +24,9 @@ options:
   -ir           print the lifted IR under each instruction
   -functions    print one line per function after the blocks: byte ranges (end exclusive),
                 calls, recursion and whether it returns
+  -ssa          print every function in SSA form after the blocks and the lines of -functions,
+                without flags, stack and other state that nothing shown needs ("...")
+  -ssa=all      the same with everything
   -device=NAME  device or generic core (atmega328p, avr5, ...): memory layout, vectors, and
                 rejection of instructions the core lacks
   -no-isa-check lift instructions the device's core lacks
@@ -34,7 +38,8 @@ options:
   -json=FILE    also write the results as JSON (functions, blocks, calls, instructions, facts,
                 symbols), with -ir the lifted IR, too. If FILE exists, it is replaced only if it
                 is such an export. -json=- prints the JSON instead of the listing, and cannot be
-                combined with -functions or -facts. It has nothing to do with -export
+                combined with -functions, -ssa or -facts. The JSON has no SSA form. It has nothing
+                to do with -export
 
 facts (ADDR is a byte address, hex with 0x or decimal; repeatable: the last of
 -entry/-noentry on an address wins, likewise -noreturn/-returns, and replaces a fact
@@ -102,6 +107,7 @@ main :: proc() {
 	defer delete(forget)
 	import_path, export_path, json_path: string
 	show_ir, show_functions, show_facts, show_decisions, save: bool
+	show_ssa: Maybe(ssa.Detail)
 
 	for arg in os.args[1:] {
 		if is_handled(arg, session.parse_open_flag(&input, arg)) do continue
@@ -115,6 +121,7 @@ main :: proc() {
 		case is_handled(arg, session.parse_file_flag(&import_path, arg, "-import=")):
 		case is_handled(arg, session.parse_file_flag(&export_path, arg, "-export=")):
 		case is_handled(arg, session.parse_file_flag(&json_path, arg, "-json=")):
+		case is_handled(arg, session.parse_ssa_flag(&show_ssa, arg), ""):
 		case strings.has_prefix(arg, "-forget="):
 			what, known := session.forget_from_word(arg[len("-forget="):])
 			if !known {
@@ -145,6 +152,10 @@ main :: proc() {
 	json_to_stdout := json_path == "-"
 	if json_to_stdout && (show_functions || show_facts) {
 		fmt.eprintfln("%s adds to the listing, but -json=- prints only the JSON, which has that already", show_functions ? "-functions" : "-facts")
+		os.exit(2)
+	}
+	if json_to_stdout && show_ssa != nil {
+		fmt.eprintln("-ssa adds to the listing, but -json=- prints only the JSON, which has no SSA form")
 		os.exit(2)
 	}
 	if json_path != "" && !json_to_stdout && export_path != "" && project.same_path(json_path, export_path) {
@@ -251,8 +262,11 @@ main :: proc() {
 		strings.write_byte(&out, '\n')
 		functions.write_functions(&out, &s.analysis, &s.code, &s.fs, s.names)
 	}
+	ssa_err: session.Error
+	if detail, show := show_ssa.?; show do ssa_err = session.write_ssa(&out, s, detail)
 	if show_facts do session.write_facts(&out, s)
 	fmt.print(strings.to_string(out))
+	if ssa_err.kind != .None do exit_with(ssa_err) // the others are printed, but this is no success
 }
 
 // Whether the library has dealt with `arg`. Ends the process if `arg` is wrong.
@@ -260,7 +274,7 @@ is_handled :: proc(arg: string, result: session.Flag_Result, earlier: string) ->
 	switch result {
 	case .Handled:  return true
 	case .Not_Ours: return false
-	case .Missing_Value, .Given_Twice:
+	case .Missing_Value, .Given_Twice, .Unknown_Word:
 	}
 	text := strings.builder_make(context.temp_allocator)
 	session.write_flag_error(&text, result, arg, earlier)
