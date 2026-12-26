@@ -1,8 +1,8 @@
 # holodec (Odin rewrite)
 
 Layered decompiler. Layers 0 to 2 exist for classic AVR; layer 2 is the fact store and function
-composition. Of layer 3 there is the construction of the SSA form, which `-ssa` prints, and its validator
-and interpreter, which only the tests use yet.
+composition. Of layer 3 there is the construction of the SSA form, which `-ssa` prints and in which the targets of
+jump tables are found, and its validator and interpreter, which only the tests use yet.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -26,6 +26,8 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              carries them
 L3  ssa      one function in SSA form: values, places in the program, printer,
              validator, interpreter
+    tables   where a computed jump goes, found on the SSA form, and the loop that
+             makes facts of that for layer 2
 L3+          simplification, signatures, AST: not written yet
 ```
 
@@ -283,9 +285,9 @@ looks up its own facts this way, as `add_derived` refuses a key that was read.
 **Derived facts.** `add_derived` adds a fact tagged with its producer and refuses
 (`.Self_Dependency`) a key the producer read or a kind it enumerated, because the producer
 would be stale the moment it finished. `retract_by_producer` clears a producer's old output.
-So far only `functions.update` derives facts, with two producers: `Proven` `No_Return` facts and
-`Heuristic` `Function_Entry` facts for guessed entries (see "Functions"). holodec.exe calls it
-once per run.
+There are three producers: `functions.update` derives `Proven` `No_Return` facts and
+`Heuristic` `Function_Entry` facts for guessed entries (see "Functions"), and `tables.update`, which
+calls it, `Jump_Targets` facts (see "Jump tables"). A session and holodec.exe call `tables.update`.
 
 **Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`)
 into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
@@ -335,8 +337,11 @@ unless `-noentry` is given for it. `-returns` is for a function that the analysi
 one that never returns. `-no-heuristic` disables the `Heuristic` source, vector-table guesses and
 entries guessed from tail calls alike, and `-no-proven` the `Proven` source: no function counts as
 never returning unless the user says so. Entries are still guessed then, but code after calls that
-never return is reached, which can change a guess. `-no-guess` hides only the entries guessed from
-tail calls. It is no source but an option of the session
+never return is reached, which can change a guess. Jump tables have the source `Calling_Convention`, or a weaker one,
+so `-no-proven` leaves them alone. There is no flag to switch that source off: a program does it with
+`session.set_source_enabled`, and saved in a project or an exported file of decisions (`-import`) it works here,
+too. The website cannot do it. All jumps whose table has this source are unknown then, and reported as such.
+`-no-guess` hides only the entries guessed from tail calls. It is no source but an option of the session
 (`session.Option.No_Guesses`) like `-no-default-entry`; both are saved in the project, too.
 `-facts` prints every key with its winner and the other facts, except those that an analysis
 added and took back itself (`facts.is_discarded`);
@@ -392,7 +397,9 @@ imports it, and it never changes a lifted instruction.
   unknown exit, and no tail call to a function that returns. Code after a call counts only if
   the callee returns. Functions that call each other are solved together, one SCC at a time,
   bottom-up, starting from "none of them returns", so endless recursion does not return
-  either. A function that can return gets no fact.
+  either. A function that can return gets no fact. `Proven` means proven from the facts in effect: if one of them is
+  wrong, a claim that rests on it can be, too. That can be a `Jump_Targets` fact, which always assumes something (see
+  "Jump tables"), a user's, or any other fact about where a jump or call goes. The claim does not say so.
 * `update` repeats discovery (over the cached instructions), composition and the solver until
   no claim changes, then looks for guessed entries (below) and starts over if a guess changed.
   Call it again after any change to the facts or to `no_guesses`. A claim whose answer did not change
@@ -416,7 +423,7 @@ imports it, and it never changes a lifted instruction.
   `update` returns the same without a new search until a fact or `no_guesses` changes. `update`
   gives up as soon as a pass starts with the same claims and guesses as an earlier one. After
   `.Fact` (the store refused a claim or guess) the `Analysis` is empty and its facts are
-  retracted.
+  retracted. `.Tables_Not_Converged` only comes from `tables.update`, see "Jump tables".
 * A `User` `No_Return` fact that contradicts the code of its function is not a problem in itself:
   it also makes the address an entry (see "Rules for layer 1"), so it always counts, and the
   result does not depend on when it was added.
@@ -444,7 +451,8 @@ imports it, and it never changes a lifted instruction.
   to the rest of the function and lies completely outside it, and the instruction after the jump
   is not reached from there (a rotated loop). A jump from there to the function's own entry is a
   tail call, not coming back: `is_even` and `is_odd` jump to each other. The code there must also
-  not release stack it did not push itself. Excluded are functions that start with a jump (vector
+  not release stack it did not push itself, and have no computed jump, with or without known targets: `ijmp` belongs
+  to the switch before it, or libgcc's `__tablejump2__` would be guessed and take all cases with it. Excluded are functions that start with a jump (vector
   slots, thunks), `brne .+2; rjmp far` and the same with skips, targets of `Jump_Targets` facts,
   and open functions. The comment on `propose` has the exact rules.
 * A function is **open** (`function_open`) if it has an unknown exit or tail-calls an open or
@@ -532,7 +540,7 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
   `-functions` prints it, and its blocks (see "SSA"). `-ssa=all` leaves nothing out; the last one given counts. Like
   `-functions` it only adds to the listing. `-save` and `-json=FILE` write the same with and without it. If a
   function has no SSA form, by a bug or for lack of memory, a line says why, the rest is printed, and the exit code is 1.
-* `.Not_Converged` prints a warning to stderr and the run goes on, exit code 0. `.Fact` is an
+* `.Not_Converged` and `.Tables_Not_Converged` print a warning to stderr and the run goes on, exit code 0. `.Fact` is an
   internal error: exit code 1, before anything is printed or saved.
 
 ## SSA
@@ -654,6 +662,130 @@ It works on an `ir.Machine`, does its values with `ir.eval` and its accesses wit
   the form has no registers for that.
 * Steps are values, terminators and flat instructions. The limit is looked at once per block. In SSA form
   a step is not an instruction, so the count cannot be compared with that of the flat IR.
+
+## Jump tables
+
+Package `tables` answers for one computed jump in one SSA form where it goes (`tables.find`): all targets, sorted,
+or a `Refusal` with the reason. `tables.update` makes `Jump_Targets` facts of the answers (see below). **A wrong list is
+worse than none**, so `find` refuses whatever does not fit. It knows no patterns of instructions:
+
+* From the target it walks back through operations and loads from the code space. What cannot be computed is an
+  **unknown**: a value of the entry, a phi, what a call left, a load from other memory. It then does the calculation
+  for every combination of the unknowns, with `ssa.compute` and thus `ir.eval`, and reads tables from the file.
+* Only bits that matter count, at most 16 for all unknowns of the target and its conditions together. `x - x` and `x ^
+  x` do not depend on x.
+* A **condition** holds if every way to the jump takes that one edge of the branch (`ssa.dominating_edges`). Those
+  that have nothing to do with the bits that the target depends on are left out. All others must be used, or the list
+  could be too long and nobody would know: if one of them also depends on something that the target does not depend on
+  (`if (x < y) switch (x)`), the answer is `Unknown_Condition`.
+  Higher bits of the same unknown are the exception: avr-gcc doubles a 16-bit index in 16 bits, which loses bit 15,
+  but the check looks at it. They are tried out with the rest.
+  The edge of a `switch` that already has its targets is a condition like that of a branch: in its case, its target is
+  the address of the case. A condition on a phi, or on what is loaded from data memory at an address, is refused as well
+  if the phi or the address is made from the unknown (`if (ok[x]) switch (x)`): it says something about x, but not what.
+  A condition that depends on nothing unknown is always looked at, so an assumed zero that contradicts a check gives no list.
+* **Something must limit the length of every table**, or the walk would go on behind its end. That is either a
+  constant **mask** for each unknown in the address (`andi r24, 7`): on every way from the unknown it clears the
+  highest bit that arrives there, until then the bits have only been moved, and what the masks clear does not come
+  back from another way and would not be lost anyway. A mask after a sum, a `com` or a sign extension is part of the
+  calculation. Or it is **conditions**: the unknowns are one index, so that without conditions all addresses are
+  different and equally far apart, and those conditions that look at the whole index leave a range less than half as
+  long. Exactly half is what a check of the sign leaves, however it is written. One that looks at a part of the index
+  (of `j` in `table[j][i]`) or at what a table holds (`f = table[i]; if (f != 0) goto *f;`) takes targets away, but
+  says nothing about the length. Everything else is refused, also a mask for one unknown with a check of another. The
+  comment on `Sink` has the reasons.
+* **Known limits:** a switch over one byte with more than 127 cases is refused. So is one whose compiler knew the
+  range by other means than a check or a mask, e.g. from `x % 5`, and one with a mask on only one byte of an int
+  (`x&0x1FF`). A register of `zero_at_entry` is not taken to be 0 after a call, so a check that uses r1 there is an
+  `Unknown_Condition`, and the switch is refused. For `x >> 4`, `swap; andi 15` is a mask, but a shift is none. A
+  switch that pushes the address of the case and returns to it (`push; push; ret`, avr-gcc -O0 on devices without
+  `jmp`) counts as a return and is not looked at. `& 0xFF` on a wider value counts as a mask, although it can be only
+  a cast. A `switch` over a `char` or `int8_t` is refused on devices with more than 128 KiB: gcc extends the index to
+  16 bits with its sign, but adds it to an address of 24 bits, so without a check the addresses are two groups 0x10000
+  words apart. On the others that happens if the table is so low that the address goes below 0. One over a `uint32_t`
+  is an `Unknown_Condition`, as only the check looks at the upper bytes. Two switches in one function that share a
+  jump (`__tablejump2__`) stay unknown, as the index there is a phi, of which nothing is known. A target that depends
+  on nothing unknown is no table and is refused, too: the jump of `__prologue_saves__` goes back to each caller.
+* **A list can be too long** if the only thing that limits the table is weaker than the table, and nothing in the file tells.
+  Then `find` cannot know:
+  * **A check or mask that is weaker than the table,** with a programmer who knows more: `if (x > 0) goto *table[x]` over a signed
+    byte gives 127 entries, `table[x & 15]` always 16.
+  * **A stricter check that is not one edge on every way,** like `if (x < 5 || x == 7) goto *table[x & 15]`: the ways of `||` meet
+    before the jump. So do those of a check whose result is kept: `ok = y ? x < 5 : x < 9; ...; if (ok) goto *table[x & 15]`.
+  * **A stricter check of a copy** that is not seen as one: it went through data memory or a call (`if (is_valid(x))`), the same
+    memory was read twice (`if (buf[i] < 5) goto *table[buf[i] & 15]`), or the index is a phi, of which nothing is known, and
+    the check was about what it is made from.
+* The list is refused if a target cannot be lifted, if there are more than 4096, if a load is outside of the file, and
+  if a target lies in the bytes that were read as the table: then the walk has gone on into the code behind it.
+* **Assumed zeros:** if it fails, and a register of `Architecture.zero_at_entry` (avr-gcc: r1 and EIND) is one of the
+  unknowns, it is tried again with these at 0 when the function is entered. After a call they are unknown. A
+  `Location_Value` fact for the register, about the function or global, replaces the 0. The result names what it
+  assumed.
+* **No list is `Proven`.** Nothing in the file says how long a table is. The length is taken from the checks and
+  masks before it, and in rare cases these are weaker than the table is long, so that what lies behind it counts, too. So
+  the source of an answer is `Calling_Convention`, or that of a weaker `Location_Value` fact that it needs. A stronger one,
+  also the user's, does not raise it.
+* If the function has **another exit to somewhere unknown**, control could come back from there behind the conditions.
+  The result then says that it assumes otherwise (`unknown_ways`). With two switches in a row that is so only until both
+  have their targets. What is assumed for the other list is not named.
+* All work is bounded: the walk back through the calculation and the conditions, and the operations for all
+  combinations. Whoever reaches a bound gets `Too_Long`, never an answer without the rest.
+* The answer is about one function. **The code of a jump can belong to several**, like `__tablejump2__`, and each comes
+  to it with its own table, while a `Jump_Targets` fact is about the address.
+* The code of the cases is not in the form as long as the jump has no targets. It can lead back to before the jump and
+  change the index there, so an answer has to be checked again in the form with the cases, which works the same.
+* Accepted: a program that writes to its own flash (`spm`) can change a table; the file's bytes are used all the same.
+
+**From answers to facts.** `tables.update` (`src/tables/update.odin`) is `functions.update` and a loop around it. `session.update`
+calls it, and whatever wants the functions of a session has to do the same. It runs `functions.update`, asks `find` about
+every computed jump without targets, adds facts, and starts over, until a round changes nothing. The comment on it has the
+reasons for all of this:
+
+* **All functions that have the jump are asked,** each with its own form. The fact is the union of their lists, has the
+  weakest of their sources, and its note names everything that one of them assumed. If one refuses, there is no fact.
+* **Every fact is checked again** on the functions that it leads to. The loop ends only when `find` gives exactly the list,
+  source and note of every fact, on forms with the cases of all jumps. A list that got longer replaces the old one. A fact
+  without an answer is dropped, and its jump stays unknown for the rest of the update.
+* The note names all that this answer assumes: always "its index is limited to its length", and where it is needed also `r1 = 0`,
+  `eind = 0` and "no way back from unknown code". `-facts` shows it:
+
+  ```
+  ; Jump_Targets 0x029c: Calling_Convention says targets 0x01b8, 0x01c4, ... 0x0254 (complete) (jump table, assumes its index is limited to its length, eind = 0)
+  ```
+
+* A jump for which there is a fact from somewhere else, such as the user's, is not looked at. A fact that is switched off, by
+  `disable` or with its source, stays visible and does not count (but see "Shared jumps are bounded"). Like all derived facts they are not saved.
+* **The results are those of a new session** with the same decisions. For that, every change of the facts takes all
+  jump-table facts back first. So the functions with a switch are built again after each change, and their facts get new ids.
+* Without an unresolved jump there is no SSA form and one run of `functions.update`, as before. `Updater.forms` and `.runs` count
+  both.
+* **It is bounded** by `MAX_ROUNDS` (64) rounds. A round finds all switches that can be reached, and the last one
+  only checks, so switches can lie 63 deep in the cases of others. Beyond it, the error `.Tables_Not_Converged` is a warning like `.Not_Converged`:
+  the results are valid, but without any jump table at all, also without those that had nothing to do with it.
+* **Shared jumps are bounded, too.** Each function with such a jump gets the cases of all, so the time grows with the square
+  of their number. For each shared jump the update multiplies the number of functions with the code behind the
+  list, and if the sum is above `MAX_SHARED` (100000 instructions, about 1 s in a debug build), **no shared jump** gets a
+  fact. Jumps of one function do not count and keep theirs, and lists that are switched off do not count either,
+  but if there is too much without them, their facts go like the others.
+  `Updater.too_much_shared` says if that was so. The listing has a line about it, and the
+  JSON the warning `Shared_Jumps`, which the website shows, too.
+* All these facts assume something, and the `Proven` `No_Return` claims that rest on them do not show it (see "Functions").
+* **Known limits,** besides those of `find`. Only shared jumps below `MAX_SHARED` give wrong results: functions that are too
+  large, and possibly a wrong guessed entry. The others leave jumps unknown, which is reported, or take time.
+  * **libgcc's `__tablejump2__` is shared by all functions that switch through it,** as avr-gcc does on devices with
+    `jmp`. About 20 to 35 such functions of ordinary size reach `MAX_SHARED`, fewer if their cases are long. Then all these
+    switches stay unknown.
+  * **`MAX_SHARED` does not bound the time.** It counts what is known before a run of `functions.update`, so it works one
+    round late if that run finds many more functions with the same jump. How long that takes depends on the
+    code. In a debug build, with a first switch whose 8 cases call all the other functions: about 9 s for 100 functions and
+    1000 instructions in each case, 3 minutes and 2.3 GB for 600 functions and 4000 instructions, and all of it is thrown
+    away. Below the limit every round costs a run: 33 switches with 8 cases of 6 instructions, each in a function that a
+    case of the one before calls, take 10 to 15 s. The way out would be targets for each function, not for the jump.
+  * If a wrong first list has led to code that takes the answer of another jump away, both are dropped.
+  * Below `MAX_SHARED` each function that shares a jump gets the cases of all, as the fact does not know who jumps. So they
+    are larger than they are, and share blocks. A case of the other function can then look like a tail call to the code that it
+    jumps to, which gives a wrong guessed entry (seen with made-up code whose shared `ijmp` lies before both functions).
+  * The time is quadratic in the number of switches in one function: 400 in a row took about 3 s in a debug build.
 
 ## Session library
 
@@ -838,7 +970,8 @@ write_err := export.write(&sb, part)                      // a part, or a struct
 ```
 
 * **One document,** compact, on one line. `holodec_export` (1) goes up when a field changes its meaning or
-  goes away, not for new fields: a reader ignores what it does not know. The parts (`program_part`,
+  goes away, not for new fields or new kinds of warnings: a reader ignores what it does not know, and a
+  warning has its text. The parts (`program_part`,
   `function_part`, `listing_part`, `facts_part`) have the same types and contents and are made by the same
   procs, but only what is asked for. They leave out the number, which belongs first in the answer they are put into.
 * **Two sets of blocks.** `functions[].blocks` are the function's own blocks, the ones `-functions` counts.
@@ -867,7 +1000,9 @@ write_err := export.write(&sb, part)                      // a part, or a struct
   fact store (see "Long sessions" above). The exception "two guesses for one
   entry" (see "Functions") is the same as in the listing.
 * Call `session.update` first; after its error `.Fact` there is nothing to export. `converged` is false, with a
-  warning, after `.Not_Converged`. "No entry points" is only a warning here. The structs of a document or a part hold texts of the session and many
+  warning, after `.Not_Converged` and `.Tables_Not_Converged`: both have the kind `Not_Converged`, and the text says which. `Shared_Jumps`
+  is the line of the listing about shared jumps (see "Jump tables"); `converged` stays true. "No entry points" is only a
+  warning here. The structs of a document or a part hold texts of the session and many
   small allocations: give them an arena, and write them before the session changes. The written JSON is
   independent of the session.
 
@@ -879,7 +1014,7 @@ binary and the names that `check_export_name` refuses are errors, too. `check_fi
 without writing; the command line asks it before `-save`, so a refused name saves nothing. It writes the JSON after the
 save and before `-export`, whose new file would be in the way of a second try. `-json=-` writes the same bytes to stdout
 and leaves out the listing; notes go to stderr. Without entry points (exit code 2) there is no JSON, and
-`.Not_Converged` is only a warning.
+`.Not_Converged` and `.Tables_Not_Converged` are only warnings.
 
 ## Website
 
@@ -1172,10 +1307,17 @@ Package `session` decides which file that is.
   and stores with their order and values must agree. `HOLODEC_ORACLE_CALLS` and `HOLODEC_ORACLE_SEED` work here, too.
   * The forms come from the analysis of the `.elf` with its symbols, as in a session, and each is validated, places
     included, when a run first comes to it.
-  * The test fails if a call leaves a single instruction to the flat IR, except `dense` of switch_dense: the
-    targets of its jump table are not known, so the cases run from the flat IR, on the attiny85 at -Os with
-    `__mulhi3`, which only a case calls. That is 80 of the 7200 calls per device, and 0.02% of the instructions,
-    and in the whole programs 33 to 38 instructions per device, all in the 5 builds of switch_dense.
+  * The test fails if a call leaves a single instruction to the flat IR, except `dense` of switch_dense on the
+    attiny85 at -O0: it goes to its cases by `push; push; ret`, which is a return for the form, so they run from the
+    flat IR. That is 16 of the 7200 calls and 279 of 3.6 million instructions, and 17 instructions of the whole program. On the
+    atmega328p and the atmega2560 there is none.
+* `tables_*`: `tests/tables_test.odin` has `tables.find` on made-up functions and on the corpus against the `.lst`, and
+  `tables_of_the_corpus_in_a_session`, the same through a session. `tables_session_*` (`tests/tables_update_test.odin`) are
+  about the loop: switches in a row and in cases, cases that lead back, jumps that functions share, contradicting facts, the
+  bounds, save and reopen. After every update each fact must be what `find` says about the final functions, and after random
+  changes, in random programs and in the builds of switch_dense, the complete text that of a new session.
+  `tables_session_random_everything` also imports, lets updates fail and changes the bounds;
+  `-define:HOLODEC_TABLES_PROGRAMS=N` and `-define:HOLODEC_TABLES_SEED=N` run others.
 * `session_ssa_*` (`tests/session_ssa_test.odin`): the forms that a session keeps. After random changes of facts, in
   random programs and a real one, the complete text must be that of a new session with the same decisions. The
   pages of a form come from the system, where the test runner sees no leak, so in test builds
@@ -1269,7 +1411,7 @@ function entries found; phase 2.2 exit: the bytes of the functions match), witho
     trampolines (`__trampolines_start/_end`), and from code that is itself direct (a fixed
     point that starts from the code outside all functions). The others are listed as
     indirect-only; the test pins them to fnptr's pointer targets.
-  * `functions.update` runs on the `.elf` with the seeds of the CLI except the symbols (entry
+  * `tables.update` runs on the `.elf` with the seeds of the CLI except the symbols (entry
     points, reset vector, vector table; `recall_discover` is the only call site), so
     entries guessed from tail calls count as found. Any error of the analysis fails the test,
     `.Not_Converged` too. There are two configurations, `device` (as `-device=<mcu>`) and `elf`
@@ -1289,34 +1431,35 @@ function entries found; phase 2.2 exit: the bytes of the functions match), witho
     function) and missed bytes, exact functions, and a boundary F1 that counts only exact
     functions as matched. In each configuration, overall and on every device, 95% of the
     direct functions must be exact, and the only ones that may not be are `dense` in
-    switch_dense: losing the split at tail calls costs only 18 functions, which 95% would allow.
+    switch_dense: losing the split at tail calls costs only 18 functions, which 95% would allow. On the attiny85 it must be exact, too, but
+    at -O0: the table there is made of `rjmp`, so it is code.
     The other numbers are only reported: one large function with a jump table moves the byte
     counts a lot, and the F1 also counts every false entry.
   * Under the device configuration the `.hex` must give the same functions (entries and
     bytes), block starts and lift failures as the `.elf` without symbols: leaving out
     the symbol seeds equals stripping the file.
   * Known limits: code inside a direct function counts as reached even in a jump-table
-    case, so a function called only from a case would count as a miss (none today; the
-    one runtime routine like that is `__mulhi3` in attiny85 `switch_dense-Os`). An ISR
+    case, so a function called only from a case counts as a miss if the jump stays unknown (none
+    today; `__mulhi3` in attiny85 `switch_dense-Os` is found through its jump table). An ISR
     reached only through its vector slot `jmp` would count as direct, but discovery makes
     the slot the entry and the ISR a block (the corpus has no ISRs).
   * Measured: all 1335 functions found in both configurations, 9 of them (`is_odd` at
     -O2/-O3/-Os) and 8 runtime routines (`__usmulhisi3_tail`) through a guess. Entry
     precision is 97.4% (`device`) and 90.5% (`elf`, which takes atmega2560's trampoline
     stubs for vectors).
-  * Boundaries, the same in both configurations: 1320 of the 1335 functions are exact
-    (98.9%), with runtime routines 1600 of 1670; byte precision 99.0%, byte recall 97.1%.
-    Boundary F1 is 96.0% (`device`) and 92.4% (`elf`). The 70 functions that are not exact:
+  * Boundaries, the same in both configurations: 1324 of the 1335 functions are exact
+    (99.2%), with runtime routines 1605 of 1671; byte precision 99.0%, byte recall 99.3%.
+    Boundary F1 is 96.3% (`device`) and 92.7% (`elf`). The 66 functions that are not exact:
 
     | cause | functions | false bytes | missed bytes |
     |---|---:|---:|---:|
-    | `dense` (switch_dense): the cases behind an unresolved `ijmp`/`eijmp`, or `push; push; ret` at attiny85 -O0, are not reached, nor is the jump table between them | 15 | | 3856 |
-    | the same function on atmega328p and atmega2560: `jmp __tablejump2__` is followed, as a function with an unknown exit makes no guess | (10 of the 15) | 140 | |
+    | `dense` (switch_dense) on atmega328p and atmega2560: the symbol has the jump table in it, which is data (40 bytes each), and `jmp __tablejump2__` is followed, as nothing but `dense` goes there | 10 | 140 | 400 |
+    | `dense` on attiny85 at -O0: the cases behind `push; push; ret` are not reached | 1 | | 342 |
     | `__ashrdi3` falls through into `__lshrdi3`, code that both share | 15 | 810 | |
     | `__mulsi3` on attiny85 falls through into `__mulsi3_helper`, which nothing else enters: one function with two symbols | 10 | 460 | |
     | `__divmodhi4`, `__divmodsi4`: a part they `rcall` (`__divmodhi4_neg2`, `__divmodsi4_neg2`) is a function of its own | 30 | | 300 |
 
-    Only `dense` is C code; see "Jump tables" under "Open questions and risks" in `ROADMAP.md`.
+    Only `dense` is C code; for its cases at -O0 see "Unknown exits" under "Open questions and risks" in `ROADMAP.md`.
     The libgcc rows are differences between symbols and control flow, not errors of the analysis.
 
 The corpus is C sources only (`corpus/src`, `corpus/manifest.txt`). `corpus/build.sh` builds
@@ -1372,6 +1515,9 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
   instruction is not modelled;
 * the core check is off without a known device (no `-device`, no ELF core), so then every
   decodable instruction is lifted;
+* avr-gcc keeps 0 in r1, and its startup code sets EIND to 0. Only jump tables use that, and only if they need it
+  (see "Jump tables"); the result says so. Hand-written code need not follow it, and at the entry of an interrupt
+  handler r1 can be anything: gcc's own handlers clear it first, which the calculation sees;
 * `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins";
   `lpm r30, Z+`, `lpm r31, Z+` and the same `elpm` forms use "incremented pointer wins".
   Both follow simavr 1.6, so the differential test checks them, but not the hardware.

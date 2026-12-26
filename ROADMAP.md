@@ -178,12 +178,13 @@ index" below.)
 precision/recall); setting or removing a `No_Return` fact rebuilds only the affected
 functions (test).
 (Met. Boundaries, measured by `tests/recall_test.odin` over the 240 corpus builds without
-symbol seeds: 1320 of the 1335 non-indirect functions have exactly the bytes of their symbol
-(98.9%; the test requires 95%, also per device, and allows no other than `dense` to differ).
-Together with the libgcc and avr-libc routines it is 1600 of 1670, with 99.0% byte precision
-and 97.1% byte recall. These numbers are the same with the device profile and with the ELF core
-only. Boundary F1, which also counts false entries, is 96.0% and 92.4%. The 15 C functions that
-do not match are `dense` in switch_dense: its cases lie behind an unresolved jump table. The
+symbol seeds: 1324 of the 1335 non-indirect functions have exactly the bytes of their symbol
+(99.2%; the test requires 95%, also per device, and allows no other than `dense` to differ).
+Together with the libgcc and avr-libc routines it is 1605 of 1671, with 99.0% byte precision
+and 99.3% byte recall. These numbers are the same with the device profile and with the ELF core
+only. Boundary F1, which also counts false entries, is 96.3% and 92.7%. The 11 C functions that
+do not match are `dense` in switch_dense: ten have their jump table inside, which is data, and one reaches its cases
+by `push; push; ret`. (Before the jump tables of phase 3 it was 1320, and all 15 `dense`.) The
 other 55 are libgcc routines; `src/README.md` has the table of causes, and none is a bug in the
 analysis. Rebuilding: `no_return_change_rebuilds_only_affected_functions` in
 `tests/rebuild_test.odin`.)
@@ -261,14 +262,16 @@ rejected (test).
       instructions it comes from. Passes change values only through one `replace` that carries
       this along; the validator checks that no place is lost.
 - [x] `-ssa` in the CLI. The website shows SSA only once it is simplified (phase 5).
-- [ ] Jump tables: recognised on SSA, they give `Jump_Targets` facts, which flow back into L2.
+- [x] Jump tables: recognised on SSA, they give `Jump_Targets` facts, which flow back into L2.
+      (Package `tables`. In 14 of the 15 builds of switch_dense all 20 targets are found; the 15th has
+      no computed jump, see "Unknown exits" below.)
 
 **Exit:** every corpus test program gives identical results when executed from SSA as from
 flat IR.
 (Met: `ssa_calls_agree_<device>` in `tests/ssa_call_test.odin`, 7200 calls per device and each of
 the 80 programs per device from reset until `main` returns. With simavr,
 `oracle_corpus_functions_agree` compares the same calls with it, too. Only the cases of `dense` in
-switch_dense, and what only they call, run from the flat IR, as its jump table is not read yet.)
+switch_dense on attiny85 at -O0 run from the flat IR, as they are reached by `push; push; ret`.)
 
 ---
 
@@ -421,7 +424,7 @@ Start only after phase 6 works for AVR.
 
 ## Order of the next concrete steps
 
-Steps 1 to 6 are done, and phase 3 except for the jump tables.
+Steps 1 to 7 are done.
 
 1. Phase 0 completely (commit, legacy move, CI).
 2. 1.1 toolchain and a first corpus of ~10 programs.
@@ -460,8 +463,9 @@ Steps 1 to 6 are done, and phase 3 except for the jump tables.
   restores nothing (an epilogue that is only `ret`) looks like a function. All 17 guesses in the
   240 corpus builds are symbols; hand-written assembly is untested.
 - **Missed tail calls:** no guess for a target that sets up a frame through SP (needs the stack
-  analysis of phase 4), for `brXX .+2; rjmp T`, or from functions that start with a jump or can
-  leave to an unknown address.
+  analysis of phase 4), for `brXX .+2; rjmp T`, for one whose code has a computed jump, or from functions that
+  start with a jump or can leave to an unknown address. So a function with a switch that is only tail-called stays a
+  part of its caller.
 - **Two guesses for one entry:** if two functions tail-call it, the printed note names the jump
   whose fact is older, so it can depend on earlier changes. Nothing else does.
 - **Shared code makes functions too wide:** a branch or fall-through into another entry is
@@ -474,17 +478,34 @@ Steps 1 to 6 are done, and phase 3 except for the jump tables.
   no-return claims and guesses. That costs some, it makes no wrong ones. But a jump through
   `push; push; ret` counts as a return, so such a function is closed and may guess a tail call
   to its own code: in `cpi; brcs L; ldi; rjmp D; L: push; push; ret; ...; D: add; ret`, `D`
-  becomes a function. None in the corpus.
-- **Jump tables:** the code behind an unresolved jump table is missing from its function:
-  `dense` in switch_dense lacks its cases in all 15 builds (3856 bytes, table included). Reading
-  the jump table (phase 3) would add the cases. In 10 of the builds `dense` jumps to
-  `__tablejump2__`, which is part of it now, as a function with an unknown exit makes no guess.
-  With the targets known (tried with a complete `Jump_Targets` fact) that holds only at
-  -O0/-O1/-Os. At -O2/-O3 every case returns on its own and the default code lies before the
-  jump, so the routine is guessed as a function and takes all cases with it; `dense` keeps only
-  its head (0xa6-0xbc on atmega328p). So jump-table recovery also needs a rule, e.g. no guess if
-  the code at the target ends in a jump that `Jump_Targets` resolves, and a decision whose code
-  `__tablejump2__` is.
+  becomes a function. None in the corpus. The switch of `dense` at -O0 on attiny85 is of that kind, so its cases
+  (342 bytes) are missing from the function, and nothing reports it.
+- **Jump tables that several functions share:** with two switches in different functions, both have the jump in
+  `__tablejump2__`, and its one fact holds the targets of both. So each function gets the cases of the other, too, which
+  makes both too large, and one of these cases can look like a tail call to the code after its own switch, which
+  makes a function of that (tried with made-up code; no corpus build has two such switches). As the time grows with the
+  square of the functions (100 with 8 cases each took 44 s), there is a limit, and beyond it none of these switches
+  is resolved: about 20 to 35 functions that switch through `__tablejump2__`, which larger firmware has. The limit works
+  one round late, as it counts what is known before a run: if the 8 cases of one switch call the functions with the
+  others, 100 of them take about 9 s with 1000 instructions in each case, and 600 with 4000 take 3 minutes and 2.3 GB.
+  It needs targets per function, i.e. a `Jump_Targets` fact with the function in its key, or a copy of such a stub in
+  each caller.
+- **Jump tables that are not found:** a switch over one byte with more than 127 cases, one whose range the compiler knew
+  without a check (`x % 5`), one that is also behind a check against another variable (`if (x < y)`), one behind a call
+  if its check uses r1 (gcc's do for an int; contracts of phase 4 will tell that r1 is 0 again), one over a
+  `char` or `int8_t` on devices with more than 128 KiB, one over a `uint32_t`, and two switches in one function that share the
+  jump of `__tablejump2__`. The jump stays unknown, which is reported. `src/README.md`, "Jump tables", has all limits.
+- **Time for deeply nested jump tables:** every switch that is only reached through a case of another one takes a run of
+  the whole analysis more, up to 63 deep. Beyond that the program gets no jump table at all. The time is also quadratic in
+  the switches of one function. And every change of a fact finds all tables anew.
+- **`Proven` means proven from the facts in effect:** a no-return claim can rest on a jump table, which always assumes
+  something (its source is `Calling_Convention`), or on a wrong `User` fact about a jump, and does not say so. Accepted
+  for now. A source or a note that carries the weakest assumption on would need the claims to know which facts they
+  rest on.
+- **Jump tables that are too long:** package `tables` cannot see where a table ends, only what limits the index. If a
+  condition or a mask is weaker than the table is long, the entries behind it count, too. They are noticed only
+  if one cannot be lifted or a target lies in the bytes that were read. So no list is `Proven`: the source is
+  `Calling_Convention`, and the note says that the index is taken to be limited to the length.
 - **Only "does not return" is claimed:** a function that returns gets no fact, so the analysis
   cannot overrule a wrong "does not return" from a source below `Proven`. None adds one today;
   revisit with an ABI or heuristic producer (`abort`, `exit`).
@@ -497,7 +518,7 @@ Steps 1 to 6 are done, and phase 3 except for the jump tables.
   elsewhere (more examples in `src/README.md`, "Running it"). So phase 4 needs a rule of its own first. Idea:
   compare the kept registers with the machine when a frame goes on.
 - **Self-modifying code / `spm`:** out of scope; `spm` is an opaque intrinsic and the output
-  should say so.
+  should say so. Jump tables are read from the file even if the program could change them.
 - **simavr 1.6 as the oracle:** old (2018), but it is what Ubuntu 24.04 ships; not built from
   source. Its bugs look like lifter bugs, so they become `Oracle_Bug` entries in
   `tests/oracle_allow.odin` that cite the manual. One so far: a taken skip over `adiw`/`sbiw`
@@ -625,7 +646,7 @@ Steps 1 to 6 are done, and phase 3 except for the jump tables.
   `jmp` stubs (for `gs()` pointers and jump-table labels in fnptr and switch_dense) lie before
   the reset target, so the generic "jumps before reset" heuristic makes the stubs entries
   (130 stub entries over the 10 atmega2560 fnptr and switch_dense builds). They are the whole
-  drop in entry precision from 97.4% to 90.5%, and in boundary F1 from 96.0% to 92.4%. A device
+  drop in entry precision from 97.4% to 90.5%, and in boundary F1 from 96.3% to 92.7%. A device
   profile avoids them; a fix would go into `src/avr/frontend.odin`.
 - **Odin `core:encoding/json` quirks:** the project parser works around an unchecked integer
   parse (wraps on overflow) and `\u` escapes of a lone surrogate, which become U+FFFD. Rechecked
