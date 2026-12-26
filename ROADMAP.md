@@ -44,6 +44,7 @@ These apply to every phase. A feature that breaks one of them is not done.
       `src/README.md` and this roadmap.
 - [x] CI: GitHub Actions running `odin build src -vet -strict-style` and `odin test tests` on
       Windows and Linux. Pin the Odin nightly version used. (Pinned to release `dev-2026-12a`; was `dev-2026-10` until 2026-12-25.)
+      Since 2026-12-26 it runs only when started by hand; the tests are run locally instead.
 - [x] `ols.json` for the Odin language server in VS Code.
 
 **Exit:** CI is green on a clean checkout. (Done: first run green on ubuntu-latest and
