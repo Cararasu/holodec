@@ -217,6 +217,36 @@ tables_avr_limits :: proc(t: ^testing.T) {
 	expect(t, join(pieces, JUMP_8), 0, .Unlimited)
 }
 
+// An index of 16 bits that is made from r24 and r22 first.
+@(test)
+tables_avr_index_of_two_parts :: proc(t: ^testing.T) {
+	below_12 := words(enc_ri(CPI, 24, 12), enc_rr(CPC, 25, 1))
+	// (r24 & 15) * 4 + (r24 >> 4), as avr-gcc writes it, with and without the checks of the two digits
+	low := words(enc_rr(MOV, 22, 24), 0x9562, enc_ri(ANDI, 22, 15), enc_ri(ANDI, 24, 15))
+	digits := words(enc_rr(EOR, 25, 25), enc_rr(ADD, 24, 24), enc_rr(ADC, 25, 25), enc_rr(ADD, 24, 24), enc_rr(ADC, 25, 25), enc_rr(ADD, 24, 22), enc_rr(ADC, 25, 1))
+	checks := join(words(enc_ri(CPI, 24, 3)), otherwise_return(.Below), words(enc_ri(CPI, 22, 4)), otherwise_return(.Below))
+	expect(t, join(low, checks, digits, below_12, otherwise_return(.Below), JUMP_16), 12)
+	expect(t, join(low, digits, below_12, otherwise_return(.Below), JUMP_16), 12)
+	expect(t, join(low, checks, digits, JUMP_16), 0, .Unlimited)
+	// r24 + r22, and with a constant between the check and the jump
+	sum := words(enc_rr(EOR, 25, 25), enc_rr(ADD, 24, 22), enc_rr(ADC, 25, 25))
+	minus :: proc(n: u16) -> []u16 { return words(enc_ri(SUBI, 24, n & 0xFF), enc_ri(SBCI, 25, n >> 8)) }
+	expect(t, join(sum, below_12, otherwise_return(.Below), JUMP_16), 12)
+	expect(t, join(sum, minus(100), below_12, otherwise_return(.Below), JUMP_16), 12)
+	expect(t, join(sum, compare_16(112), otherwise_return(.Below), minus(100), below_12, otherwise_return(.Below), JUMP_16), 12)
+	// Less than 512 is true for every sum.
+	expect(t, join(sum, compare_16(512), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	// Only one byte, only r22, or a sum that is no more the index.
+	expect(t, join(sum, words(enc_ri(CPI, 24, 12)), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	expect(t, join(sum, words(enc_ri(CPI, 25, 1)), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	expect(t, join(sum, words(enc_ri(CPI, 22, 12)), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	expect(t, join(sum, below_12, otherwise_return(.Below), words(enc_rr(ADD, 24, 22), enc_rr(ADC, 25, 1)), JUMP_16), 0, .Unlimited)
+	// r24 with its sign, as for a switch over a char
+	signed := words(enc_rr(MOV, 25, 24), enc_rr(ADD, 25, 25), enc_rr(SBC, 25, 25))
+	expect(t, join(signed, below_12, otherwise_return(.Below), JUMP_16), 12)
+	expect(t, join(signed, compare_16(128), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+}
+
 // r1 after a call and after a mul, as avr-gcc uses it.
 @(test)
 tables_avr_calls_before_the_switch :: proc(t: ^testing.T) {

@@ -706,6 +706,17 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   (of `j` in `table[j][i]`) or at what a table holds (`f = table[i]; if (f != 0) goto *f;`) takes targets away, but
   says nothing about the length. Everything else is refused, also a mask for one unknown with a check of another. The
   comment on `Sink` has the reasons.
+* **An index that is computed first and then checked** (`switch (lo * 4 + hi)`) is measured from there on: if every way from the
+  unknowns to the address and to the condition leads through the same few values (a **cut**, on AVR the two bytes of the
+  sum), the rule for conditions is asked again as if the program had loaded these from data memory. What they are made of does not
+  matter then, also not what other tables gave, if those have limits of their own. It is only tried where there would be no
+  list otherwise.
+  * It has to be the same value of the SSA form. A check of `i + j < 12` says nothing about `table[i * 4 + j]`, one of the index
+    before something is added to it nothing about the sum, and one of only the low byte nothing about both.
+  * The check must also turn away more than half of what the index really can be, and leave a range of less than half of that. A
+    `signed char` in an int is below 128 whenever it is not negative, and the sum of two bytes always is below 512. The other
+    conditions do not count for that: `lo < 3` and `hi < 4` do not take the meaning from `lo * 4 + hi < 12`.
+  * The list has only what all conditions together let through, so those on the parts can make it shorter than the check.
 * **Known limits:** a switch over one byte with more than 127 cases is refused. So is one whose compiler knew the
   range by other means than a check or a mask, e.g. from `x % 5`, and one with a mask on only one byte of an int
   (`x&0x1FF`). A register that is known to hold a number has no unknown bits: an index that is a phi of equal constants is no
@@ -716,9 +727,14 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   a cast. A `switch` over a `char` or `int8_t` is refused on devices with more than 128 KiB: gcc extends the index to
   16 bits with its sign, but adds it to an address of 24 bits, so without a check the addresses are two groups 0x10000
   words apart. On the others that happens if the table is so low that the address goes below 0. One over a `uint32_t`
-  is an `Unknown_Condition`, as only the check looks at the upper bytes. Two switches in one function that share a
-  jump (`__tablejump2__`) stay unknown, as the index there is a phi, of which nothing is known. A target that depends
-  on nothing unknown is no table and is refused, too: the jump of `__prologue_saves__` goes back to each caller.
+  is an `Unknown_Condition`, as only the check looks at the upper bytes. So is, as `Unlimited`, one over a `uint32_t` that was
+  computed from less: a cut can have 16 bits that matter, and so can the unknowns and tables that it is made from.
+  Two switches in one function that share a jump (`__tablejump2__`) stay unknown, as the index there is a phi, of which
+  nothing is known. A target that depends on nothing unknown is no table and is refused, too: the jump of
+  `__prologue_saves__` goes back to each caller.
+  A check of a sum before a jump through a table of the programmer, `uint16_t k = a + b; if (k >= 9) return; goto *table[k];`
+  with two bytes, is `Unlimited` as well: gcc knows that k is small and compares with a sign (`brge`), and of 16 bits, which
+  k could have for all that the code says, such a check alone leaves half.
 * **A list can be too long** if the only thing that limits the table is weaker than the table, and nothing in the file tells.
   Then `find` cannot know:
   * **A check or mask that is weaker than the table,** with a programmer who knows more: `if (x > 0) goto *table[x]` over a signed
@@ -750,8 +766,9 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   The result then says that it assumes otherwise (`unknown_ways`). With two switches in a row that is so only until both
   have their targets. What is assumed for the other list is not named.
 * All work is bounded: the walk back through the calculation and the conditions, and the operations for all
-  combinations. Whoever reaches a bound gets `Too_Long`, never an answer without the rest. Only the search for phis that
-  are a number has no bound, as its time grows in proportion to the size of the function.
+  combinations. A search for cuts has budgets of its own, so it never costs a list that is found without it. Whoever
+  reaches a bound gets `Too_Long`, never an answer without the rest. Only the search for phis that are a number has no
+  bound, as its time grows in proportion to the size of the function.
 * The answer is about one function. **The code of a jump can belong to several**, like `__tablejump2__`, and each comes
   to it with its own table, while a `Jump_Targets` fact is about the address.
 * The code of the cases is not in the form as long as the jump has no targets. It can lead back to before the jump and

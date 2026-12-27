@@ -522,9 +522,10 @@ Steps 1 to 7 are done.
   called function is hand-written and leaves something else, the list is wrong. The source is `Calling_Convention`, and
   the note says `r1 = 0 after calls`. The contracts of phase 4 can check it.
 - **Jump tables that are too long:** package `tables` cannot see where a table ends, only what limits the index. If a
-  condition or a mask is weaker than the table is long, the entries behind it count, too. They are noticed only
-  if one cannot be lifted or a target lies in the bytes that were read. So no list is `Proven`: the source is
-  `Calling_Convention`, and the note says that the index is taken to be limited to the length.
+  condition or a mask is weaker than the table is long, the entries behind it count, too. That goes for an index that is
+  computed from parts and then checked (`switch (lo * 4 + hi)`), too, which is taken as one number whatever it is made of.
+  They are noticed only if one cannot be lifted or a target lies in the bytes that were read. So no list is `Proven`: the
+  source is `Calling_Convention`, and the note says that the index is taken to be limited to the length.
 - **Only "does not return" is claimed:** a function that returns gets no fact, so the analysis
   cannot overrule a wrong "does not return" from a source below `Proven`. None adds one today;
   revisit with an ABI or heuristic producer (`abort`, `exit`).
