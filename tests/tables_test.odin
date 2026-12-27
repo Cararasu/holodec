@@ -150,7 +150,7 @@ find :: proc(t: ^testing.T, c: ^Case, jump: u64, loc := #caller_location) -> tab
 	testing.expect_value(t, err, facts.Error.None, loc = loc)
 	with_cases := find_once(t, c, jump, loc = loc)
 	defer tables.result_destroy(&with_cases)
-	testing.expectf(t, with_cases.refusal == .None && slice.equal(with_cases.targets, r.targets) && slice.equal(with_cases.assumed, r.assumed) && slice.equal(with_cases.left_out, r.left_out) && with_cases.source == r.source,
+	testing.expectf(t, with_cases.refusal == .None && slice.equal(with_cases.targets, r.targets) && slice.equal(with_cases.assumed, r.assumed) && slice.equal(with_cases.left_out, r.left_out) && with_cases.only_type == r.only_type && with_cases.source == r.source,
 		"with cases: %v, without: %v", with_cases, r, loc = loc)
 	facts.retract(&c.fs, id)
 	return r
@@ -178,7 +178,7 @@ find_once :: proc(t: ^testing.T, c: ^Case, jump: u64, any_size := false, loc := 
 	r := tables.find(f, &c.s, &c.fs, &reads, jump, any_size = any_size)
 	testing.expect_value(t, len(c.s.instrs), lifted, loc = loc)
 	if r.refusal != .None do testing.expect(t, r.targets == nil && r.assumed == nil && r.left_out == nil, "a refusal with results", loc = loc)
-	testing.expect(t, len(r.left_out) == 0 || r.source == .Heuristic, "a check is left out, and nobody can switch that off", loc = loc)
+	testing.expect(t, (len(r.left_out) == 0 && !r.only_type) || r.source == .Heuristic, "a guess that nobody can switch off", loc = loc)
 	return r
 }
 
@@ -190,7 +190,7 @@ expect_targets :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, w
 	r := find(t, &c, jump, loc = loc)
 	defer tables.result_destroy(&r)
 	testing.expectf(t, r.refusal == .None && slice.equal(r.targets, want), "%v", r, loc = loc)
-	testing.expect(t, len(r.assumed) == 0 && len(r.left_out) == 0 && r.source == .Calling_Convention, "nothing had to be assumed", loc = loc)
+	testing.expect(t, len(r.assumed) == 0 && len(r.left_out) == 0 && !r.only_type && r.source == .Calling_Convention, "nothing had to be assumed", loc = loc)
 }
 
 @(private = "file")
@@ -221,6 +221,21 @@ expect_weaker :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, wa
 	sb := strings.builder_make(context.temp_allocator)
 	tables.write_note(&sb, &r, &c.arch)
 	testing.expect_value(t, strings.to_string(sb), strings.concatenate({"jump table, assumes its index is limited to its length", note}, context.temp_allocator), loc = loc)
+}
+
+// A list whose end is that of the type of its index if `only_type`, and otherwise one like any other.
+@(private = "file")
+expect_end :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, want: []u64, only_type: bool, filler := u64(0), loc := #caller_location) {
+	c: Case
+	case_init(&c, code, table, filler = filler)
+	defer case_destroy(&c)
+	r := find(t, &c, jump, loc = loc)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.refusal == .None && slice.equal(r.targets, want) && r.only_type == only_type, "%v, want %x and %v", r, want, only_type, loc = loc)
+	testing.expect_value(t, r.source, only_type ? facts.Source.Heuristic : .Calling_Convention, loc = loc)
+	sb := strings.builder_make(context.temp_allocator)
+	tables.write_note(&sb, &r, &c.arch)
+	testing.expect_value(t, strings.to_string(sb), only_type ? "jump table, assumes its index is limited to its length, nothing but the type of its index may limit it" : "jump table, assumes its index is limited to its length", loc = loc)
 }
 
 // --- short ways to write operations. All of it is in the temporary allocator ---------------------
@@ -616,6 +631,418 @@ tables_checks_that_are_left_out :: proc(t: ^testing.T) {
 	}
 }
 
+// `x > 0` for a signed byte ends the table where the type ends, and `x < 10` where the programmer wants it to. Only the source and the note differ.
+@(test)
+tables_end_of_the_type :: proc(t: ^testing.T) {
+	// Each entry is the number of its slot, so the list shows which there are.
+	SLOTS :: u64(0x100)
+	table := make([]u8, 0x2000, context.temp_allocator)
+	for &v, i in table do v = u8(i)
+	wide := make([]u8, 0x2000, context.temp_allocator)
+	for &v, i in wide do v = 0x60 + u8(i % 16)
+	// The targets for the numbers from `first` to `last`, which can go over 255. The byte is made a target by adding SLOTS.
+	numbers :: proc(first, last: int) -> []u64 {
+		list := make([dynamic]u64, context.temp_allocator)
+		for i in first ..= last do append(&list, SLOTS + u64(i) & 255)
+		slice.sort(list[:])
+		return list[:]
+	}
+	at :: proc(index: ir.Operand) -> []ir.Op {
+		return do_ops(op(.ZExt, tmp(20, 16), index), op(.Add, tmp(21, 16), tmp(20, 16), k(TABLE, 16)), load(CODE, tmp(22), tmp(21, 16)), op(.ZExt, tmp(23, 16), tmp(22)), op(.Add, tmp(24, 16), tmp(23, 16), k(SLOTS, 16)), jump_to(tmp(24, 16)))
+	}
+	look :: proc(t: ^testing.T, table: []u8, first, last: int, only_type: bool, index: []ir.Op, checks: ..[]ir.Op, jump: []ir.Op = nil, loc := #caller_location) {
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		append(&program, index)
+		for c in checks do append(&program, c, branch(START + u64(len(program)) + 3), ret())
+		append(&program, jump == nil ? at(reg(J)) : jump)
+		expect_end(t, code(..program[:]), table, START + u64(len(program)) - 1, numbers(first, last), only_type, filler = 2 * SLOTS, loc = loc)
+	}
+	x := reg(J)
+	c := reg(C)
+	is :: proc(ops: ..ir.Op) -> []ir.Op { return do_ops(..ops) }
+	not :: proc(n: u64) -> []ir.Op { return do_ops(op(.Ne, reg(C), reg(J), k(n))) }
+	above_minus_1, not_negative := is(op(.SLt, c, k(0xFF), x)), is(op(.SLe, c, k(0), x))
+	// (int8_t)(x + n) >= 0
+	sign_of_sum :: proc(n: u64) -> []ir.Op { return do_ops(op(.Add, tmp(0), reg(J), k(n)), op(.SLe, reg(C), k(0), tmp(0))) }
+	// The bits `mask` of n * x + m are not 0, or are `n`, in 16 bits
+	bits_of :: proc(factor, plus, mask, n: u64) -> []ir.Op {
+		return do_ops(op(.ZExt, tmp(0, 16), reg(J)), op(.Mul, tmp(1, 16), tmp(0, 16), k(factor, 16)), op(.Add, tmp(2, 16), tmp(1, 16), k(plus, 16)), op(.And, tmp(3, 16), tmp(2, 16), k(mask, 16)), op(.Eq, reg(C), tmp(3, 16), k(n, 16)))
+	}
+	// The index is j itself, or a sum of which nothing else is known.
+	for index in ([][]ir.Op{nop(), do_ops(op(.Add, reg(J), reg(I), reg(QL)))}) {
+		// One check, or an exclusion with a check of the sign
+		look(t, table, 1, 127, true, index, is(op(.SLt, c, k(0), x)))
+		look(t, table, 32, 127, true, index, is(op(.SLe, c, k(32), x)))
+		look(t, table, 128, 155, true, index, is(op(.SLt, c, x, k(0x9C)))) // x < -100
+		look(t, table, 201, 255, true, index, is(op(.ULt, c, k(200), x)))
+		look(t, table, 1, 127, true, index, not_negative, not(0))
+		look(t, table, 0, 126, true, index, not_negative, not(127))
+		look(t, table, 1, 127, true, index, not(0), above_minus_1)
+		// The same for an unsigned byte is 128 <= x < 156. Both numbers are chosen then.
+		look(t, table, 128, 155, false, index, is(op(.ULe, c, k(128), x)), below(J, 156))
+		look(t, table, 128, 155, false, index, below(J, 156), is(op(.ULe, c, k(128), x)))
+		look(t, table, 128, 155, true, index, is(op(.SLt, c, x, k(0))), is(op(.SLt, c, x, k(0x9C))))
+		// Without x != 0 and the like, half or more would be left, also if somebody has chosen the end.
+		look(t, table, 2, 128, true, index, below(J, 129), not(0), not(1))
+		look(t, table, 2, 128, true, index, is(op(.ULe, c, k(2), x)), below(J, 130), not(129))
+		// The sign of x + 1 and of x - 1. The end is that of x + 1.
+		look(t, table, 1, 126, true, index, sign_of_sum(1), sign_of_sum(0xFF))
+		// Bits that are lost, and a square: 256 <= x + 100, 1024 <= 5 * x, 32768 <= x * x
+		look(t, table, 156, 255, true, index, bits_of(1, 100, 0x100, 0x100))
+		look(t, table, 205, 255, true, index, bits_of(5, 0, 0x400, 0x400))
+		look(t, table, 182, 255, true, index, is(op(.ZExt, tmp(0, 16), x), op(.Mul, tmp(1, 16), tmp(0, 16), tmp(0, 16)), op(.SLt, c, tmp(1, 16), k(0, 16))))
+		// A known limit: 256 <= 3 * x < 512 has no end of a type.
+		look(t, table, 86, 170, false, index, bits_of(3, 0, 0x300, 0x100))
+
+		// With a second check that is a limit, in both orders, the end is chosen. An exclusion makes no difference, also at the end.
+		for second in ([][]ir.Op{is(op(.SLt, c, k(0), x)), not_negative}) {
+			first := second[0].code == .SLt ? 1 : 0
+			look(t, table, first, 9, false, index, second, is(op(.SLt, c, x, k(10))))
+			look(t, table, first, 9, false, index, is(op(.SLt, c, x, k(10))), second)
+			look(t, table, first, 8, false, index, not(9), second, is(op(.SLt, c, x, k(10))))
+		}
+		look(t, table, 0, 126, false, index, below(J, 127))
+		look(t, table, 0, 8, false, index, not(9), below(J, 10))
+		look(t, table, 5, 14, false, index, is(op(.Sub, tmp(0), x, k(5)), op(.ULt, c, tmp(0), k(10))))
+		// These go from below 0 to above it. With x as an unsigned index, that would be both ends of the table.
+		at_signed := at(x)
+		at_signed[0], at_signed[1] = op(.SExt, tmp(20, 16), x), op(.Add, tmp(21, 16), tmp(20, 16), k(TABLE + 0x100, 16))
+		look(t, table, 247, 259, false, index, is(op(.SLt, c, k(0xF6), x)), is(op(.SLt, c, x, k(4))), jump = at_signed)
+		look(t, table, 252, 259, false, index, is(op(.Add, tmp(0), x, k(4)), op(.ULt, c, tmp(0), k(8))), jump = at_signed)
+		look(t, table, 1, 9, false, index, sign_of_sum(0xFF), below(J, 10)) // only the begin is that of a sign
+		// x - 32 < 96: the end is the highest signed number for x, but not for x - 32. It counts if that is what the jump uses.
+		minus_32 := is(op(.Sub, tmp(0), x, k(32)), op(.Copy, reg(K), tmp(0)), op(.ULt, c, tmp(0), k(96)))
+		look(t, table, 0, 95, false, index, minus_32, jump = at(reg(K)))
+		look(t, table, 32, 127, true, index, minus_32)
+		// k = x - 1, and k is the index. Only checks of k say where it ends, but those of x still say what is left.
+		k_is := is(op(.Sub, reg(K), x, k(1)))
+		at_k := at(reg(K))
+		k_above_0, k_below_100 := is(op(.SLt, c, k(0), reg(K))), is(op(.SLt, c, reg(K), k(100)))
+		x_above_0, not_200 := is(op(.SLt, c, k(0), x)), not(200)
+		look(t, table, 1, 127, true, index, k_is, k_above_0, jump = at_k)
+		look(t, table, 1, 127, true, index, k_is, not_200, k_above_0, jump = at_k)
+		look(t, table, 1, 127, true, index, k_is, k_above_0, not_200, jump = at_k)
+		look(t, table, 0, 99, false, index, k_is, k_below_100, x_above_0, jump = at_k)
+		look(t, table, 0, 99, false, index, k_is, x_above_0, k_below_100, jump = at_k)
+		look(t, table, 1, 58, false, index, k_is, k_above_0, below(J, 60), jump = at_k)
+		look(t, table, 128, 155, true, index, k_is, is(op(.SLt, c, reg(K), k(0x9C))), jump = at_k) // k < -100
+		look(t, table, 1, 127, true, index, k_is, not(129), k_above_0, jump = at_k) // that takes k = 128 away, which is no end
+		// k = x ^ 0x55. k < 10 leaves gaps in x, so for x alone there is only x >= 64, with the end of the type.
+		look(t, table, 0, 9, false, index, is(op(.Xor, reg(K), x, k(0x55))), is(op(.ULt, c, reg(K), k(10))), is(op(.SLe, c, k(64), x)), jump = at_k)
+		// A known limit: k is checked, but x is used.
+		look(t, table, 2, 128, false, index, k_is, k_above_0)
+	}
+	// k = x - 10, and a check of its carry is x < 10. The index is k + 10. For k it ends at 255, and nobody can tell that from 4 bytes that end at -1.
+	at_x := slice.concatenate([][]ir.Op{{op(.Add, tmp(25), reg(K), k(10))}, at(tmp(25))}, context.temp_allocator)
+	look(t, table, 0, 9, true, nop(), is(op(.Sub, tmp(0), x, k(10)), op(.Copy, reg(K), tmp(0)), op(.Carry, c, tmp(0), k(8))), jump = at_x)
+	// k = x ^ 3, and (k ^ 3) < 10 leaves gaps in k, but that is x < 10. The end is that of k: 11.
+	expect_end(t, code(is(op(.Xor, reg(K), x, k(3))), is(op(.Xor, tmp(0), reg(K), k(3)), op(.ULt, c, tmp(0), k(10))), branch(0x14), ret(), at(reg(K))), table, 0x14, slice.concatenate([][]u64{numbers(0, 7), numbers(10, 11)}, context.temp_allocator), false, filler = 2 * SLOTS)
+	// k = x - 1, and only some bits of k are checked. The row is that of k all the same: these end at 127, though that is 128 for x. 8 <= k < 16 is an end.
+	some_of_k :: proc(mask: u64, code: ir.Op_Code, n: u64) -> []ir.Op { return do_ops(op(.And, tmp(0), reg(K), k(mask)), op(code, reg(C), k(n), tmp(0))) }
+	k_is, at_k := is(op(.Sub, reg(K), x, k(1))), at(reg(K))
+	look(t, table, 8, 127, true, k_is, some_of_k(0xF8, .SLt, 0), jump = at_k)
+	look(t, table, 64, 127, true, k_is, some_of_k(0xFE, .SLe, 64), jump = at_k)
+	look(t, table, 8, 15, false, k_is, some_of_k(0xF8, .Eq, 8), jump = at_k)
+	look(t, table, 8, 99, false, k_is, some_of_k(0xF8, .SLt, 0), is(op(.SLt, c, reg(K), k(100))), jump = at_k)
+	// Also if the check of k would be an end.
+	look(t, table, 0, 9, true, k_is, is(op(.ULt, tmp(0, 1), reg(K), k(10)), op(.Ne, tmp(1, 1), x, k(200)), op(.And, c, tmp(0, 1), tmp(1, 1))), jump = at_k)
+	// x < 128 && x >= 47 && x < 129. The checks are looked at from the jump back. If the last two alone are a limit, the end is that of x < 129.
+	below_type, at_least_47, below_129 := below(J, 128), is(op(.ULe, c, k(47), x)), below(J, 129)
+	look(t, table, 47, 127, false, nop(), below_type, at_least_47, below_129)
+	look(t, table, 47, 127, true, nop(), below_129, at_least_47, below_type)
+	not_k := is(op(.Ne, c, x, reg(K)))
+	expect_weaker(t, code(not_k, branch(0x13), ret(), below_type, branch(0x16), ret(), at_least_47, branch(0x19), ret(), below_129, branch(0x1C), ret(), at(x)), table, 0x1C, numbers(47, 127), {0x11}, filler = 2 * SLOTS)
+	expect_refusal(t, code(not_k, branch(0x13), ret(), below_129, branch(0x16), ret(), at_least_47, branch(0x19), ret(), below_type, branch(0x1C), ret(), at(x)), table, 0x1C, .Unknown_Condition, filler = 2 * SLOTS)
+	// (k > 0) & (x != 200) in one: more than k, and not a carry of it. That is no check of k alone, so nobody knows where it ends k.
+	look(t, table, 1, 127, true, k_is, is(op(.SLt, tmp(0, 1), k(0), reg(K)), op(.Ne, tmp(1, 1), x, k(200)), op(.And, c, tmp(0, 1), tmp(1, 1))), jump = at_k)
+	// table[(uint8_t)(2 * x)], an index of 7 bits. Its highest one is not the sign of x, so 63 is a number like any other.
+	doubled :: proc(first, last: int) -> []u64 {
+		list := make([]u64, last - first + 1, context.temp_allocator)
+		for &v, i in list do v = SLOTS + 2 * u64(first + i)
+		return list
+	}
+	in_2x :: proc(t: ^testing.T, table: []u8, first, last: int, only_type: bool, checks: ..[]ir.Op, loc := #caller_location) {
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		for check in checks do append(&program, check, branch(START + u64(len(program)) + 3), ret())
+		append(&program, at(tmp(25)))
+		program[len(program) - 1] = slice.concatenate([][]ir.Op{{op(.Add, tmp(25), reg(J), reg(J))}, program[len(program) - 1]}, context.temp_allocator)
+		expect_end(t, code(..program[:]), table, START + u64(len(program)) - 1, doubled(first, last), only_type, filler = 2 * SLOTS, loc = loc)
+	}
+	sign_of_2x := is(op(.Add, tmp(0), x, x), op(.SLe, c, k(0), tmp(0)))
+	in_2x(t, table, 32, 63, false, is(op(.Sub, tmp(0), x, k(32)), op(.ULt, c, tmp(0), k(32))))
+	in_2x(t, table, 64, 80, false, is(op(.Sub, tmp(0), x, k(64)), op(.ULt, c, tmp(0), k(17))))
+	// The sign ends it. x < 100 turns 64 + 128 away, but not 64. And 2 * x != 126 takes one entry away, though that are two numbers.
+	in_2x(t, table, 5, 63, true, is(op(.ULe, c, k(5), x)), below(J, 100), sign_of_2x)
+	in_2x(t, table, 0, 62, true, below(J, 200), sign_of_2x, is(op(.Add, tmp(0), x, x), op(.Ne, c, tmp(0), k(126))))
+
+	// Two tables, one with a limit from the type and one with a real one: the note is about both.
+	same := slice.clone([]u8{0 ..< 0x400 = 0x60}, context.temp_allocator)
+	entry :: proc(id: arch.Reg_Id, n: u16) -> []ir.Op { return do_ops(op(.ZExt, tmp(n, 16), reg(id)), op(.Add, tmp(n + 1, 16), tmp(n, 16), k(TABLE + u64(n) * 0x40, 16)), load(CODE, tmp(n + 2), tmp(n + 1, 16))) }
+	for ids in ([][2]arch.Reg_Id{{J, K}, {K, J}}) {
+		two := slice.concatenate([][]ir.Op{entry(ids[0], 0), entry(ids[1], 4), {op(.And, tmp(8), tmp(2), tmp(6)), op(.ZExt, tmp(9, 16), tmp(8)), jump_to(tmp(9, 16))}}, context.temp_allocator)
+		expect_end(t, code(is(op(.SLt, c, k(0), x)), branch(0x13), ret(), below(K, 10), branch(0x16), ret(), two), same, 0x16, {0x60}, true, filler = 0x100)
+		expect_end(t, code(below(J, 9), branch(0x13), ret(), below(K, 10), branch(0x16), ret(), two), same, 0x16, {0x60}, false, filler = 0x100)
+	}
+
+	// table_1[x] and table_2[x - 1], behind x - 1 > 0. The end of the second one is that of the type.
+	for ids in ([][2]arch.Reg_Id{{J, K}, {K, J}}) {
+		two := slice.concatenate([][]ir.Op{entry(ids[0], 0), entry(ids[1], 4), {op(.And, tmp(8), tmp(2), tmp(6)), op(.ZExt, tmp(9, 16), tmp(8)), jump_to(tmp(9, 16))}}, context.temp_allocator)
+		expect_end(t, code(is(op(.Sub, reg(K), x, k(1)), op(.SLt, c, k(0), reg(K))), branch(0x13), ret(), two), same, 0x13, {0x60}, true, filler = 0x100)
+	}
+
+	// i with its sign in w, as an int. Only i ends it, whatever number w is compared with: there is no 128 to 199.
+	signed := is(op(.SExt, tmp(0, 16), reg(I)), op(.Extract, tmp(1), tmp(0, 16), k(8)), op(.Concat, reg(W), reg(I), tmp(1)))
+	from :: proc(first, n: u64) -> []u64 {
+		list := make([]u64, min(n, 16), context.temp_allocator)
+		for &v, i in list do v = 0x60 + (first + u64(i)) % 16
+		slice.sort(list)
+		return list
+	}
+	w_above_0 := is(op(.SLt, reg(C), k(0, 16), reg(W)))
+	w_below :: proc(n: u64) -> []ir.Op { return do_ops(op(.SLt, reg(C), reg(W), k(n, 16))) }
+	in_w :: proc(t: ^testing.T, table: []u8, want: []u64, only_type: bool, checks: ..[]ir.Op, loc := #caller_location) {
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		append(&program, checks[0])
+		for check in checks[1:] do append(&program, check, branch(START + u64(len(program)) + 3), ret())
+		append(&program, indexed(reg(W)))
+		expect_end(t, code(..program[:]), table, START + u64(len(program)) - 1, want, only_type, filler = 0x100, loc = loc)
+	}
+	in_w(t, wide, from(1, 127), true, signed, w_above_0)
+	in_w(t, wide, from(1, 127), true, signed, w_above_0, w_below(200))
+	in_w(t, wide, from(1, 11), false, signed, w_above_0, w_below(12))
+	// The numbers below 0 are far from the end, though they come soon after it as numbers without a sign.
+	in_w(t, wide, from(2, 126), true, signed, is(op(.ULt, reg(C), reg(W), k(0x7FFF, 16))), is(op(.ULe, reg(C), k(2, 16), reg(W))))
+	in_w(t, wide, from(2, 9), false, signed, is(op(.ULt, reg(C), reg(W), k(11, 16))), is(op(.ULe, reg(C), k(2, 16), reg(W))))
+	// Checks of i and of w: what is left is that of both, and the end is that of its own check.
+	i_above_0 := is(op(.SLt, reg(C), k(0), reg(I)))
+	in_w(t, wide, from(1, 99), false, signed, i_above_0, w_below(100))
+	in_w(t, wide, from(1, 127), true, signed, i_above_0, w_below(200))
+	// Between 127 and 0xFF80 there is nothing, so the second check is one of the sign.
+	in_w(t, wide, from(32, 96), true, signed, is(op(.ULt, reg(C), k(31, 16), reg(W))), is(op(.ULt, reg(C), reg(W), k(0xFF80, 16))))
+	// Of the 256 numbers that w can be, w < 129 leaves more than half, so it is only short because of 0 and 1. That there are 65536 for an int is no matter.
+	w_not :: proc(n: u64) -> []ir.Op { return do_ops(op(.Ne, reg(C), reg(W), k(n, 16))) }
+	in_w(t, wide, from(2, 127), true, is(op(.ZExt, reg(W), reg(I))), w_below(129), w_not(0), w_not(1))
+	// w - 1 < 200 and 3 < w - 1, after w != 5. What there is of w - 1 also has to be asked if only the sum w is known, and not what it is made of.
+	sum := is(op(.Add, tmp(1), reg(I), reg(QL)), op(.SExt, reg(W), tmp(1)))
+	dec := is(op(.Sub, reg(W), reg(W), k(1, 16)))
+	expect_end(t, code(sum, is(op(.Ne, reg(C), reg(W), k(5, 16))), branch(0x14), ret(), dec, is(op(.SLt, reg(C), k(3, 16), reg(W))), branch(0x18), ret(), is(op(.ULt, reg(C), reg(W), k(200, 16))), branch(0x1B), ret(), indexed(reg(W))), wide, 0x1B, from(5, 122), true, filler = 0x100)
+	// w = i - 20, and w < 10: that is i < 30, and i begins at 0, or at -128 if it has a sign: w + 148 is i + 128 then.
+	from_minus_20 := is(op(.ZExt, tmp(0, 16), reg(I)), op(.Sub, reg(W), tmp(0, 16), k(20, 16)))
+	signed_plus_39 := is(op(.SExt, tmp(0, 16), reg(I)), op(.Add, reg(W), tmp(0, 16), k(39, 16)))
+	in_w_plus :: proc(t: ^testing.T, table: []u8, want: []u64, only_type: bool, first: []ir.Op, plus: u64, checks: ..[]ir.Op, loc := #caller_location) {
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		append(&program, first)
+		for check in checks do append(&program, check, branch(START + u64(len(program)) + 3), ret())
+		append(&program, indexed(tmp(9, 16), op(.Add, tmp(9, 16), reg(W), k(plus, 16))))
+		expect_end(t, code(..program[:]), table, START + u64(len(program)) - 1, want, only_type, filler = 0x100, loc = loc)
+	}
+	in_w_plus(t, wide, from(0, 30), false, from_minus_20, 20, w_below(10))
+	in_w_plus(t, wide, from(0, 13), false, from_minus_20, 20, w_below(0xFFF9)) // -7
+	in_w_plus(t, wide, from(0, 126), true, signed_plus_39, 89, w_below(37))
+	// 210 <= w + 60 without a sign is w < -60, as there is no w from 150 on: it lets 32767 through, but not 127, the highest w that there is.
+	for index in ([][]ir.Op{signed, sum}) {
+		in_w_plus(t, wide, from(0, 68), true, index, 128, w_below(100), is(op(.Add, tmp(0, 16), reg(W), k(60, 16)), op(.ULe, reg(C), k(210, 16), tmp(0, 16))))
+	}
+	// The address of an entry of 2 bytes loses the sign of w, and numbers of more than 15 bits are others. -1 is not near 0x7FFE.
+	in_pairs :: proc(t: ^testing.T, table: []u8, want: []u64, only_type: bool, first: []ir.Op, checks: ..[]ir.Op, loc := #caller_location) {
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		append(&program, first)
+		for check in checks do append(&program, check, branch(START + u64(len(program)) + 3), ret())
+		append(&program, indexed(tmp(9, 16), op(.Add, tmp(9, 16), reg(W), reg(W))))
+		expect_end(t, code(..program[:]), table, START + u64(len(program)) - 1, want, only_type, filler = 0x100, loc = loc)
+	}
+	even := []u64{0x60, 0x62, 0x64, 0x66, 0x68, 0x6A, 0x6C, 0x6E}
+	at_least_2 := is(op(.ULe, reg(C), k(2, 16), reg(W)))
+	in_pairs(t, wide, even, true, signed, is(op(.ULt, reg(C), reg(W), k(0x7FFF, 16))), at_least_2)
+	in_pairs(t, wide, even, true, signed, w_above_0)
+	// The same if the negative ones are 0x7F80 to 0x7FFF: these are not near 199, either.
+	in_pairs(t, wide, even, true, is(op(.SExt, tmp(0, 16), reg(I)), op(.And, reg(W), tmp(0, 16), k(0x7FFF, 16))), w_below(200), at_least_2)
+	// w = i + 1 for a byte without a sign, and w < 4 with one. Nothing says that w is not below 0, but it never is.
+	plus_1 := is(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, reg(W), tmp(0, 16), k(1, 16)))
+	in_pairs(t, wide, {0x62, 0x64, 0x66}, false, plus_1, w_below(4))
+	// (w & 0x80FE) == 4 leaves gaps, but not among the numbers that w can be.
+	in_pairs(t, wide, {0x68, 0x6A}, false, is(op(.SExt, tmp(0, 16), reg(I)), op(.Add, reg(W), tmp(0, 16), k(1, 16))), is(op(.And, tmp(0, 16), reg(W), k(0x80FE, 16)), op(.Eq, reg(C), tmp(0, 16), k(4, 16))))
+	expect_end(t, code(signed, is(op(.SLt, reg(C), reg(W), k(0xFF9C, 16))), branch(0x14), ret(), indexed(tmp(9, 16), op(.Add, tmp(9, 16), reg(W), k(128, 16)))), wide, 0x14, from(0, 28), true, filler = 0x100) // w < -100
+	// w = i - 20, but the check has two bytes more, as gcc -O0 does it. They come from the carry of w, so the number that is compared goes on where w
+	// ends. It has all bits of w also with w & 0xFFF8, through the carry.
+	in_long :: proc(mask: u64, code: ir.Op_Code, n: u64) -> []ir.Op {
+		return do_ops(op(.SExt, tmp(0, 16), reg(I)), op(.Sub, tmp(1, 16), tmp(0, 16), k(20, 16)), op(.Carry, tmp(2, 1), tmp(1, 16), k(16)), op(.AShr, tmp(3, 16), tmp(0, 16), k(15)), op(.Sub, tmp(4, 16), tmp(3, 16), k(0, 16), tmp(2, 1)), op(.Copy, reg(W), tmp(1, 16)),
+			op(.And, tmp(5, 16), tmp(1, 16), k(mask, 16)), op(.Concat, tmp(6, 32), tmp(5, 16), tmp(4, 16)), op(code, reg(C), tmp(6, 32), k(n, 32)))
+	}
+	in_w(t, wide, from(0, 12), false, nop(), in_long(0xFFFF, .ULt, 12))
+	in_w(t, wide, from(8, 8), false, nop(), in_long(0xFFF8, .Eq, 8))
+	// w = i - 32 in two halves, and only the carry of the upper one is checked. That is i < 32, but for w it is the end of the type: -1.
+	carry_of_halves := is(op(.Sub, tmp(0), reg(I), k(32)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), k(0), k(0), tmp(1, 1)), op(.Carry, reg(C), tmp(2), k(8)), op(.Concat, reg(W), tmp(0), tmp(2)))
+	in_w_plus(t, wide, from(0, 32), true, nop(), 32, carry_of_halves)
+	// w = i + 5 with the sign of i, and only its lower byte is checked: (int8_t)w > 100. That is no check of w: its upper byte has the carry.
+	low_of_sum := is(op(.Add, tmp(0), reg(I), k(5)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.AShr, tmp(2), reg(I), k(7)), op(.Add, tmp(3), tmp(2), k(0), tmp(1, 1)), op(.Concat, reg(W), tmp(0), tmp(3)), op(.SLt, reg(C), k(100), tmp(0)))
+	in_w(t, wide, from(101, 27), true, nop(), low_of_sum)
+	// case 32 ... 127, with x - 32 as the index: 95 is there, and nothing behind it. So it is the type of x that ends it, or whoever wrote 127 knew that. For
+	// case 32 ... 126 the check refuses 95.
+	in_w(t, wide, from(0, 95), false, slice.concatenate([][]ir.Op{signed, {op(.Sub, tmp(5, 16), reg(W), k(32, 16)), op(.Copy, reg(W), tmp(5, 16))}}, context.temp_allocator), below_16(95))
+	in_w(t, wide, from(0, 96), true, slice.concatenate([][]ir.Op{signed, {op(.Sub, tmp(5, 16), reg(W), k(32, 16)), op(.Copy, reg(W), tmp(5, 16))}}, context.temp_allocator), below_16(96))
+	// All that is there of w is odd: 12 is the first number behind the end, and there is no 12.
+	odd := is(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), tmp(0, 16)), op(.Or, reg(W), tmp(1, 16), k(1, 16)))
+	in_w(t, wide, {0x61, 0x63, 0x65, 0x67, 0x69, 0x6B}, false, odd, below_16(13))
+
+	// y is a byte with its sign, and k = y + 3 is compared as 4 bytes. y ends k at 130, whatever y is made of: with y = 100 - i, the next i after the last
+	// one that is left is k = 5, but that is before the begin. table[k] and table[k + 125] end at the same number.
+	long_3 := []ir.Op{op(.SExt, tmp(0, 16), reg(K)), op(.Add, tmp(1, 16), tmp(0, 16), k(3, 16)), op(.Carry, tmp(2, 1), tmp(1, 16), k(16)), op(.AShr, tmp(3, 16), tmp(0, 16), k(15)), op(.Add, tmp(4, 16), tmp(3, 16), k(0, 16), tmp(2, 1)), op(.Copy, reg(W), tmp(1, 16)),
+		op(.Concat, tmp(6, 32), tmp(1, 16), tmp(4, 16))}
+	long :: proc(k_is: []ir.Op, code: ir.Op_Code, n: u64) -> []ir.Op { return slice.concatenate([][]ir.Op{k_is, {op(code, reg(C), k(n, 32), tmp(6, 32))}}, context.temp_allocator) }
+	minus_i := is(op(.Sub, reg(K), k(100), reg(I)))
+	for y, i in ([][]ir.Op{is(op(.Sub, reg(K), reg(I), k(1))), minus_i, is(op(.Add, reg(K), reg(I), reg(QL))), is(op(.Xor, reg(K), reg(I), k(0x55)))}) {
+		// y > 3, which only the type ends, and k < 30 as 4 bytes.
+		in_w(t, wide, from(7, 23), false, y, is(op(.SLt, reg(C), k(3), reg(K))), slice.concatenate([][]ir.Op{long_3, {op(.SLt, reg(C), tmp(6, 32), k(30, 32))}}, context.temp_allocator))
+		in_w(t, wide, from(7, 23), false, y, slice.concatenate([][]ir.Op{long_3, {op(.SLt, reg(C), tmp(6, 32), k(30, 32))}}, context.temp_allocator), is(op(.SLt, reg(C), k(3), reg(K))))
+		if i > 1 do continue // without that check, nothing says for a sum and an exclusive or that y is an index
+		in_w(t, wide, from(6, 125), true, y, long(long_3, .SLt, 5))
+		in_w(t, wide, from(6, 25), false, y, long(long_3, .SLt, 5), w_below(31))
+		in_w_plus(t, wide, from(0, 25), false, y, 0xFFFA, long(long_3, .SLt, 5), w_below(31))
+		// If a check has to be left out, that one is the more likely end.
+		expect_refusal(t, code(y, long(long_3, .SLt, 5), branch(0x14), ret(), is(op(.SExt, tmp(0, 16), x), op(.SLt, reg(C), reg(W), tmp(0, 16))), branch(0x17), ret(), indexed(reg(W))), wide, 0x17, .Unknown_Condition, filler = 0x100)
+	}
+	// y = 200 - i without a sign and k < 9: that is an end, though the next i is y = 255.
+	unsigned_3 := []ir.Op{op(.ZExt, tmp(0, 16), reg(K)), op(.Add, tmp(1, 16), tmp(0, 16), k(3, 16)), op(.Carry, tmp(2, 1), tmp(1, 16), k(16)), op(.Add, tmp(4, 16), k(0, 16), k(0, 16), tmp(2, 1)), op(.Copy, reg(W), tmp(1, 16)), op(.Concat, tmp(6, 32), tmp(1, 16), tmp(4, 16)), op(.SLt, reg(C), tmp(6, 32), k(9, 32))}
+	in_w(t, wide, from(3, 6), false, is(op(.Sub, reg(K), k(200), reg(I))), unsigned_3)
+	// k = 2 * w as 4 bytes, behind w > 3. The numbers w and w + 0x8000 give the same two bytes, but k < 30 refuses only one of them: that is an end all the same.
+	twice := is(op(.Add, tmp(0, 16), reg(W), reg(W)), op(.Carry, tmp(1, 1), tmp(0, 16), k(16)), op(.AShr, tmp(2, 16), reg(W), k(15)), op(.Add, tmp(3, 16), tmp(2, 16), tmp(2, 16), tmp(1, 1)), op(.Concat, tmp(4, 32), tmp(0, 16), tmp(3, 16)), op(.Copy, reg(W), tmp(0, 16)), op(.SLt, reg(C), tmp(4, 32), k(30, 32)))
+	in_w(t, wide, {0x60, 0x62, 0x64, 0x66, 0x68, 0x6A, 0x6C, 0x6E}, false, nop(), is(op(.SLt, reg(C), k(3, 16), reg(W))), twice)
+	// k = i + 56 has no carry, and k > 205. The check of the carry refuses k = 0, but that is the other end of the table. The same for w >= -9 as 4 bytes.
+	in_w_plus(t, wide, from(0, 9), true, minus_i, 9, slice.concatenate([][]ir.Op{long_3, {op(.ULe, reg(C), k(0xFFFFFFF7, 32), tmp(6, 32))}}, context.temp_allocator))
+	no_carry := is(op(.Add, tmp(0), reg(I), k(56)), op(.Copy, reg(K), tmp(0)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Not, reg(C), tmp(1, 1)))
+	look(t, table, 206, 255, true, nop(), no_carry, is(op(.ULt, c, k(205), reg(K))), jump = at_k)
+	big := make([]u8, 0x8000, context.temp_allocator)
+	for &v, i in big do v = 0x60 + u8(i % 16)
+	// w = (int)i + 128 in halves, and i < -56 in one calculation with a check of w that is never true. That looks at more than w, so it names no end. For i it begins at the lowest number.
+	in_halves :: proc(x: ir.Operand, n: u64) -> []ir.Op {
+		return do_ops(op(.AShr, tmp(1), x, k(7)), op(.Add, tmp(2), x, k(n & 255)), op(.Carry, tmp(3, 1), tmp(2), k(8)), op(.Add, tmp(4), tmp(1), k(n >> 8), tmp(3, 1)), op(.Copy, reg(K), tmp(2)), op(.Copy, reg(J), tmp(4)))
+	}
+	from_halves := indexed(tmp(9, 16), op(.Concat, tmp(9, 16), reg(K), reg(J)))
+	w_or_i := is(op(.Concat, tmp(0, 16), reg(K), reg(J)), op(.SLt, tmp(1, 1), tmp(0, 16), k(0x8000, 16)), op(.And, tmp(2), reg(I), k(0xFE)), op(.SLt, tmp(3, 1), tmp(2), k(200)), op(.Or, reg(C), tmp(1, 1), tmp(3, 1)))
+	expect_end(t, code(in_halves(reg(I), 128), w_or_i, branch(0x14), ret(), from_halves), wide, 0x14, from(0, 72), true, filler = 0x100)
+	// k >> 3 is the index, and the check is about k & 0xF8. Two others make the lower bits of k, and nobody needs to know them: with them, there would be
+	// too many values to go through all.
+	upper_bits := is(op(.Add, tmp(0), reg(J), reg(QL)), op(.LShr, tmp(1), tmp(0), k(5)), op(.Xor, tmp(2), reg(I), reg(E)), op(.And, tmp(3), tmp(2), k(0xF8)), op(.Or, reg(K), tmp(1), tmp(3)))
+	below_6 := is(op(.And, tmp(0), reg(K), k(0xF8)), op(.ULt, reg(C), tmp(0), k(0x30)))
+	expect_end(t, code(upper_bits, below_6, branch(0x14), ret(), indexed(tmp(9, 16), op(.LShr, tmp(8), reg(K), k(3)), op(.ZExt, tmp(9, 16), tmp(8)))), wide, 0x14, from(0, 6), false, filler = 0x100)
+	// k is i with bit 7 set, k < 134, and the index are the bits below that one. The next k is 134 and refused. There is no k = 6 without that bit.
+	expect_end(t, code(is(op(.Or, reg(K), reg(I), k(128))), below(K, 134), branch(0x14), ret(), indexed(tmp(9, 16), op(.And, tmp(8), reg(K), k(127)), op(.ZExt, tmp(9, 16), tmp(8)))), wide, 0x14, from(0, 6), false, filler = 0x100)
+	// k is half of a sum, minus 100, k >= -100 and k < -50. The first check takes nothing away that there is, but it says that the table does not begin
+	// at the lowest negative number. So the second one is an end.
+	half_sum := is(op(.Add, tmp(0), reg(I), reg(J)), op(.LShr, tmp(1), tmp(0), k(1)), op(.Sub, reg(K), tmp(1), k(100)))
+	look(t, table, 156, 205, false, half_sum, is(op(.SLe, c, k(156), reg(K))), is(op(.SLt, c, reg(K), k(206))), jump = at_k)
+	look(t, table, 156, 205, true, half_sum, is(op(.SLt, c, reg(K), k(206))), jump = at_k)
+	// x >= 0 and x < 20 by the flags of x - 20, and w = (int)x - 20 needs the carry of that, too. No byte of w is what both have in common, so nobody can tell
+	// where the check ends w. But it is about all of x, so it is a limit whether x is the byte i or a sum.
+	by_flags := is(op(.Sub, tmp(0), reg(E), k(20)), op(.Overflow, tmp(1, 1), tmp(0)), op(.Extract, tmp(2, 1), tmp(0), k(7)), op(.Xor, reg(C), tmp(1, 1), tmp(2, 1)), op(.Carry, tmp(3, 1), tmp(0), k(8)), op(.AShr, tmp(4), reg(E), k(7)), op(.Sub, tmp(5), tmp(4), k(0), tmp(3, 1)), op(.Concat, reg(W), tmp(0), tmp(5)))
+	for x_is in ([][]ir.Op{is(op(.Copy, reg(E), reg(I))), is(op(.Add, reg(E), reg(I), reg(QL)))}) {
+		in_w_plus(t, wide, from(0, 20), true, x_is, 20, is(op(.SLe, reg(C), k(0), reg(E))), by_flags)
+	}
+
+	// ql is the lower byte of q, so nobody sees that bit 7 of it is a sign. But after 127 the address goes back to that of -128. Without the sign in the
+	// address, 128 is the next entry: a known limit.
+	expect_end(t, code(is(op(.SLt, c, k(0), reg(QL))), branch(0x13), ret(), indexed(tmp(9, 16), op(.SExt, tmp(9, 16), reg(QL)))), wide, 0x13, from(1, 127), true, filler = 0x100)
+	expect_end(t, code(is(op(.SLt, c, k(0), reg(QL))), branch(0x13), ret(), indexed(tmp(9, 16), op(.ZExt, tmp(9, 16), reg(QL)))), wide, 0x13, from(1, 127), false, filler = 0x100)
+	// y = 2 * x + 3 is a signed byte and always odd, so its lowest number is -127, and `y < -5` begins there. goto *table[-y].
+	odd_numbers :: proc(first, last: int) -> []u64 {
+		list := make([dynamic]u64, context.temp_allocator)
+		for i := first; i <= last; i += 2 do append(&list, SLOTS + u64(i))
+		return list[:]
+	}
+	for source in ([][]ir.Op{is(op(.Copy, tmp(0), reg(I))), is(op(.Add, tmp(0), reg(I), reg(QL)))}) {
+		y_is := slice.concatenate([][]ir.Op{source, {op(.Add, tmp(1), tmp(0), tmp(0)), op(.Add, reg(K), tmp(1), k(3))}}, context.temp_allocator)
+		at_minus_y := slice.concatenate([][]ir.Op{{op(.Sub, tmp(25), k(0), reg(K))}, at(tmp(25))}, context.temp_allocator)
+		y_below :: proc(n: u64) -> []ir.Op { return do_ops(op(.SLt, reg(C), reg(K), k(n))) }
+		y_not_9 := is(op(.Ne, c, reg(K), k(0xF7))) // -9
+		y_program :: proc(checks: ..[]ir.Op) -> [][]ir.Op {
+			program := make([dynamic][]ir.Op, context.temp_allocator)
+			append(&program, checks[0])
+			for check in checks[1:len(checks) - 1] do append(&program, check, branch(START + u64(len(program)) + 3), ret())
+			append(&program, checks[len(checks) - 1])
+			return code(..program[:])
+		}
+		expect_end(t, y_program(y_is, y_below(0xFB), at_minus_y), table, 0x14, odd_numbers(7, 127), true, filler = 2 * SLOTS)
+		expect_end(t, y_program(y_is, y_below(0xFD), y_below(30), at_minus_y), table, 0x17, odd_numbers(5, 127), true, filler = 2 * SLOTS)
+		without_9 := slice.concatenate([][]u64{odd_numbers(7, 7), odd_numbers(11, 127)}, context.temp_allocator)
+		expect_end(t, y_program(y_is, y_below(0xFB), y_not_9, at_minus_y), table, 0x17, without_9, true, filler = 2 * SLOTS)
+		expect_refusal(t, y_program(y_is, is(op(.SLt, c, reg(K), x)), y_below(0xFB), at_minus_y), table, 0x17, .Unknown_Condition, filler = 2 * SLOTS)
+		// -127 <= y takes only one number away, like y != -128, so it does not say where the table begins. -99 <= y does.
+		expect_end(t, y_program(y_is, is(op(.SLe, c, k(0x81), reg(K))), y_below(0xFB), at_minus_y), table, 0x17, odd_numbers(7, 127), true, filler = 2 * SLOTS)
+		expect_end(t, y_program(y_is, is(op(.SLe, c, k(0x9D), reg(K))), y_below(0xFB), at_minus_y), table, 0x17, odd_numbers(7, 99), false, filler = 2 * SLOTS)
+	}
+	// y = 4 * x + 3 begins at -125. -126 <= y takes nothing away that there is, but two numbers of the type: that is a chosen begin, and then y < -5 is an end.
+	four_x := is(op(.Mul, tmp(0), reg(I), k(4)), op(.Add, reg(K), tmp(0), k(3)))
+	by_4 := make([dynamic]u64, context.temp_allocator)
+	for n in 0 ..= 29 do append(&by_4, SLOTS + 9 + 4 * u64(n))
+	minus_k := slice.concatenate([][]ir.Op{{op(.Sub, tmp(25), k(0), reg(K))}, at(tmp(25))}, context.temp_allocator)
+	expect_end(t, code(four_x, is(op(.SLt, c, reg(K), k(0xFB))), branch(0x14), ret(), minus_k), table, 0x14, by_4[:], true, filler = 2 * SLOTS)
+	expect_end(t, code(four_x, is(op(.SLe, c, k(0x82), reg(K))), branch(0x14), ret(), is(op(.SLt, c, reg(K), k(0xFB))), branch(0x17), ret(), minus_k), table, 0x17, by_4[:], false, filler = 2 * SLOTS)
+	// y = f * (x | m) + n, and y < end
+	uneven :: proc(t: ^testing.T, table: []u8, m, f, n: u64, end: int, only_type: bool, loc := #caller_location) {
+		want := make([dynamic]u64, context.temp_allocator)
+		for y in -128 ..< end do for x in u64(0) ..< 256 do if ((x | m) * f + n) & 255 == u64(y + 256) {
+			append(&want, SLOTS + u64(y + 256))
+			break
+		}
+		y_is := do_ops(op(.Or, tmp(0), reg(I), k(m)), op(.Mul, tmp(1), tmp(0), k(f)), op(.Add, reg(K), tmp(1), k(n)))
+		expect_end(t, code(y_is, do_ops(op(.SLt, reg(C), reg(K), k(u64(end + 256)))), branch(0x14), ret(), at(reg(K))), table, 0x14, want[:], only_type, filler = 2 * SLOTS, loc = loc)
+	}
+	// -127 to -120, but no -128: the numbers follow each other, so that is a begin like any other.
+	uneven(t, table, 248, 1, 137, -124, false)
+	// -57, -49, 23, 31, 39, 111, 119, 127: the widest hole decides, and that is neither the first nor the last one.
+	uneven(t, table, 199, 245, 12, -50, true)
+	// A known limit: here -93 is where the type begins, as the number before it is 115. But 34 numbers are missing below it, and never more than 31 in between.
+	uneven(t, table, 0x8F, 249, 252, -87, false)
+	// w = 2 * i - 20 for a byte without a sign, and w < 10. That begins at -20, and the many numbers of an int below that are no hole like the odd ones.
+	in_w_plus(t, wide, {0x60, 0x62, 0x64, 0x66, 0x68, 0x6A, 0x6C, 0x6E}, false, is(op(.ZExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), tmp(0, 16)), op(.Sub, reg(W), tmp(1, 16), k(20, 16))), 20, w_below(10))
+	// A known limit: y = 100 - i begins at -128, and w = (int)y + 41 at -87. The checks are asked by the numbers of i and of w, and neither begins at its lowest one.
+	in_w_plus(t, wide, from(0, 93), false, slice.concatenate([][]ir.Op{minus_i, {op(.SExt, tmp(0, 16), reg(K)), op(.Add, reg(W), tmp(0, 16), k(41, 16))}}, context.temp_allocator), 87, w_below(6))
+	in_w_plus(t, wide, from(0, 93), true, is(op(.SExt, tmp(0, 16), reg(I)), op(.Add, reg(W), tmp(0, 16), k(41, 16))), 87, w_below(6))
+	// A known limit: long k = (int8_t)i + 3 and 2 * k > 11, but only the lower byte of k is the index. After 130 it goes on to 131, which is k = -125, and the
+	// check refuses that.
+	twice_k := is(op(.SExt, tmp(0, 16), reg(I)), op(.Add, tmp(1, 16), tmp(0, 16), k(3, 16)), op(.Carry, tmp(2, 1), tmp(1, 16), k(16)), op(.AShr, tmp(3, 16), tmp(0, 16), k(15)), op(.Add, tmp(4, 16), tmp(3, 16), k(0, 16), tmp(2, 1)),
+		op(.Extract, reg(K), tmp(1, 16), k(0)), op(.Extract, reg(E), tmp(1, 16), k(8)), op(.Concat, tmp(5, 16), reg(K), reg(E)), op(.Concat, tmp(6, 32), tmp(5, 16), tmp(4, 16)), op(.Add, tmp(7, 32), tmp(6, 32), tmp(6, 32)), op(.SLt, reg(C), k(11, 32), tmp(7, 32)))
+	look(t, table, 6, 130, false, nop(), twice_k, jump = at_k)
+
+	// The addresses run backwards, or two entries have changed places.
+	for n in u64(6) ..= 7 {
+		in_w_from :: proc(t: ^testing.T, table: []u8, want: []u64, n: u64, index: ir.Op) {
+			expect_end(t, code(do_ops(op(.ULt, reg(C), reg(I), k(n))), branch(0x13), ret(), indexed(tmp(9, 16), op(.ZExt, tmp(8, 16), reg(I)), index)), table, 0x13, want, false, filler = 0x100)
+		}
+		in_w_from(t, wide, from(9 - n, n), n, op(.Sub, tmp(9, 16), k(8, 16), tmp(8, 16)))
+		in_w_from(t, wide, n == 6 ? from(0, 6) : {0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67}, n, op(.Xor, tmp(9, 16), tmp(8, 16), k(1, 16)))
+	}
+	// (x & 127) != 127 refuses two numbers, but each of them alone: that is a hole at the end of x > 0, as x != 127 is.
+	hole_127 := is(op(.And, tmp(0), x, k(127)), op(.Ne, c, tmp(0), k(127)))
+	look(t, table, 1, 126, true, nop(), is(op(.SLt, c, k(0), x)), hole_127)
+	look(t, table, 1, 126, true, nop(), hole_127, is(op(.SLt, c, k(0), x)))
+	// x - 1 < 254 refuses 255 and 0, and these follow each other.
+	look(t, table, 200, 254, false, nop(), is(op(.Sub, tmp(0), x, k(1)), op(.ULt, c, tmp(0), k(254))), is(op(.ULe, c, k(200), x)))
+
+	// If a check has been left out, that one is the more likely end.
+	expect_refusal(t, code(is(op(.ULt, c, x, reg(K))), branch(0x13), ret(), is(op(.SLt, c, k(0), x)), branch(0x16), ret(), at(x)), table, 0x16, .Unknown_Condition, filler = 2 * SLOTS)
+
+	// To look for a better reason costs no list: 2^16 combinations, and of 64 operations for each, the checks have 44 and 37.
+	slow :: proc(n: int, code: ir.Op_Code, limit: u64) -> []ir.Op {
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		append(&ops, op(.Copy, tmp(0, 16), reg(W)))
+		for i in 0 ..< u16(n) do append(&ops, op(.Add, tmp(i + 1, 16), tmp(i, 16), k(0, 16)))
+		append(&ops, op(code, reg(C), tmp(u16(n), 16), k(limit, 16)))
+		return ops[:]
+	}
+	high := is(op(.SLt, reg(C), k(0x7EFF, 16), reg(W)))
+	in_w(t, big, from(0, 16), true, nop(), high)
+	in_w(t, big, from(0, 16), false, nop(), slow(42, .ULt, 0x7F80), high)
+	in_w(t, big, from(0, 16), true, nop(), slow(42, .ULt, 0x7F80), slow(35, .Ne, 5), high)
+	in_w(t, big, from(0, 16), false, nop(), slow(42, .ULt, 0x7F80), high, slow(35, .Ne, 5)) // the last one was needed before, and that does not count
+	// The same for the two bytes of an entry: that w - 1 is the index is looked at once for both, with 30 operations for each number.
+	two_bytes := is(op(.Add, tmp(0, 16), reg(W), k(TABLE, 16)), load(CODE, tmp(1), tmp(0, 16)), op(.Add, tmp(2, 16), tmp(0, 16), k(1, 16)), load(CODE, tmp(3), tmp(2, 16)), op(.And, tmp(4), tmp(1), tmp(3)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
+	expect_end(t, code(is(op(.Sub, reg(W), reg(W), k(1, 16))), slow(30, .ULt, 100), branch(0x14), ret(), two_bytes), same, 0x14, {0x60}, false, filler = 0x100)
+	// The sign is that of the upper one of two registers.
+	in_w(t, big, from(0, 16), true, is(op(.Concat, reg(W), reg(J), reg(K))), high)
+}
+
 // A check of x for the test below, or one that also needs y.
 @(private = "file")
 Weaker_Kind :: enum {
@@ -655,13 +1082,13 @@ weaker_passes :: proc(c: Weaker_Check, x, y: u64) -> bool {
 
 // goto *table[x & mask] behind checks of x, and of x and a y of which the program says nothing. Only the programmer knows that it is between
 // two numbers, and the table has just the entries that this leaves. So the list must be what the checks of x alone leave, if that is
-// limited, and none otherwise. It never misses a real entry, but is too long if one of the checks with y was the tighter one. How often?
+// limited, and none otherwise. One in four programs has no y, and then an end that only the type gives is enough, too. It never misses a real entry, but is too long if one of the checks with y was the tighter one. How often?
 @(test)
 tables_random_checks_left_out :: proc(t: ^testing.T) {
-	SEEDS :: u64(#config(TABLES_WEAKER_SEEDS, 3000))
+	SEEDS :: u64(#config(TABLES_WEAKER_SEEDS, 4000))
 	FROM :: u64(#config(TABLES_WEAKER_FROM, 1))
 	REAL, BEHIND :: 0x80, 0xA0
-	lists, longer, twice, refused, with_zero, masked, only_lower: int
+	lists, longer, twice, refused, with_zero, masked, only_lower, without_y, ends_of_type, both: int
 	kinds, longer_with: [Weaker_Kind]int
 	for seed in FROM ..< FROM + SEEDS {
 		free_all(context.temp_allocator)
@@ -670,12 +1097,12 @@ tables_random_checks_left_out :: proc(t: ^testing.T) {
 		mask := u64(255)
 		if rand.int_max(3) == 0 do mask = rand.choice([]u64{7, 15, 31, 63})
 		checks := make([]Weaker_Check, 1 + rand.int_max(4), context.temp_allocator)
+		with_y := rand.int_max(4) > 0
 		for &c, i in checks {
-			// At least one has y.
-			c.kind = i == 0 ? Weaker_Kind(int(Weaker_Kind.Below_Y) + rand.int_max(6)) : rand.choice([]Weaker_Kind{.Below, .Below, .Below, .At_Least, .Not, .With_Zero, .Only_Y, .Below_Y, .Not_Y})
+			c.kind = !with_y ? rand.choice([]Weaker_Kind{.Below, .Below, .Below, .At_Least, .Not, .With_Zero}) : i == 0 ? Weaker_Kind(int(Weaker_Kind.Below_Y) + rand.int_max(6)) : rand.choice([]Weaker_Kind{.Below, .Below, .Below, .At_Least, .Not, .With_Zero, .Only_Y, .Below_Y, .Not_Y})
 			c.n = 1 + u64(rand.int_max(40))
-			if c.kind == .Below && rand.int_max(6) == 0 do c.n = u64(rand.choice([]int{127, 128, 129, 200}))
-			if c.kind == .At_Least do c.n = u64(rand.int_max(10))
+			if c.kind == .Below && rand.int_max(with_y ? 6 : 2) == 0 do c.n = u64(rand.choice([]int{127, 128, 129, 200}))
+			if c.kind == .At_Least do c.n = u64(rand.int_max(with_y ? 10 : 256))
 		}
 		rand.shuffle(checks)
 		y_from := u64(rand.int_max(4))
@@ -683,8 +1110,15 @@ tables_random_checks_left_out :: proc(t: ^testing.T) {
 
 		real, rest: [256]bool
 		passing, first, last := 0, 0, 0
+		bounded := 0 // so many without the x != n, up to `highest`
+		highest := 0
 		for x in u64(0) ..< 256 {
-			own := true
+			own, within := true, true
+			for c in checks do if c.kind < .Only_Y && c.kind != .Not && !weaker_passes(c, x, 0) do within = false
+			if within {
+				bounded += 1
+				highest = int(x)
+			}
 			for c in checks do if c.kind < .Only_Y && !weaker_passes(c, x, 0) do own = false
 			if !own do continue
 			if passing == 0 do first = int(x)
@@ -703,12 +1137,18 @@ tables_random_checks_left_out :: proc(t: ^testing.T) {
 
 		program := make([dynamic][]ir.Op, context.temp_allocator)
 		left_out := make([dynamic]u64, context.temp_allocator)
-		x, y := reg(I), reg(J)
+		// In every third program without a mask, x is i + n. That has to make no difference. (After a sum, a mask is no limit.)
+		index := I
+		if seed % 3 == 0 && mask == 255 {
+			index = K
+			append(&program, do_ops(op(.Add, reg(K), reg(I), k(1 + seed % 255))))
+		}
+		x, y := reg(index), reg(J)
 		for c in checks {
 			n := k(c.n)
 			ops: []ir.Op
 			switch c.kind {
-			case .Below:      ops = below(I, c.n)
+			case .Below:      ops = below(index, c.n)
 			case .At_Least:   ops = do_ops(op(.ULe, reg(C), n, x))
 			case .Not:        ops = do_ops(op(.Ne, reg(C), x, n))
 			case .With_Zero:  ops = do_ops(op(.Sub, tmp(0), x, n), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), reg(N), k(0), tmp(1, 1)), op(.Carry, reg(C), tmp(2), k(8)))
@@ -727,6 +1167,19 @@ tables_random_checks_left_out :: proc(t: ^testing.T) {
 		append(&program, indexed(tmp(1, 16), op(.And, tmp(0), x, k(mask)), op(.ZExt, tmp(1, 16), tmp(0))))
 		// The checks of x leave what is between two numbers, and at times without one of these.
 		limited := mask != 255 || 2 * (last - first + 1) < 256
+		only_type := mask == 255 && (2 * bounded >= 256 || highest == 127 || highest == 255)
+		// Some of the checks can name an end behind that of the type, as x < 129 does in x < 128 && x >= 47 && x < 129. Whether `find` sees that
+		// depends on their order, so both answers are right.
+		either := false
+		if only_type do for some in 1 ..< 1 << uint(len(checks)) {
+			n, end := 0, 0
+			next: for x in u64(0) ..< 256 {
+				for c, i in checks do if some & (1 << uint(i)) != 0 && (c.kind >= .Only_Y || c.kind == .Not || !weaker_passes(c, x, 0)) do continue next
+				n += 1
+				end = int(x)
+			}
+			if n > 0 && 2 * n < 256 && end != 127 && end != 255 do either = true
+		}
 		want: [0x100]bool
 		for yes, i in rest do if yes do want[table[i]] = true
 
@@ -735,17 +1188,26 @@ tables_random_checks_left_out :: proc(t: ^testing.T) {
 		defer case_destroy(&c)
 		r := find_once(t, &c, START + u64(len(program)) - 1)
 		defer tables.result_destroy(&r)
-		if !limited {
+		if either {
+			both += 1
+			only_type = with_y ? r.refusal != .None : r.only_type
+		}
+		if !limited || (with_y && only_type) {
 			refused += 1
-			testing.expectf(t, r.refusal == .Unknown_Condition, "seed %d: %v without a limit: %v", seed, r, checks)
+			testing.expectf(t, r.refusal == (with_y ? tables.Refusal.Unknown_Condition : .Unlimited), "seed %d: %v without a limit: %v", seed, r, checks)
 			continue
 		}
 		listed: [0x100]bool
 		for to in r.targets do listed[to] = true
-		testing.expectf(t, r.refusal == .None && listed == want && r.source == .Heuristic && slice.equal(r.left_out, left_out[:]), "seed %d: %v, want left out %x: %v, mask %d", seed, r, left_out, checks, mask)
+		testing.expectf(t, r.refusal == .None && listed == want && r.only_type == only_type && r.source == (with_y || only_type ? facts.Source.Heuristic : .Calling_Convention) && slice.equal(r.left_out, left_out[:]), "seed %d: %v, want left out %x: %v, mask %d", seed, r, left_out, checks, mask)
 		zeros := false
 		for c in checks do if c.kind == .With_Zero do zeros = true
 		testing.expectf(t, (len(r.assumed) == 1) == zeros, "seed %d: %v: %v", seed, r.assumed, checks)
+		if !with_y {
+			without_y += 1
+			if only_type do ends_of_type += 1
+			continue
+		}
 		lists += 1
 		if zeros do with_zero += 1
 		if mask != 255 do masked += 1
@@ -764,9 +1226,9 @@ tables_random_checks_left_out :: proc(t: ^testing.T) {
 			if n_rest >= 2 * n_real do twice += 1
 		} else if n_rest > n_real do only_lower += 1
 	}
-	log.infof("%d lists, %d go on behind the end of the table (%d of them at least twice as long), %d have more only before it; %d refused, %d with a zero, %d with a mask; with each check %v, longer %v",
-		lists, longer, twice, only_lower, refused, with_zero, masked, kinds, longer_with)
-	testing.expect(t, SEEDS != 3000 || (lists > 1000 && longer > 300 && lists - longer > 300 && refused > 300 && with_zero > 150 && masked > 300))
+	log.infof("%d lists, %d go on behind the end of the table (%d of them at least twice as long), %d have more only before it; %d refused, %d with a zero, %d with a mask; with each check %v, longer %v; %d lists without a y, %d of them end where the type does; %d can be both",
+		lists, longer, twice, only_lower, refused, with_zero, masked, kinds, longer_with, without_y, ends_of_type, both)
+	testing.expect(t, SEEDS != 4000 || (lists > 1000 && longer > 300 && lists - longer > 300 && refused > 300 && with_zero > 150 && masked > 300 && without_y > 300 && ends_of_type > 20))
 }
 
 // Conditions on what is made from the index, but not only by calculations.
@@ -2326,8 +2788,8 @@ tables_check_with_gaps :: proc(t: ^testing.T) {
 		look(t, table, 0x17, from(0, 5, 2), index, below(J, 10), branch(0x14), ret(), masked(plus_1, 0x81, 1), branch(0x17), ret(), dispatch(J))
 		// Two of these are no limit together, though they leave less than half.
 		look(t, table, 0x17, nil, index, masked(plus_1, 0x81, 1), branch(0x14), ret(), masked(plus_1, 0xC3, 1), branch(0x17), ret(), dispatch(J))
-		// j != 0 goes around, as 255 is followed by 0. It and j < 128, both no limit alone, leave 127.
-		look(t, table, 0x17, from(0, 16, 1), index, do_ops(op(.Ne, reg(C), reg(J), k(0))), branch(0x14), ret(), below(J, 128), branch(0x17), ret(), dispatch(J))
+		// j != 0 goes around, as 255 is followed by 0. It and j < 128, both no limit alone, leave 127. That is only a guess.
+		expect_end(t, code(index, do_ops(op(.Ne, reg(C), reg(J), k(0))), branch(0x14), ret(), below(J, 128), branch(0x17), ret(), dispatch(J)), table, 0x17, from(0, 16, 1), true, filler = 0x60)
 		look(t, table, 0x17, nil, index, do_ops(op(.Ne, reg(C), reg(J), k(9))), branch(0x14), ret(), below(J, 128), branch(0x17), ret(), dispatch(J))
 		// j / 128 == 0 is the same as j < 128, but nobody works out which bits a division looks at.
 		look(t, table, 0x17, nil, index, do_ops(op(.UDiv, tmp(9), reg(J), k(128)), op(.Eq, reg(C), tmp(9), k(0))), branch(0x14), ret(), do_ops(op(.Ne, reg(C), reg(J), k(0))), branch(0x17), ret(), dispatch(J))
@@ -2798,6 +3260,231 @@ tables_values_in_order :: proc(t: ^testing.T) {
 		op(.Add, tmp(9, 16), tmp(4, 16), k(TABLE + 0x1000, 16)), load(CODE, tmp(10), tmp(9, 16)), op(.And, tmp(11), tmp(8), tmp(10)), op(.ZExt, tmp(12, 16), tmp(11)), jump_to(tmp(12, 16)))
 	expect_refusal(t, code(around_128, branch(0x13), ret(), both), table, 0x13, .Unlimited, filler = 0x80)
 	expect_targets(t, code(around_114, branch(0x13), ret(), both), table, 0x13, {0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x6F}, filler = 0x80)
+
+	// Where the numbers end: 2 <= (k & 0xFE) with a sign, and j:k < 9.
+	low := do_ops(op(.And, tmp(0), reg(K), k(0xFE)), op(.SLt, reg(C), k(0), tmp(0)))
+	below_9 := do_ops(op(.Concat, tmp(5, 16), reg(K), reg(J)), op(.SLt, reg(C), tmp(5, 16), k(9, 16)))
+	expect_end(t, code(extended(I, 5, halves[0], halves[1]), low, branch(0x14), ret(), below_9, branch(0x17), ret(), at_jk), table, 0x17, FULL[2:9], false, filler = 0x80)
+}
+
+// A check of k, or of some bits of it, for the test below.
+@(private = "file")
+End_Check :: struct {
+	mask: u64,
+	code: ir.Op_Code,
+	n:    u64,
+	swap: bool, // n is on the left
+	y:    bool, // it compares with an unknown instead of n
+}
+
+// goto *table[k] for a k that is computed from a byte in some way, behind checks of k and of some bits of k. What the checks leave is the list, whatever
+// k is made of. The answer is only better than a guess if some of the checks leave a range of k that ends at a number that one of them names:
+// not at the end of the type, not because of a check that leaves half or only takes single numbers away. And without the checks, k must really go on: the
+// next number that it can be is there, and a check refuses it. If the range begins where the type of a signed byte does, that check must say more than x < -100.
+// What k can be, and where its type begins, is seen by running the program for all bytes. With 2 * x + 3 in the calculation, that is not the lowest number of
+// the type.
+@(test)
+tables_random_ends :: proc(t: ^testing.T) {
+	SEEDS :: u64(#config(TABLES_END_SEEDS, 1100))
+	FROM :: u64(#config(TABLES_END_FROM, 1))
+	SLOTS :: u64(0x100)
+	Kind :: enum {Byte, Plus, Xor, Sum, Negative, Zero_Extended, Doubled, Sign_Extended, In_Halves, Long, Long_Negative} // the last two are compared as 4 bytes
+	table := make([]u8, 0x1000, context.temp_allocator)
+	for &v, i in table do v = u8(i)
+	table = slice.clone(table)
+	defer delete(table)
+	lists, strong, guesses, weaker, some_bits: [Kind]int
+	of_holes: [2]int // guesses and strong ones where k has only every second number
+	for seed in FROM ..< FROM + SEEDS {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		kind := rand.choice_enum(Kind)
+		wide := kind >= .Zero_Extended
+		long := kind >= .Long
+		width := u8(wide ? 16 : 8)
+		plus := u64(rand.int_max(60))
+		if wide && rand.int_max(2) == 0 do plus = (0 - plus) & 0xFFFF
+		factor, before := 1, u64(0) // the byte is `factor` times another one, and `before`
+		if rand.int_max(2) == 0 do factor, before = rand.choice([]int{2, 3, 5, -2}), u64(rand.int_max(256))
+		checks := make([]End_Check, 1 + rand.int_max(3), context.temp_allocator)
+		for &c in checks {
+			c.mask = ir.mask(width)
+			if rand.int_max(3) == 0 do c.mask = rand.choice([]u64{0xF8, 0xFE, 0xFC, 0x7F, 0xFFF8, 0xFFFE, 0x7FFF, 0x80FE}) & ir.mask(width)
+			c.code = rand.choice([]ir.Op_Code{.ULt, .ULe, .SLt, .SLt, .SLe, .Ne})
+			c.n = u64(rand.choice([]int{0, 1, 5, 9, 32, 64, 100, 126, 127, 128, 129, 200, 255, rand.int_max(256), rand.int_max(40)}))
+			if wide && rand.int_max(4) == 0 do c.n = (0 - c.n) & 0xFFFF
+			c.swap = rand.int_max(2) == 0
+			c.y = rand.int_max(10) == 0
+		}
+		passes :: proc(c: End_Check, v: u64, width: u8) -> bool {
+			signed :: proc(v: u64, width: u8) -> i64 { return i64(v << (64 - width)) >> (64 - width) }
+			a, b := v & c.mask, c.n
+			if c.swap do a, b = b, a
+			#partial switch c.code {
+			case .ULt: return a < b
+			case .ULe: return a <= b
+			case .SLt: return signed(a, width) < signed(b, width)
+			case .SLe: return signed(a, width) <= signed(b, width)
+			}
+			return a != b
+		}
+		// No two numbers that it refuses follow each other.
+		takes_single :: proc(c: End_Check) -> bool { return c.code == .Ne && c.mask & 1 != 0 }
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		x, index := reg(I), reg(wide ? W : K)
+		n := k(plus, width)
+		byte_is := make([dynamic]ir.Op, context.temp_allocator)
+		if kind == .Sum do append(&byte_is, op(.Add, tmp(10), x, reg(QL)))
+		else do append(&byte_is, op(.Copy, tmp(10), x))
+		if factor != 1 {
+			append(&byte_is, op(.Mul, tmp(11), tmp(10), k(u64(factor) & 255)), op(.Add, tmp(12), tmp(11), k(before)))
+			x = tmp(12)
+		} else if kind == .Sum do x = tmp(10)
+		switch kind {
+		case .Byte:          append(&program, do_ops(op(.Copy, index, x)))
+		case .Plus:          append(&program, do_ops(op(.Add, index, x, n)))
+		case .Xor:           append(&program, do_ops(op(.Xor, index, x, n)))
+		case .Sum:           append(&program, do_ops(op(.Copy, index, x)))
+		case .Negative:      append(&program, do_ops(op(.Sub, index, n, x)))
+		case .Zero_Extended: append(&program, do_ops(op(.ZExt, tmp(0, 16), x), op(.Add, index, tmp(0, 16), n)))
+		case .Doubled:       append(&program, do_ops(op(.ZExt, tmp(0, 16), x), op(.Add, tmp(1, 16), tmp(0, 16), tmp(0, 16)), op(.Add, index, tmp(1, 16), n)))
+		case .Sign_Extended: append(&program, do_ops(op(.SExt, tmp(0, 16), x), op(.Add, index, tmp(0, 16), n)))
+		case .In_Halves:     append(&program, do_ops(op(.AShr, tmp(1), x, k(7)), op(.Add, tmp(2), x, k(plus & 255)), op(.Carry, tmp(3, 1), tmp(2), k(8)), op(.Add, tmp(4), tmp(1), k(plus >> 8), tmp(3, 1)), op(.Concat, index, tmp(2), tmp(4))))
+		case .Long, .Long_Negative: // y = x + m or m - x, and k = y + plus. The upper two bytes of k are the same, both in reg(K)
+			m := k(u64(rand.int_max(256)))
+			append(&program, do_ops(kind == .Long ? op(.Add, tmp(0), x, m) : op(.Sub, tmp(0), m, x), op(.SExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), n), op(.Carry, tmp(3, 1), tmp(2, 16), k(16)), op(.AShr, tmp(4, 16), tmp(1, 16), k(15)),
+				op(.Add, tmp(5, 16), tmp(4, 16), k(plus >> 15 == 0 ? 0 : 0xFFFF, 16), tmp(3, 1)), op(.Copy, index, tmp(2, 16)), op(.Extract, reg(K), tmp(5, 16), k(0))))
+		}
+		program[0] = slice.concatenate([][]ir.Op{byte_is[:], program[0]}, context.temp_allocator)
+		left_out := 0
+		for c in checks {
+			a, b := tmp(0, width), k(c.n, width)
+			ops := do_ops(op(.And, a, index, k(c.mask, width)), op(.Copy, tmp(1, width), b), op(.ZExt, tmp(2, 16), reg(J)))
+			if c.y {
+				left_out += 1
+				b = wide ? tmp(2, 16) : reg(J)
+			}
+			if long {
+				extended :: proc(v: u64) -> ir.Operand { return k(v & 0x8000 == 0 ? v : v | 0xFFFF0000, 32) }
+				a = tmp(5, 32)
+				b = c.y ? tmp(6, 32) : extended(c.n)
+				ops = do_ops(op(.Concat, tmp(3, 16), reg(K), reg(K)), op(.Concat, tmp(4, 32), index, tmp(3, 16)), op(.And, a, tmp(4, 32), extended(c.mask)), op(.ZExt, tmp(6, 32), reg(J)))
+			}
+			if c.swap do a, b = b, a
+			append(&program, slice.concatenate([][]ir.Op{ops, {op(c.code, reg(C), a, b)}}, context.temp_allocator), branch(START + u64(len(program)) + 3), ret())
+		}
+		// The table is around the first byte of a page, so an entry is the lowest byte of its number.
+		address := op(.ZExt, tmp(20, 16), index)
+		if wide do address = op(.Copy, tmp(20, 16), index)
+		append(&program, do_ops(address, op(.Add, tmp(21, 16), tmp(20, 16), k(TABLE + 0x200, 16)), load(CODE, tmp(22), tmp(21, 16)), op(.ZExt, tmp(23, 16), tmp(22)), op(.Add, tmp(24, 16), tmp(23, 16), k(SLOTS, 16)), jump_to(tmp(24, 16))))
+
+		c: Case
+		case_init(&c, program[:], table, filler = 2 * SLOTS)
+		defer case_destroy(&c)
+		r := find_once(t, &c, START + u64(len(program)) - 1)
+		defer tables.result_destroy(&r)
+		if r.refusal != .None do continue
+		lists[kind] += 1
+
+		// All that k can be, seen by running the program without its checks, one after the other: as numbers with a sign for an int, and for a byte
+		// as those without one. A byte has no first one.
+		signed_k :: proc(v: u64, width: u8) -> int { return int(i64(v << (64 - width)) >> (64 - width)) }
+		by_run: [256]u64
+		m: ir.Machine
+		ir.machine_init(&m, &c.arch)
+		defer ir.machine_destroy(&m)
+		for &v, i in by_run {
+			ir.write_reg(&m, Q, 0)
+			ir.write_reg(&m, I, u64(i))
+			_, err := ir.execute(&m, program[0], START + 1)
+			testing.expect_value(t, err, ir.Exec_Error.None)
+			v = ir.read_reg(&m, wide ? W : K)
+		}
+		sorted := by_run
+		if wide do slice.sort_by(sorted[:], proc(a, b: u64) -> bool { return signed_k(a, 16) < signed_k(b, 16) })
+		else do slice.sort(sorted[:])
+		numbers := slice.unique(sorted[:])
+		count := len(numbers)
+		testing.expect_value(t, count, factor % 2 == 0 ? 128 : 256)
+		lowest, highest := numbers[0], numbers[0] // with a sign
+		for v in numbers {
+			if signed_k(v, width) < signed_k(lowest, width) do lowest = v
+			if signed_k(v, width) > signed_k(highest, width) do highest = v
+		}
+		// The lowest number comes from a type with a sign if k jumps from one end to the other for two bytes that follow each other. Without a sign, a byte
+		// begins at 0, which is a begin like any other. A known limit: if k is an int that was made from a signed byte y, and y was made from x, nobody sees the
+		// type of y. So that is only asked if y is k or x.
+		goes_around := false
+		all_signed := signed_k(highest, width) - signed_k(lowest, width) + 1
+		if !wide || (factor == 1 && (kind == .Sign_Extended || kind == .In_Halves)) do for i in 0 ..< 255 {
+			if 2 * abs(signed_k(by_run[i + 1], width) - signed_k(by_run[i], width)) > all_signed do goes_around = true
+		}
+
+		ends_at_a_number := false
+		for some in 1 ..< 1 << uint(len(checks)) {
+			left := make([]bool, count, context.temp_allocator)
+			from_type := goes_around
+			for check, n in checks do if some & (1 << uint(n)) != 0 && !check.y && !takes_single(check) {
+				// k >= -200 says where the table begins, also if k never is less than -145.
+				bottom := u64(1) << (width - 1)
+				if lowest != bottom && passes(check, lowest, width) && !passes(check, bottom, width) do from_type = false
+			}
+			for v, i in numbers {
+				left[i] = true
+				for check, n in checks do if some & (1 << uint(n)) != 0 && (check.y || (!takes_single(check) && !passes(check, v, width))) do left[i] = false
+			}
+			// The longest gap is what the range leaves out. If k is an int, that is before or after all of it.
+			begin, end, longest := -1, -1, -1
+			for i in 0 ..< count do if left[i] && !left[(i + count - 1) % count] {
+				gap := 0
+				for !left[(i + count - 1 - gap) % count] && gap < count do gap += 1
+				if gap > longest do begin, end, longest = i, (i + count - 1 - gap) % count, gap
+			}
+			if wide {
+				begin, _ = slice.linear_search(left, true)
+				end, _ = slice.linear_search_reverse(left, true)
+			}
+			if begin < 0 || end < 0 do continue
+			last, next := numbers[end], numbers[(end + 1) % count]
+			length, all := int((last - numbers[begin]) & ir.mask(width)) + 1, wide ? all_signed : count == 256 ? 256 : 255
+			if 2 * length >= all do continue // at least half of all, with those between two numbers
+			if wide && end == count - 1 do continue // nothing comes after it
+			if !wide && (next < last || (last < 0x80 && next >= 0x80)) do continue
+			if last == ir.mask(width) || last == ir.mask(width - 1) do continue
+			for check, n in checks do if some & (1 << uint(n)) != 0 && !takes_single(check) && !passes(check, next, width) {
+				if from_type && numbers[begin] == lowest && !passes(check, highest, width) do continue // like x < -100
+				passed := 0
+				for v in u64(0) ..< 256 do if passes(check, v, width) do passed += 1
+				if wide || passed != 128 do ends_at_a_number = true
+			}
+		}
+
+		want := make([dynamic]u64, context.temp_allocator)
+		all: for v in numbers {
+			for check in checks do if !check.y && !passes(check, v, width) do continue all
+			append(&want, SLOTS + v & 255)
+		}
+		slice.sort(want[:])
+		testing.expectf(t, slice.equal(r.targets, want[:]) && len(r.left_out) == left_out, "seed %d: %v, want %x: %v %v + %d of %d * x + %d", seed, r, want, checks, kind, plus, factor, before)
+		if left_out > 0 {
+			weaker[kind] += 1
+			testing.expectf(t, ends_at_a_number, "seed %d: a check is left out, and the others name no end: %v %v + %d of %d * x + %d", seed, checks, kind, plus, factor, before)
+		} else if r.source == .Heuristic {
+			guesses[kind] += 1
+			if factor % 2 == 0 do of_holes[0] += 1
+		} else {
+			if factor % 2 == 0 do of_holes[1] += 1
+			strong[kind] += 1
+			for check in checks do if check.mask != ir.mask(width) {
+				some_bits[kind] += 1
+				break
+			}
+			testing.expectf(t, ends_at_a_number, "seed %d: nobody has chosen the end: %v %v + %d of %d * x + %d", seed, checks, kind, plus, factor, before)
+		}
+	}
+	log.infof("lists %v, with an end %v (with a check of some bits %v), guesses %v, with a check left out %v, with holes %v", lists, strong, some_bits, guesses, weaker, of_holes)
+	if SEEDS == 1100 do for kind in Kind do testing.expectf(t, strong[kind] > 3 && guesses[kind] > 3, "%v: too few", kind)
 }
 
 // How the index h:l of 10 bits is made from u and v.

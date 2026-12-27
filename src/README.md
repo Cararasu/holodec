@@ -756,9 +756,8 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   `table[x]`. They only take values away from a list that another check limits.
 * **A list can be too long** if the only thing that limits the table is weaker than the table, and nothing in the file tells.
   Then `find` cannot know:
-  * **A check or mask that is weaker than the table,** with a programmer who knows more: `if (x > 0) goto *table[x]` over a signed
-    byte gives 127 entries, `table[x & 15]` always 16. A check of the sign and another one count together, so
-    `x >= 0 && x >= 10` is like `x > 9`.
+  * **A check or mask that is weaker than the table,** with a programmer who knows more: `table[x & 15]` always has 16 entries, and
+    `if (x < 100) goto *table[x]` has 100. If no check names an end, the list is only a guess, see "An end that only the type gives".
   * **A stricter check that is not one edge on every way,** like `if (x < 5 || x == 7) goto *table[x & 15]`: the ways of `||` meet
     before the jump. So do those of a check whose result is kept: `ok = y ? x < 5 : x < 9; ...; if (ok) goto *table[x & 15]`.
   * **A stricter check of a copy** that is not seen as one: it went through data memory or a call (`if (is_valid(x))`), the same
@@ -784,20 +783,84 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   `leaves out the check at 0x0152`, or the first 8 and how many more there are.
   * The compiler's own check of a `switch` is one of the others, so for `if (x < y) switch (x)` the list is right. **It is too
     long if the check that is left out is the tighter one,** like that of n in `if (x < 100 && x < n) goto *table[x]`. In the random programs of
-    `tables_random_checks_left_out` that is so for 472 of 1765 lists (27 %), and 263 of these are at least twice as long as the table. None
+    `tables_random_checks_left_out` that is so for 434 of 1679 lists (26 %), and 237 of these are at least twice as long as the table. None
     misses an entry. These programs have 1 to 4 checks, at least one of them with a y (`<`, `<=`, `>=`, `!=`, a sum or a difference), the
     others mostly `x < n` with n up to 40, and every third a mask of 3 to 6 bits. y is one of up to 40 numbers in a row that begin at 0 to 3, and
     the table has exactly the entries that this leaves. Real programs have such a table far less often.
   * If only a check like that is there, the jump stays unknown, with the first reason: `Unknown_Condition`.
   * One that only needs an assumed zero, like `cpc r25, r1`, is not left out: the attempt with zeros uses it.
-  * A check of something that is made from the index, through a phi or a load (`if (ok[x])`), is never left out. In the
-    reviews, lists without one were wrong too often.
+  * A check of something that is made from the index, through a phi or a load (`if (ok[x])`), is never left out: it says something about
+    x that nobody sees, and can be the tighter one. That costs right lists: in about 10000 builds of small C programs, 169 jumps would get a
+    list without this rule, each the right one, and it prevented no wrong one there. Wrong ones are only known from programs that were written
+    against it, where the table has just the entries that `ok[x]` lets through. The rule stays, as nobody would notice such a list.
+  * There also is no list if what is left has only an end that the type gives (see below), as for `if (x > 0 && x < y)`: there y is the end.
   * For `if (x < 5) goto *table[x & 15]` over an int, the upper byte of x is such a y: the target does not depend on it. The
     check is left out, and the mask gives 16 entries.
+* **An end that only the type gives:** `if (x > 0) goto *table[x]` over a signed byte leaves 1 to 127, however long the table is. That is less
+  than half, so it is a list, but only a guess: its source is `Heuristic`, and the note says `nothing but the type of its index may limit it`.
+  Some examples, where s is a signed byte and u one without a sign:
+
+  | what is left | the list | |
+  |---|---|---|
+  | `s > 0` | 1 to 127 | a guess |
+  | `s > 0 && s < 10` | 1 to 9 | like any other: a check names the end |
+  | `s < -100` | -128 to -101 | a guess: the type gives the begin |
+  | `u >= 128 && u < 200` as two comparisons | 128 to 199 | like any other |
+  | the same in one, `u + 128 < 72`, as avr-gcc writes it from -O1 on, and a jump with u | 128 to 199 | a guess: for a signed byte the type gives the begin |
+  | `s >= 0 && s != 0` | 1 to 127 | a guess: `!=` names no end |
+  | `k > 0` for `signed char k = s - 1` | k = 1 to 127 | a guess |
+  | `s - 32 < 96` without a sign and a jump with s - 32, as gcc -O2 writes `case 32 ... 127` | s = 32 to 127 | like any other |
+  | the same check and a jump with s, as for `table[s]` | 32 to 127 | a guess: s ends at 127 |
+  | the same as gcc -O0 writes it, `s >= 32` | 32 to 127 | a guess, though the list is right |
+  | `s > 0 && s < y`, where nobody knows y | none | y is the end, see above |
+
+  The rules: what counts is what the checks leave, not how they are written.
+  Each check is asked by the numbers of the last value that it and the jump have in common: for `signed char k = x - 1; if (k > 0) goto *table[k]`
+  that is k, which ends at 127, and not x, for which it would be 128. That is so, too, if the check only looks at some bits of k, like
+  `(int8_t)(k & 0xF8) > 0`, or at more than k, like `k + 3L > 5`, which is about 4 bytes.
+
+  A check names the end if it refuses **the next number after the last one that is left**. Numbers that the index can never be are skipped: with
+  `y = x & 0xFE` the next one after 28 is 30. The end comes from the type
+  * if there is no next number: the last one is the highest number of the index, or the highest one that is not negative, or those above it are none
+    that the index can be. The other end of the numbers does not count, so more than half of them further on is no next one. For a signed byte
+    `(unsigned)x < 32767 && (unsigned)x >= 2` is no end, as only the negative numbers come after 127;
+  * if the list begins at the lowest negative number, and the check that ends it gives that begin (`x < -100`, but not `x >= 128 && x < 200` as two checks). The
+    index need not be able to be exactly that number: `int8_t y = 2 * x + 3` is always odd, so `y < -5` begins at -127. The numbers missing below the begin must
+    not be more than are missing somewhere between two numbers that y can be. In an int, `k = x - 20` for a byte without a sign begins at -20, with
+    thousands of missing numbers below it. That is a begin like any other, so `k < 10` names an end. If k was made from a sum, where only k itself is an index,
+    any hole will do and the list is a guess: a signed byte in an int looks the same there;
+  * if the check only takes single numbers away, never two that follow each other, like `x != 0` or `(x & 127) != 127`;
+  * if the check leaves exactly half, like one of a sign: `(int8_t)(x + 1) >= 0` ends at 126;
+  * if nobody can tell where the check ends k, because it looks at only one byte of an int k that also needs the carry of that byte, or at something
+    else as well, like `(k > 0) & (x != 7)` in one calculation.
+
+  So it matters what the jump uses: gcc makes `x - 32 < 96` of `case 32 ... 127` over a `signed char` and jumps with x - 32, for which 96 is an end
+  like any other. At -O0 it checks x and leaves the check of the highest number out, or writes it as one of the sign. So there the right lists of
+  switches over a `char`, `int8_t` or `uint8_t` with 127 as the last case, or -128 as the first, are only guesses, too. The same if x - 32 is an int
+  that was made from the signed char: then nothing can be behind 95, and the check says nothing that the type does not say. As a byte, x - 32 goes on.
+
+  What is not noticed, so that such a list is `Calling_Convention` like any other: an end that comes
+  from a bit of a product, as `(x * 3 & 0x300) == 0x100` leaves 86 to 170.
+  Nor is one that names the highest number of a narrower type: `i > 150 && i <= 255` for a byte without a sign in an int leaves 151 to 255. That
+  looks like the check that gcc makes for `case 32 ... 127`, which also ends at the highest number that there is. And if k is checked as above, but the
+  jump uses x, then x is all that they have in common, and `k > 0` leaves 2 to 128 as if somebody had chosen that. The same goes for the sign of a part:
+  `int k = (int8_t)x + 5; if ((int8_t)(k & 0xF8) > 0) goto *table[k]` leaves 8 to 127. That is the end of the lower byte, but k goes on to 132.
+  Or only the lower byte is the index: `long k = (int8_t)x + 3; if (2 * k > 11) goto *table[(uint8_t)k]` leaves 6 to 130, but the byte goes on to 131,
+  which is k = -125, and the check refuses that one. And a signed byte that is a part of a wider register ends at 127 only if the address has its sign.
+  The AVR has no such registers.
+  Nor is it seen that a list begins at the lowest number of a signed byte y if the check is about an int made from y, and y was calculated, too:
+  `int8_t y = 100 - x; int k = y + 41; if (k < 6) goto *table[k + 87]` leaves all from y = -128 on. The checks are asked by the numbers of x and of k, and neither
+  begins at its lowest one there. The same if y has holes of different sizes, only one number is left, and the hole at the end of the type is wider than all others:
+  `int8_t y = (x | 0x8F) * -7 - 4; if (y < -87) goto *table[y + 128]`.
+
+  **The order of the checks** can matter: they are added one after the other, the last one before the jump first, until they are a limit
+  with a chosen end. `x < 128 && x >= 47 && x < 129` ends at the type, but two of the three already are a limit that ends at 128. If these
+  are the last two before the jump, the source is `Calling_Convention`, otherwise `Heuristic`. With a check that is left out (`&& x != y`) it
+  is a list in the first case and `Unknown_Condition` in the second.
 * **No list is `Proven`.** Nothing in the file says how long a table is. The length is taken from the checks and
   masks before it, and in rare cases these are weaker than the table is long, so that what lies behind it counts, too. So
   the source of an answer is `Calling_Convention`, or that of a weaker `Location_Value` fact that it needs, or `Heuristic` if a check
-  is left out. A stronger fact, also the user's, does not raise it.
+  is left out or only the type gives the end. A stronger fact, also the user's, does not raise it.
 * If the function has **another exit to somewhere unknown**, control could come back from there behind the conditions.
   The result then says that it assumes otherwise (`unknown_ways`). With two switches in a row that is so only until both
   have their targets. What is assumed for the other list is not named.
@@ -823,9 +886,9 @@ reasons for all of this:
   without an answer is dropped, and its jump stays unknown for the rest of the update. So does one whose source goes to and fro between
   one that is switched off and one that is not: the cases can lead back and make a check useless that was needed without them.
 * The note names all that this answer assumes: always "its index is limited to its length", and where it is needed also `r1 = 0`,
-  `eind = 0`, "leaves out the check at 0x0152" and "no way back from unknown code". `r1 = 0` is about the entry of the
-  function, `r1 = 0 after calls` about calls, and
-  `r1 = 0 also after calls` about both. If facts give two numbers, both are named: `r1 = 1, r1 = 0 after calls`. `-facts` shows it:
+  `eind = 0`, "leaves out the check at 0x0152", "nothing but the type of its index may limit it" and "no way back from unknown
+  code". `r1 = 0` is about the entry of the function, `r1 = 0 after calls` about calls, and `r1 = 0 also after calls` about both. If
+  facts give two numbers, both are named: `r1 = 1, r1 = 0 after calls`. `-facts` shows it:
 
   ```
   ; Jump_Targets 0x029c: Calling_Convention says targets 0x01b8, 0x01c4, ... 0x0254 (complete) (jump table, assumes its index is limited to its length, eind = 0)

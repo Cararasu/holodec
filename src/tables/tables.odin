@@ -40,11 +40,12 @@ Refusal :: enum u8 {
 MAX_BITS :: 16
 MAX_TARGETS :: 4096
 // How many values and dominating edges one `find` looks at, a value again for everything that is computed from it. What
-// `settle` does is not part of it. Each attempt has as much again for cuts, see `use_reserve`.
+// `settle` does is not part of it. Each attempt has as much again for cuts, see `use_reserve`, and for `can_choose_all`.
 MAX_WALK :: 1 << 18
 MAX_SINKS :: 8
-// Operations that one `find` does, for all combinations together. That is about 0.5 s in a debug build. An attempt that
-// needs cuts has as much again for these, and once more for the list.
+// Operations that the attempts of one `find` do together, for all combinations. That is about 0.5 s in a debug build. Each attempt has as
+// much again for three things, so that these never cost a list: for cuts, for the list if there were cuts, and for the question whether
+// somebody has chosen where the table ends, see `can_choose_all`.
 MAX_WORK :: 4 << 20
 
 // Where a register of Architecture.zero_at_entry is taken to hold a number.
@@ -70,8 +71,10 @@ Result :: struct {
 	// The addresses of the checks that could not be used, sorted, each once; nil if there are none and with a refusal. What they turn
 	// away is in the list all the same.
 	left_out:     []u64,
-	// For a fact about it: Calling_Convention, that of a weaker assumption, or Heuristic if a check is left out. Never Proven, as nothing in the file says how
-	// long a table is. That it ends where the checks and masks before it end the index is an assumption about compilers.
+	// No check says where one of the tables ends, only the type of the index does: `x > 0` for a signed byte. See `is_end_chosen`.
+	only_type:    bool,
+	// For a fact about it: Calling_Convention, that of a weaker assumption, or Heuristic with one of the two above. Never Proven, as nothing
+	// in the file says how long a table is. That it ends where the checks and masks before it end the index is an assumption about compilers.
 	source:       facts.Source,
 }
 
@@ -84,7 +87,7 @@ result_destroy :: proc(r: ^Result, allocator := context.allocator) {
 
 // The note for a fact, e.g. "jump table, assumes its index is limited to its length, r1 = 0 also after calls, eind = 0". It names all
 // that this answer assumes: "r1 = 0" is about the entry alone, "r1 = 0 after calls" about calls alone. After that comes what it does without:
-// "leaves out the check at 0x0152".
+// "leaves out the check at 0x0152" or "nothing but the type of its index may limit it".
 write_note :: proc(sb: ^strings.Builder, r: ^Result, a: ^arch.Architecture) {
 	strings.write_string(sb, "jump table, assumes its index is limited to its length")
 	for x in r.assumed {
@@ -99,6 +102,7 @@ write_note :: proc(sb: ^strings.Builder, r: ^Result, a: ^arch.Architecture) {
 		if i == 0 do strings.write_string(sb, len(r.left_out) == 1 ? ", leaves out the check at" : ", leaves out the checks at")
 		fmt.sbprintf(sb, i == 0 ? " 0x%04x" : ", 0x%04x", at)
 	}
+	if r.only_type do strings.write_string(sb, ", nothing but the type of its index may limit it")
 	if r.unknown_ways do strings.write_string(sb, ", no way back from unknown code")
 }
 // So many checks that are left out are named in a note.
@@ -143,7 +147,8 @@ sort_assumed :: proc(list: []Assumption, a: ^arch.Architecture) {
 //
 // If a condition also depends on something else (Unknown_Condition), like `x < y`, the same is done once more, and such conditions are left
 // out, see `find_conditions`. The others must limit the table by themselves then. The answer says which are missing, and its source is Heuristic:
-// the list is too long if one of these is the tighter check. If that gives no list, the refusal is the first one.
+// the list is too long if one of these is the tighter check. If that gives no list, the refusal is the first one. There also is none if what
+// is left is no more than a limit by the type of the index, like `x > 0 && x < y`: that y is the end of the table is too likely.
 //
 // The answer is about this function: another one can share the jump and come to it with other values.
 //
@@ -302,6 +307,8 @@ ALL :: ~u64(0)
 //   turn away more than half, too, and leave a range of less than half. Other conditions are left out there, or a check that comes
 //   after one of the parts and so never fails would not count.
 //
+// A limit by conditions can be one by the type of the index alone. That is a list, too, but only a guess, see `is_end_chosen`.
+//
 // Everything else is refused, also what looks as if two weak reasons made a strong one. What lies behind the end of a
 // table can look like targets, so a list that is too long would not be noticed.
 @(private = "file")
@@ -390,7 +397,8 @@ Search :: struct {
 	reserve:      struct {walked, work: int}, // what this attempt uses for cuts, or while it does so, what is used of the usual budgets
 	on_reserve:   bool,
 	cut:          []bool, // per value: it counts as an unknown for now
-	sides:        []bit_set[Side], // per value: for `find_cut`
+	sides:        []bit_set[Side], // per value: for `own_cut`
+	only_type:    bool, // see Result.only_type
 	limits:       [dynamic]Measured, // of sinks whose index are unknowns: what `enumerate` need not look at again
 	m:            ir.Machine,
 	read:         map[u64]bool, // the bytes that the target was read from
@@ -469,6 +477,7 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	if r.refusal == .None && !x.any_size {
 		sinks, r.refusal = find_sinks(x, cone)
 		if r.refusal == .None do r.refusal = measure(x, sinks, conditions)
+		if r.refusal == .None && x.only_type && len(x.left_out) > 0 do r.refusal = .Unlimited
 	}
 	if r.refusal == .None {
 		if x.on_reserve do x.work = 0
@@ -485,6 +494,8 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 		add_assumption(&assumed, a)
 		r.source = min(r.source, a.source)
 	}
+	r.only_type = x.only_type
+	if x.only_type do r.source = .Heuristic
 	if len(x.left_out) > 0 {
 		r.source = .Heuristic
 		slice.sort(x.left_out[:])
@@ -963,10 +974,21 @@ is_about_all :: proc(parts, index: []Part) -> bool {
 	return true
 }
 
-// Refuses if the conditions do not limit one of the sinks.
+// Whether what depends on `parts` depends on nothing but `index`, or some of it.
+@(private = "file")
+is_about_some :: proc(parts, index: []Part) -> bool {
+	next: for q in parts {
+		for p in index do if q.id == p.id do continue next
+		return false
+	}
+	return true
+}
+
+// Refuses if the conditions do not limit one of the sinks. Sets x.only_type.
 @(private = "file")
 measure :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> Refusal {
 	done := make([]bool, len(sinks))
+	limits := make([dynamic]Limit)
 	open := make([dynamic]Sink)
 	for first, i in sinks {
 		if done[i] do continue
@@ -987,6 +1009,7 @@ measure :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> Refusal {
 			}
 			if limited {
 				append(&x.limits, m)
+				append(&limits, Limit{sinks = group[:], m = m})
 				continue
 			}
 		}
@@ -994,7 +1017,37 @@ measure :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> Refusal {
 		use_reserve(x)
 		append(&open, ..group[:])
 	}
-	return cut_all(x, open[:], conditions)
+	cut_all(x, open[:], conditions, &limits) or_return
+	x.only_type = !can_choose_all(x, limits[:], conditions)
+	return .None
+}
+
+// Sinks that are limited, but maybe only by the type of their index.
+@(private = "file")
+Limit :: struct {
+	sinks: []Sink,
+	m:     Measured,
+	real:  []bool, // for a cut, what `find_real` gives
+}
+
+// Whether all of these limits have an end that somebody has chosen: with the conditions that have been looked at, with more of them, or
+// through a cut that was not needed before. It has budgets of its own, for the list must not depend on what is found here.
+@(private = "file")
+can_choose_all :: proc(x: ^Search, limits: []Limit, conditions: []Condition) -> bool {
+	walked, work := x.walked, x.work
+	defer x.walked, x.work = walked, work
+	x.walked, x.work = 0, 0
+	open := make([dynamic]Sink)
+	next: for &l in limits {
+		for {
+			if is_end_chosen(x, &l) do continue next
+			found, refusal := count_next(x, &l.m)
+			if refusal != .None do return false
+			if !found do break
+		}
+		append(&open, ..l.sinks)
+	}
+	return cut_all(x, open[:], conditions) == .None
 }
 
 // The index of some sinks, and what the conditions say about it.
@@ -1008,6 +1061,27 @@ Measured :: struct {
 	conditions: []Condition, // that are about the whole index
 	judged:     int, // so many of them, see `count_next`
 	passes:     []bool, // those that count, for all combinations: the lowest bits of a number are for `parts`, those above them for `above`
+	bounded:    []bool, // the same without those that only take single numbers away, like x != 3, for `is_end_chosen`
+	counted:    [dynamic]Counted,
+}
+
+// A condition that counts for a row.
+@(private = "file")
+Counted :: struct {
+	index:   int, // in Measured.conditions
+	alone:   []bool, // what it lets through, like Measured.passes
+	ends:    bool, // it can say where a table ends: it refuses two numbers that follow each other, and not exactly half of all
+}
+
+// Whether the highest bit of the index is that of a value, so that the upper half of the numbers are the negative ones if it has a sign.
+@(private = "file")
+top_is_sign :: proc(x: ^Search, m: ^Measured) -> bool {
+	top := u64(m.order[len(m.order) / 2]) // the combination with only that bit
+	for p in m.parts {
+		if v := spread(top, p.matter); v != 0 do return v == 1 << (x.f.values[p.id].bits - 1)
+		top >>= uint(bits.count_ones(p.matter))
+	}
+	return false
 }
 
 // The values of a sink for all combinations of the parts of its index.
@@ -1065,8 +1139,10 @@ lay_out :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> (m: Measu
 	known: bool
 	m.order, known = find_order(m.rows)
 	if !known do return
-	m.passes = make([]bool, 1 << all_bits)
+	m.passes, m.bounded = make([]bool, 1 << all_bits), make([]bool, 1 << all_bits)
+	m.counted = make([dynamic]Counted)
 	slice.fill(m.passes, true)
+	slice.fill(m.bounded, true)
 	return m, true, .None
 }
 
@@ -1123,7 +1199,7 @@ index_of :: proc(x: ^Search, m: ^Measured) -> (n: u64) {
 // no gap, either. It is about the numbers of the index and not about the addresses: in 16 bits 3 * x can be every address, and x < 9
 // leaves gaps there.
 @(private = "file")
-count_next :: proc(x: ^Search, m: ^Measured) -> (found: bool, refusal: Refusal) {
+count_next :: proc(x: ^Search, m: ^Measured, any_gaps := false) -> (found: bool, refusal: Refusal) {
 	if m.judged == len(m.conditions) do return
 	c := &m.conditions[m.judged]
 	m.judged += 1
@@ -1155,11 +1231,263 @@ count_next :: proc(x: ^Search, m: ^Measured) -> (found: bool, refusal: Refusal) 
 			if alone[n] do some[at] = true
 		}
 		if number > 0 && some[at] != before do changes += 1
-		if changes > 2 do return true, .None
+		if changes > 2 && !any_gaps do return true, .None
 		before = some[at]
 	}
-	for yes, n in alone do if !yes do m.passes[n] = false
+	two_in_a_row := false // x != 3 is a hole and no end, and so is (w & 0x7FFF) != 128, which refuses two numbers that are far apart
+	for combination, number in m.order {
+		next := m.order[(number + 1) % count]
+		for n := 0; n < len(alone); n += count do if !alone[int(combination) + n] && !alone[int(next) + n] do two_in_a_row = true
+	}
+	is_half := 2 * slice.count(alone, false) == len(alone)
+	for yes, n in alone do if !yes {
+		m.passes[n] = false
+		if two_in_a_row do m.bounded[n] = false
+	}
+	append(&m.counted, Counted{index = m.judged - 1, alone = alone, ends = two_in_a_row && !is_half})
 	return true, .None
+}
+
+// Whether a condition says where the range that is left ends, i.e. compares with a number that somebody has chosen, for each of the sinks.
+// `x > 0` for a signed byte leaves 1 to 127, however long the table is: that it ends there is only because the type does.
+//
+// The question is what the index would be without the checks. If it can really be the next number behind the last one that is left, and a check refuses
+// that, then the check has made the end. If it never gets there, only the type or a mask has. `ends_in_cut` asks that, and a few things that this does not
+// show.
+//
+// "Next" is about the numbers of the index and not about the addresses, which can run backwards, as for table[8 - x]. And each condition is asked in the
+// row of its own cut with the sink, see `own_cut`: the last values that the check and the jump have in common. That is the only row in which its number and
+// the ends of the type are what they were for the programmer. In
+//     signed char k = x - 1; if (k > 0) goto *table[k];
+// that is k, which ends at 127. In the row of x that would be 128, a number like any other. In
+//     signed char y = 100 - x; long k = y + 3; if (k > 5) goto *table[k];
+// it is k, too, which ends at 130. Counted by x, the last one that is left is k = 6, and the next one is k = 5, as if the check had made that end.
+// Where a row was found to be short does not matter. The other conditions count as well there, for what they leave: x > 0 and k < 100 have different
+// cuts, and k < 100 is the end.
+//
+// What a condition sees of its own cut decides how it is asked, see `View`:
+// - all of it, or only some bits, like (int8_t)(k & 0xF8) > 0: it is computed for each number of the row. The second one is no limit of k by itself, but
+//   it can end it.
+// - also a carry of it: k + 3 as a long, or gcc -O0, which compares 4 bytes where the jump uses 2. That cannot be computed from the values of the cut, but
+//   what it says about the numbers that there really are is known from the row in which it has counted.
+// - anything else: it names no end.
+//
+// It is asked whenever another condition has been counted, and one yes is enough: then these conditions are a limit with an end of their own. So
+// for x < 128 && x >= 47 && x < 129 the answer depends on the order, and if a check has been left out, also whether there is a list. Nobody writes
+// that, and a guess or a refusal is the safe one of the two.
+//
+// What is a real check all the same, like `case 32 ... 127` for a signed char, only gets a weaker source if nothing is there behind 127. What is not seen:
+// a bit of a product, like (x * 3 & 0x300) == 0x100, which leaves 86 to 170, (int8_t)(k & 0xF8) > 0 for an int k = (int8_t)x + 5, which leaves
+// 8 to 127, and k > 0 as above in front of table[x], which leaves 2 to 128: k is not in the jump, so x is all that they have in common. The same if only the
+// lower byte of k is the index: `long k = (int8_t)x + 3; if (2 * k > 11) goto *table[(uint8_t)k]` leaves 6 to 130, but the byte goes on to 131: k = -125.
+@(private = "file")
+is_end_chosen :: proc(x: ^Search, l: ^Limit) -> bool {
+	counted := l.m.counted[:]
+	owns := make([][]Own, len(l.sinks)) // for each sink, those of the conditions
+	for sink, i in l.sinks {
+		walked, ok := collect(x, sink.value)
+		if !ok do return false
+		cone := slice.clone(walked)
+		owns[i] = make([]Own, len(counted))
+		for &own, k in owns[i] {
+			c := l.m.conditions[counted[k].index]
+			// It has come here with only what had to be computed for it from the values of another cut.
+			walked, ok = collect(x, c.value)
+			if !ok do return false
+			own = own_cut(x, sink, cone, slice.clone(walked), c.value)
+		}
+	}
+	there, left := make([]bool, len(l.m.passes)), make([]bool, len(l.m.passes))
+	for yes, n in l.m.bounded {
+		there[n] = l.real == nil || l.real[n]
+		left[n] = there[n] && yes
+	}
+	// However many are missing: this can be the row of an int with a signed byte in it, and that begins at -128 all the same.
+	highest, is_lowest := begins_lowest(x, &l.m, there, left, len(there))
+	done := make([]bool, len(l.sinks))
+	next: for first, i in owns {
+		if done[i] do continue
+		// The two bytes of an entry at once, as each row can take most of the budget.
+		group := make([dynamic]Sink)
+		others: for other, k in owns[i:] {
+			for own, n in other do if !slice.equal(own.cut, first[n].cut) do continue others
+			append(&group, l.sinks[i + k])
+			done[i + k] = true
+		}
+		for own, n in first {
+			if own.view == .Nothing do continue
+			asked_before := false
+			for other in first[:n] do if other.view != .Nothing && slice.equal(other.cut, own.cut) do asked_before = true
+			if asked_before do continue
+			asked := make([dynamic]Asked)
+			for c, k in counted do if first[k].view != .Nothing && slice.equal(first[k].cut, own.cut) && (!is_lowest || lets_through(c.alone, highest)) {
+				condition := l.m.conditions[c.index]
+				condition.cone, condition.parts = first[k].cone, first[k].parts
+				append(&asked, Asked{condition, k, c, first[k].view == .More})
+			}
+			if ends_in_cut(x, l, there, left, group[:], own.cut, asked[:]) do continue next
+		}
+		return false
+	}
+	return true
+}
+
+// A condition that may say where the range ends, in the row of its own cut.
+@(private = "file")
+Asked :: struct {
+	condition: Condition,
+	of:        int, // its index in Measured.counted of the row in which it has counted
+	counted:   Counted,
+	carried:   bool, // View.More: only that row knows what it lets through
+}
+
+// Whether what is left begins at the lowest negative number, and if so, the combinations for the highest one that is not negative. A condition that does
+// not let these through is one like x < -100. The lowest number need not be one that there is: 2 * x + 3 as a signed byte begins at -127. So up to
+// `missing` numbers below what is left belong to it, if there are none of them and the conditions let them through.
+@(private = "file")
+begins_lowest :: proc(x: ^Search, m: ^Measured, there, left: []bool, missing: int) -> (highest: []int, yes: bool) {
+	if !top_is_sign(x, m) do return
+	count := 1 << m.index_bits
+	stays, open := make([]bool, count), make([]bool, count)
+	for combination, number in m.order do for n := int(combination); n < len(left); n += count {
+		if left[n] do stays[number] = true
+		if there[n] ? left[n] : m.bounded[n] do open[number] = true
+	}
+	first, length := shortest_range(stays)
+	if length == 0 do return
+	for n := 0; n < missing && first > count / 2 && open[first - 1]; n += 1 do first -= 1
+	if first != count / 2 do return
+	list := make([dynamic]int)
+	for number := count / 2 - 1; number >= 0 && len(list) == 0; number -= 1 {
+		for n := int(m.order[number]); n < len(there); n += count do if there[n] do append(&list, n)
+	}
+	return list[:], true
+}
+
+// How many numbers in a row are missing at most between two that there are, from the lowest negative number to the highest one. What is missing before the
+// first one and after the last one does not count: a byte in an int leaves nearly all numbers of the int there.
+@(private = "file")
+widest_hole :: proc(exists: []bool) -> (widest: int) {
+	count := len(exists)
+	before := -1
+	for n in 0 ..< count do if exists[(n + count / 2) % count] {
+		if before >= 0 do widest = max(widest, n - before - 1)
+		before = n
+	}
+	return
+}
+
+@(private = "file")
+lets_through :: proc(alone: []bool, combinations: []int) -> bool {
+	for n in combinations do if alone[n] do return true
+	return false
+}
+
+// Whether one of the conditions `asked` says where the range ends, in the row of `cut`, which is theirs. All that count for `l` are used for what is
+// left there. `there_is` are the combinations of `l` that there are, and `is_left` what is left of these.
+//
+// The condition must refuse the first number behind the range that the index can really be. A number that it never is says nothing: if x is a signed byte
+// and w the same as an int, w < 200 ends at 127, where x does. It must be near, not more than half of the row away: the negative numbers come after the
+// highest one, but nobody gets to them by going on. The end is not chosen, although there is such a number,
+// - if it is the highest number of the index, or the highest one that is not negative. `x > 200` leaves the numbers up to 255, and so does bit 8 of
+//   x + 100. After k > 0 gcc knows that k is not negative and extends it without a sign, so 128 is the next address then.
+// - if it begins at the lowest negative number, and the end is that of x < -100. In x >= 128 && x < 200 for an unsigned byte, the end comes from a check
+//   that says nothing about the begin, so it is chosen. As no check has made such a begin, it can also be that of another row: k = x + 39 begins at -89
+//   for a signed byte. For a byte without a sign, k = x - 45 begins at -45, which is x = 0, and k < 31 is an end.
+// - if only a condition has it that leaves exactly half of all numbers, as a sign does: (int8_t)(x + 1) >= 0 ends at 126.
+// - if what is left is only short because of conditions that take single numbers away, like x >= 0 && x != 0.
+@(private = "file")
+ends_in_cut :: proc(x: ^Search, l: ^Limit, there_is, is_left: []bool, sinks: []Sink, cut: []ssa.Value_Id, asked: []Asked) -> bool {
+	count_as_unknown(x, cut, true)
+	defer count_as_unknown(x, cut, false)
+	group, _ := look_from(x, sinks, make([]bool, len(sinks)), nil) // what each condition needs is known from own_cut
+	if len(group) < len(sinks) do return false
+	m := l.m
+	there, left := there_is, is_left
+	if !slice.equal(group[0].parts, m.parts) {
+		conditions := make([]Condition, len(asked))
+		for c, k in asked do conditions[k] = c.condition
+		even: bool
+		refusal: Refusal
+		m, even, refusal = lay_out(x, group, conditions)
+		if refusal != .None || !even do return false
+		for &c, k in asked {
+			if c.carried {
+				c.counted.alone = make([]bool, len(m.passes))
+				slice.fill(c.counted.alone, true)
+				continue
+			}
+			m.judged = k
+			if _, refusal = count_next(x, &m, any_gaps = true); refusal != .None do return false // among the numbers that there are it has none
+			c.counted = m.counted[len(m.counted) - 1]
+		}
+		there, left = make([]bool, len(m.passes)), make([]bool, len(m.passes))
+		count_as_unknown(x, cut, false)
+		if !carry_over(x, l, there_is, is_left, &m, there, left, asked) do return false
+	}
+
+	count := 1 << m.index_bits
+	exists, stays := make([]bool, count), make([]bool, count) // by numbers
+	for combination, number in m.order do for n := int(combination); n < len(there); n += count {
+		if there[n] do exists[number] = true
+		if left[n] do stays[number] = true
+	}
+	first, length := shortest_range(stays)
+	if length == 0 do return true // nothing passes
+	_, all := shortest_range(exists)
+	if 2 * length >= all do return false
+	last := (first + length - 1) % count
+	end := top_is_sign(x, &m) && last < count / 2 ? count / 2 : count // of the type
+	highest, is_lowest := begins_lowest(x, &m, there, left, widest_hole(exists))
+	for n := int(m.order[last]); n < len(left); n += count do if left[n] {
+		above := n - int(m.order[last]) // the same number with other bits above it is another value
+		next := next_there_is(&m, there, last, min(last + count / 2, end), above) or_continue
+		for c in asked do if c.counted.ends && !c.counted.alone[next] && (!is_lowest || lets_through(c.counted.alone, highest)) do return true
+	}
+	return false
+}
+
+// The first number after `last` and before `end` that the index really can be, as a combination of `m` with the bits `above`. The addresses must go on, up
+// or down: where they jump over half of the row or more from one number to the next, a value on the way has started again at its other end, and that is
+// another place in the table. So a signed byte is seen to end at 127 if its address has the sign, also if nobody knows which bit of it is one.
+@(private = "file")
+next_there_is :: proc(m: ^Measured, there: []bool, last, end, above: int) -> (combination: int, found: bool) {
+	for number in last + 1 ..< end {
+		from, to := m.order[number - 1], m.order[number]
+		for &row in m.rows {
+			up, down := (row.values[to] - row.values[from]) & row.last, (row.values[from] - row.values[to]) & row.last
+			if min(up, down) >= u64(len(m.order) / 2) * row.step do return
+		}
+		combination = int(to) + above
+		if there[combination] do return combination, true
+	}
+	return
+}
+
+// Which combinations of `to` there are, and which of these the conditions of `l` leave. The values that `to` is about are computed from those of `l`, or
+// a check would not be about all of the index there. Sets for the conditions that are carried over which of these they let through: a combination that
+// comes from several of `l` counts as refused if one of these is. Not ok: no budget left.
+@(private = "file")
+carry_over :: proc(x: ^Search, l: ^Limit, there_is, is_left: []bool, to: ^Measured, there, left: []bool, asked: []Asked) -> bool {
+	for p in l.m.parts do x.cut[p.id] = true
+	defer for p in l.m.parts do x.cut[p.id] = false
+	roots := make([]Part, len(to.parts))
+	for p, k in to.parts do roots[k] = {p.id, p.matter | to.above[k].matter}
+	cone, _ := look(x, ..roots) or_return
+	once := make([dynamic]ssa.Value_Id)
+	slice.fill(x.planned, false)
+	list := sort_out(x, cone, &once)
+	if run(x, once[:]) != .None do return false
+	for yes, n in is_left {
+		if !there_is[n] do continue
+		set_index(x, &l.m, n)
+		if run(x, list) != .None do return false
+		at := index_of(x, to)
+		there[at] = true
+		if yes do left[at] = true
+		for c in asked do if c.carried && !l.m.counted[c.of].alone[n] do c.counted.alone[at] = false
+	}
+	return true
 }
 
 // Whether the conditions that count leave less than half of each row.
@@ -1255,39 +1583,40 @@ in_a_row :: proc(values: []u64, lower: u64, at, row: []u32) -> (step: u64, even:
 //
 // Each condition has a cut of its own with the sink, the last values that the two have in common. It only counts if it is about
 // all of that one, and then for all cuts that it is about: `x >= 5` and `x - 5 < 10` limit one index together. One about the upper
-// byte of x - 5 is not about all of its own, though it depends on all of x.
+// byte of x - 5 is not about all of its own, though it depends on all of x. One that also needs a carry of its own cut cannot be asked there,
+// but it can count for a cut before that: in `long k = x + 3; if (x > 3 && k < 30) goto *table[k];` k < 30 ends x.
+//
+// The limits are added to `limits`. Without that, one by the type of an index is none.
 @(private = "file")
-cut_all :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> Refusal {
+cut_all :: proc(x: ^Search, sinks: []Sink, conditions: []Condition, limits: ^[dynamic]Limit = nil) -> Refusal {
 	limited := make([]bool, len(sinks))
 	for sink, i in sinks {
 		if limited[i] do continue
 		found, ok := collect(x, sink.value)
 		if !ok do return .Too_Long
 		cone := slice.clone(found)
-		for id in cone do x.sides[id] += {.Sink}
 		cuts := make([dynamic][]ssa.Value_Id)
 		whole := make([dynamic]Condition)
 		next: for &c in conditions {
 			x.walked += len(cone) + len(c.cone)
 			if x.walked > MAX_WALK do return .Too_Long
-			cut := find_cut(x, cone, &c)
-			count_as_unknown(x, cut, true)
-			_, about := look_from(x, sinks[i:][:1], {false}, {c})
-			count_as_unknown(x, cut, false)
-			if len(about) == 0 do continue
+			own := own_cut(x, sink, cone, c.cone, c.value)
+			if own.view < .All do continue
 			append(&whole, c)
-			for other in cuts do if slice.equal(other, cut) do continue next
-			append(&cuts, cut)
+			for other in cuts do if slice.equal(other, own.cut) do continue next
+			append(&cuts, own.cut)
 		}
-		for id in cone do x.sides[id] -= {.Sink}
 		for cut in cuts {
 			count_as_unknown(x, cut, true)
 			group, counting := look_from(x, sinks[i:], limited[i:], whole[:])
-			good, refusal := is_limited_by_cut(x, cut, group, counting)
+			limit, good, refusal := find_limit(x, cut, group, counting, any_end = limits != nil)
 			count_as_unknown(x, cut, false)
 			if refusal == .Too_Long do return refusal
 			if refusal != .None || !good do continue // e.g. the values of the cut are never 0 in truth, and something is divided by one
-			for other in group do for s, k in sinks do if s.value == other.value do limited[k] = true
+			for other in group do for s, k in sinks do if s.value == other.value {
+				limited[k] = true
+			}
+			if limits != nil do append(limits, limit)
 			break
 		}
 		if !limited[i] do return .Unlimited
@@ -1296,22 +1625,24 @@ cut_all :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> Refusal {
 }
 
 // Whether `conditions`, which all are about the whole index, limit it, both for any values of `cut`, which must count as unknowns, and
-// for those that these really can have. That is asked last, as only a list that is found needs it.
+// for those that these really can have. That is asked last, as only a list that is found needs it. Without `any_end`, somebody must have
+// chosen where it ends.
 @(private = "file")
-is_limited_by_cut :: proc(x: ^Search, cut: []ssa.Value_Id, group: []Sink, conditions: []Condition) -> (limited: bool, refusal: Refusal) {
-	m, even := lay_out(x, group, conditions) or_return
+find_limit :: proc(x: ^Search, cut: []ssa.Value_Id, group: []Sink, conditions: []Condition, any_end: bool) -> (l: Limit, limited: bool, refusal: Refusal) {
+	l.sinks = group
+	even: bool
+	l.m, even = lay_out(x, group, conditions) or_return
 	if !even do return
-	real: []bool
-	for count_next(x, &m) or_return {
-		if !is_short(&m) do continue
-		if real == nil {
+	for count_next(x, &l.m) or_return {
+		if !is_short(&l.m) do continue
+		if l.real == nil {
 			// The conditions are computed from the values of the cut whatever these count as, so that need not be undone.
 			known: bool
 			count_as_unknown(x, cut, false)
-			real, known = find_real(x, &m) or_return
+			l.real, known = find_real(x, &l.m) or_return
 			if !known do return
 		}
-		if most_turned_away(&m, real) do return true, .None
+		if most_turned_away(&l.m, l.real) && (any_end || is_end_chosen(x, &l)) do return l, true, .None
 	}
 	return
 }
@@ -1322,23 +1653,65 @@ count_as_unknown :: proc(x: ^Search, cut: []ssa.Value_Id, yes: bool) { for id in
 @(private = "file")
 Side :: enum u8 { Sink, Condition }
 
+// How much a condition looks at of what the sink needs of a cut.
+@(private = "file")
+View :: enum u8 {
+	Nothing, // or nobody knows
+	Some,    // and at nothing else: a few bits, or only one of two bytes
+	All,
+	More,    // also at a carry of it, which the values do not say: the number that it compares has more bits than the index
+}
+
+// The own cut of a sink and a condition.
+@(private = "file")
+Own :: struct {
+	cut:   []ssa.Value_Id,
+	view:  View,
+	cone:  []ssa.Value_Id, // what has to be computed for the condition from there
+	parts: []Part, // what the condition looks at. Nothing is known about both for View.More
+}
+
 // The outer edge of what a sink and a condition have in common: of all values that both are computed from and that depend on
 // an unknown, those that are read by one that only one of the two needs. `cone` is that of the sink. If an unknown is not
 // common, there is a way around these values, and `look` finds it as one more part.
+//
+// The view is Nothing, so that the condition says neither what limits the table nor where it ends, if
+// - only the sink also needs something that is not in the cut, like the upper byte of k = x + 5 if only the lower one is checked, or the carry of a sum
+//   in it. Then the condition is about no more than a part of the index, but there is no row in which that could be seen. If the condition needs
+//   more as well, nobody knows that here, and the view is More. There is no row either then, so it names no end, but the cuts further up see all of it;
+// - the condition also looks at something else, like (k > 0) & (x != 7) in one.
+//
+// If nobody knows which bits it looks at (Condition.vague), it has not counted, and `look_from` leaves it out. If there is no budget left, that ends
+// whatever the caller does next.
 @(private = "file")
-find_cut :: proc(x: ^Search, cone: []ssa.Value_Id, c: ^Condition) -> (cut: []ssa.Value_Id) {
+own_cut :: proc(x: ^Search, sink: Sink, cone, of_condition: []ssa.Value_Id, condition: ssa.Value_Id) -> (own: Own) {
 	BOTH :: bit_set[Side]{.Sink, .Condition}
-	for id in c.cone do x.sides[id] += {.Condition}
+	for id in cone do x.sides[id] += {.Sink}
+	for id in of_condition do x.sides[id] += {.Condition}
 	edge := make(map[ssa.Value_Id]bool)
-	for list in ([][]ssa.Value_Id{cone, c.cone}) do for id in list {
+	for list in ([][]ssa.Value_Id{cone, of_condition}) do for id in list {
 		if x.sides[id] == BOTH do continue
 		from, _ := inputs(x, id)
 		for arg in from do if x.sides[arg] == BOTH && x.varies[arg] do edge[arg] = true
 	}
 	list := make([dynamic]ssa.Value_Id)
 	for id in cone do if edge[id] do append(&list, id)
-	for id in c.cone do x.sides[id] -= {.Condition}
-	return list[:]
+	for id in cone do x.sides[id] = {}
+	for id in of_condition do x.sides[id] = {}
+
+	own.cut = list[:]
+	count_as_unknown(x, own.cut, true)
+	defer count_as_unknown(x, own.cut, false)
+	_, index, _ := look(x, {sink.value, ALL}) // empty if it needs something that the cut does not say
+	ok: bool
+	own.cone, own.parts, ok = look(x, {condition, ALL})
+	if ok {
+		if is_about_all(own.parts, index) do own.view = .All
+		else if is_about_some(own.parts, index) do own.view = .Some
+		return
+	}
+	own.view = .More // or it needs a load. Such a condition counts nowhere, so nobody asks whether it ends a table
+	return
 }
 
 // The first of `sinks` and the others that depend on the same parts of the cut, and the conditions that are about all of these. The
@@ -1356,13 +1729,11 @@ look_from :: proc(x: ^Search, sinks: []Sink, limited: []bool, conditions: []Cond
 		append(&same, Sink{value = sink.value, last = sink.last, parts = parts})
 	}
 	about := make([dynamic]Condition)
-	for c in conditions {
+	next: for c in conditions {
 		c := c
-		ok: bool
-		c.cone, c.parts, ok = look(x, {c.value, ALL})
-		c.vague = false
-		for id in c.cone do if asks_too_much(x, id) do c.vague = true
-		if ok && !c.vague && is_about_all(c.parts, same[0].parts) do append(&about, c)
+		c.cone, c.parts = look(x, {c.value, ALL}) or_continue
+		for id in c.cone do if asks_too_much(x, id) do continue next
+		if is_about_all(c.parts, same[0].parts) do append(&about, c)
 	}
 	return same[:], about[:]
 }
@@ -1453,16 +1824,24 @@ most_turned_away :: proc(m: ^Measured, real: []bool) -> bool {
 range_of :: proc(has: []bool, places: []u32) -> int {
 	row := make([]bool, len(has))
 	for yes, i in has do if yes do row[places[i]] = true
+	_, length := shortest_range(row)
+	return length
+}
+
+@(private = "file")
+shortest_range :: proc(row: []bool) -> (begin, length: int) {
 	first, found := slice.linear_search(row, true)
-	if !found do return 0
+	if !found do return
+	begin = first
 	gap, longest := 0, 0
 	for i in 1 ..= len(row) {
-		if row[(first + i) % len(row)] {
-			longest = max(longest, gap)
+		at := (first + i) % len(row)
+		if row[at] {
+			if gap > longest do begin, longest = at, gap
 			gap = 0
 		} else do gap += 1
 	}
-	return len(row) - longest
+	return begin, len(row) - longest
 }
 
 // --- conditions ---------------------------------------------------------------------------------
@@ -1478,7 +1857,8 @@ range_of :: proc(has: []bool, places: []u32) -> int {
 // With x.leave_out, a condition that also depends on another unknown is left out instead, and noted: `x < y` brings in no bits and no
 // assumptions. Two kinds still end the search. If an assumption could settle one of the unknowns, the attempt with
 // assumptions has to look at it first, as the check may be a usable one then: `cpc r25, r1`. And a condition on something that was made from the
-// index, like `ok[x]` or a phi, may well be the check that the program relies on. Lists without these were wrong too often.
+// index, like `ok[x]` or a phi, may well be the check that the program relies on. Programs that were written against it got wrong lists without
+// this rule. In the C programs that were measured it only costs right ones, see the README, but a refusal is the better mistake.
 @(private = "file")
 find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusal) {
 	find_derived(x) or_return

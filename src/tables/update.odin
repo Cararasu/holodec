@@ -109,9 +109,9 @@ Loop :: struct {
 // - change in another way, MAX_REVISIONS times: a list that is not longer (code is gone, as a function turned out never
 //   to return), or another source of which one is switched off and one is not, so that the fact starts or stops to count.
 //   The source can change in both directions, as often as the functions do: an answer starts or stops to need a register for which there is
-//   a Location_Value fact with a weaker source, or to leave out a check. A case can lead to where that check says nothing about the index any
-//   more, or change what it compares with, which was a number before. If the weaker source is switched off, the fact without its cases and
-//   with them can take turns, and this ends that;
+//   a Location_Value fact with a weaker source, to leave out a check, or to end only where the type of its index does. A case can lead to
+//   where a check says nothing about the index any more, or change what it compares with, which was a number before. If the weaker source is
+//   switched off, the fact without its cases and with them can take turns, and this ends that;
 // - be dropped for the rest of the update, if there is no answer any more, or at one such change too many. What
 //   is dropped does not come back, or two jumps could take turns: with one of them known, the other has no answer,
 //   and the first one had it only without the second;
@@ -350,6 +350,7 @@ answer_of :: proc(l: ^Loop, jump: u64) -> (all: Result) {
 		append(&targets, ..r.targets)
 		all.source = min(all.source, r.source)
 		all.unknown_ways ||= r.unknown_ways
+		all.only_type ||= r.only_type
 		for x in r.assumed do add_assumption(&found, x)
 		append(&left_out, ..r.left_out)
 	}

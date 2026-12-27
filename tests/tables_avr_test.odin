@@ -99,19 +99,19 @@ JUMP_16 := []u16{0x01FC, 0x0FEE, 0x1FFF, 0x50E0, 0x48F0, 0x9005, 0x91F4, 0x2DE0,
 JUMP_8 := []u16{0x2FE8, 0x27FF, 0x0FEE, 0x1FFF, 0x50E0, 0x48F0, 0x9005, 0x91F4, 0x2DE0, IJMP} // mov r30, r24; eor r31, r31; ...
 
 // A table with 0x200 + i in the first `n` entries, and what looks like others behind it. `n` = 0: a refusal. `left_out`: so many checks are left
-// out.
+// out. The entries that the jump uses can begin at `first`. What lies behind the table is `behind` + 0 to 7.
 @(private = "file")
-expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.None, left_out := 0, loc := #caller_location) {
+expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.None, left_out := 0, first := 0, only_type := false, behind := u16(0x280), loc := #caller_location) {
 	image := make([]u16, 0x8000, context.temp_allocator)
 	slice.fill(image, RET)
 	copy(image, program)
-	for i in 0 ..< 0x3000 do image[TABLE + i] = i < max(n, 5) ? 0x200 + u16(i) : 0x280 + u16(i % 8)
+	for i in 0 ..< 0x3000 do image[TABLE + i] = i < max(first + n, 5) ? 0x200 + u16(i) : behind + u16(i % 8)
 	jump, _ := slice.linear_search(program, IJMP)
 	r := look(t, bytes_of(image), 0, 0, u64(jump) * 2, loc = loc)
 	defer tables.result_destroy(&r)
-	good := r.refusal == refusal && len(r.targets) == n && len(r.left_out) == left_out && (left_out == 0 || r.source == .Heuristic)
-	for to, i in r.targets do if to != 0x400 + 2 * u64(i) do good = false
-	testing.expectf(t, good, "%v with %x, want %v with %d", r.refusal, r.targets, refusal, n, loc = loc)
+	good := r.refusal == refusal && len(r.targets) == n && len(r.left_out) == left_out && r.only_type == only_type && (refusal != .None || (left_out > 0 || only_type) == (r.source == .Heuristic))
+	for to, i in r.targets do if to != 0x400 + 2 * u64(first + i) do good = false
+	testing.expectf(t, good, "%v with %x, %v, only the type: %v, want %v with %d", r.refusal, r.targets, r.source, r.only_type, refusal, n, loc = loc)
 }
 
 // The two switches of an ELF that avr-gcc 7.3 made from the assembler code of `switch (x & 15)` over an int and of a switch over a
@@ -224,6 +224,57 @@ tables_avr_limits :: proc(t: ^testing.T) {
 	// r24 >> 1 in two pieces, each with a mask.
 	pieces := words(LSR_R24, copy_24, SWAP_R18, enc_ri(ANDI, 18, 4), SWAP_R18, enc_ri(ANDI, 24, 0x3F), enc_rr(OR, 24, 18))
 	expect(t, join(pieces, JUMP_8), 0, .Unlimited)
+}
+
+// Checks of a signed char and an int as gcc writes them. Whether the end is that of the type only changes the source.
+@(test)
+tables_avr_end_of_the_type :: proc(t: ^testing.T) {
+	at_least :: proc(n: u16) -> []u16 { return join(words(enc_ri(CPI, 24, n)), otherwise_return(.Not_Less)) }
+	less :: proc(n: u16) -> []u16 { return join(words(enc_ri(CPI, 24, n)), otherwise_return(.Less)) }
+	expect(t, join(at_least(1), JUMP_8), 127, first = 1, only_type = true)
+	expect(t, join(words(enc_rr(0x1400, 1, 24)), otherwise_return(.Less), JUMP_8), 127, first = 1, only_type = true) // cp r1, r24
+	expect(t, join(at_least(32), JUMP_8), 96, first = 32, only_type = true)
+	expect(t, join(at_least(0), less(10), JUMP_8), 10)
+	expect(t, join(less(10), at_least(3), JUMP_8), 7, first = 3)
+	// case 32 ... 127 is one check of x - 32, which is also the index.
+	expect(t, join(words(enc_ri(SUBI, 24, 32), enc_ri(CPI, 24, 96)), otherwise_return(.Below), JUMP_8), 96)
+	// k = x - 1; if (k > 0) t[k]. The end is that of k. In the row of x it would be 128.
+	minus_1 := words(enc_ri(SUBI, 24, 1))
+	expect(t, join(minus_1, at_least(1), JUMP_8), 127, first = 1, only_type = true)
+	expect(t, join(at_least(1), minus_1, less(10), JUMP_8), 10)
+	// signed char y = x - 1; long k = y + 3; if (k > 5) t[k]: 4 bytes are compared, and y ends k at 130. Another check does better, and if it has to be left
+	// out, there is no list.
+	as_long := words(enc_rr(MOV, 0, 24), enc_rr(ADD, 0, 0), enc_rr(SBC, 25, 25), enc_rr(SBC, 26, 26), enc_rr(SBC, 27, 27))
+	plus_3 := words(0x9603, enc_rr(ADC, 26, 1), enc_rr(ADC, 27, 1)) // adiw r24, 3
+	long :: proc(n: u16, good: Branch) -> []u16 { return join(words(enc_ri(CPI, 24, n), enc_rr(CPC, 25, 1), enc_rr(CPC, 26, 1), enc_rr(CPC, 27, 1)), otherwise_return(good)) }
+	k_below_r22 := join(words(enc_rr(0x1400, 24, 22), enc_rr(CPC, 25, 23)), otherwise_return(.Less))
+	hundred_minus := words(0x9581, enc_ri(SUBI, 24, 0x9C)) // neg r24; r24 + 100
+	for y, i in ([][]u16{minus_1, hundred_minus, words(enc_rr(ADD, 24, 22))}) {
+		k := join(y, as_long, plus_3)
+		expect(t, join(y, at_least(4), as_long, plus_3, long(30, .Less), JUMP_16), 23, first = 7) // y > 3 && k < 30
+		if i == 2 do continue // a sum is only an index if a check looks at it itself
+		expect(t, join(k, long(6, .Not_Less), JUMP_16), 125, first = 6, only_type = true)
+		expect(t, join(k, long(6, .Not_Less), long(20, .Less), JUMP_16), 14, first = 6)
+		expect(t, join(k, long(6, .Not_Less), k_below_r22, JUMP_16), 0, .Unknown_Condition)
+		expect(t, join(k, long(6, .Not_Less), k_below_r22, long(20, .Less), JUMP_16), 14, first = 6, left_out = 1)
+		expect(t, join(k, long(0, .Not_Less), JUMP_16), 0, .Unlimited) // 0 to 130 is more than half
+		// t[(unsigned char)k], a known limit: the byte goes on to 131, which is k = -125, and the check refuses that.
+		expect(t, join(k, long(6, .Not_Less), JUMP_8), 125, first = 6)
+	}
+	// 0 <= x < 5 for an int, in two checks. The address loses the highest bit, so neither says anything about the other 15 alone. gcc makes
+	// one check without a sign of them.
+	not_negative := join(words(enc_rr(0x2000, 25, 25)), otherwise_return(.Not_Less))
+	below_5 := join(compare_16(5), otherwise_return(.Less))
+	expect(t, join(not_negative, below_5, JUMP_16), 0, .Unlimited)
+	expect(t, join(compare_16(5), otherwise_return(.Below), JUMP_16), 5)
+	// With a check that has to be left out, that one is the more likely end.
+	below_r22 := join(words(enc_rr(0x1400, 24, 22)), otherwise_return(.Less))
+	expect(t, join(at_least(1), below_r22, JUMP_8), 0, .Unknown_Condition)
+	expect(t, join(at_least(1), below_r22, less(10), JUMP_8), 9, first = 1, left_out = 1)
+	expect(t, join(minus_1, at_least(1), below_r22, JUMP_8), 0, .Unknown_Condition)
+	// x < 10, k = x + r1 and 1 <= k. If r1 can be anything, only the type ends k, and that is too far: some targets are in the table. The second
+	// attempt, with r1 = 0, must not keep the first part of that.
+	expect(t, join(words(enc_rr(MOV, 18, 24), enc_rr(ADD, 24, 1)), at_least(1), words(enc_ri(CPI, 18, 10)), otherwise_return(.Less), JUMP_8), 9, first = 1, behind = TABLE)
 }
 
 // An index of 16 bits that is made from r24 and r22 first.

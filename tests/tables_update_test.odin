@@ -210,6 +210,7 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 		}
 		places := make(map[Number]bit_set[tables.Assumed_Place], context.temp_allocator)
 		left_out := make([dynamic]u64, context.temp_allocator)
+		only_type := false
 		for m in functions.owners(&s.analysis.fns, jump) {
 			fn := &s.analysis.fns.list[m.fn]
 			f, err := ssa.build(&s.code, fn)
@@ -223,6 +224,7 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 			source = min(source, r.source)
 			for x in r.assumed do places[{x.reg, x.value}] += x.places
 			append(&left_out, ..r.left_out)
+			only_type ||= r.only_type
 			testing.expect(t, !r.unknown_ways || strings.contains(fact.note, "no way back"), fact.note, loc = loc)
 		}
 		// The note names each number once, with all places where one of them needs it.
@@ -238,6 +240,7 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 		for at, i in slice.unique(left_out[:]) do fmt.sbprintf(&checks, i == 0 ? " 0x%04x" : ", 0x%04x", at)
 		if len(left_out) == 0 do testing.expectf(t, !strings.contains(fact.note, "leaves out"), "%s: %s", name, fact.note, loc = loc)
 		else do testing.expectf(t, source == .Heuristic && strings.contains(fact.note, strings.to_string(checks)), "%s: %s does not say %s", name, fact.note, strings.to_string(checks), loc = loc)
+		testing.expectf(t, strings.count(fact.note, "nothing but the type of its index") == int(only_type) && (!only_type || source == .Heuristic), "%s: %s", name, fact.note, loc = loc)
 		slice.sort(all[:])
 		list := slice.unique(all[:])
 		value := fact.value.(facts.Targets)
@@ -1005,6 +1008,62 @@ tables_session_shared_jump_with_checks_left_out :: proc(t: ^testing.T) {
 		testing.expect(t, ok && !s.tables.too_much_shared, "a list that is switched off counts for the limit")
 		s.tables.max_shared = tables.MAX_SHARED
 		testing.expect_value(t, session.remove_fact(s, facts.make_key(.Stack_Delta, facts.function(0))), facts.Error.None)
+		session.set_source_enabled(s, .Heuristic, true)
+		settle(t, s)
+		expect_same(t, all_text(t, s), known, "switched on again")
+	}
+}
+
+// The same with a list that ends where the type of its index does. Another function can leave out a check, and both are in the note.
+@(test)
+tables_session_shared_jump_with_an_end_of_the_type :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for by_type in 1 ..= 3 do for with_r22 in ([]bool{false, true}) { // f, g or both end by type
+		a := asm_make()
+		call(&a, "g")
+		call(&a, "f")
+		put(&a, RET)
+		leaves_out := with_r22 && by_type != 3
+		for name, i in ([]string{"f", "g"}) {
+			mark(&a, name)
+			table, other := fmt.tprintf("t%s", name), fmt.tprintf("c%s", name)
+			cases := make([dynamic]string, context.temp_allocator)
+			append(&cases, "end", other)
+			if by_type & (1 << uint(i)) != 0 {
+				put(&a, enc_ri(CPI, 24, 1), 0xF40C) // brge over the next one: 1 to 127
+				go(&a, "end")
+				for len(cases) < 128 do append(&cases, len(cases) % 2 == 0 ? "end" : other)
+			} else {
+				if leaves_out do check_r22(&a, "check", "end")
+				check(&a, 2, "end")
+			}
+			point(&a, table)
+			go(&a, "jump")
+			entries(&a, table, ..cases[:])
+			mark(&a, other)
+			put(&a, INC, RET)
+		}
+		mark(&a, "jump")
+		put(&a, IJMP)
+		mark(&a, "end")
+		put(&a, RET)
+		s := start(t, &a)
+		if s == nil do return
+		defer session.close(s)
+		jump := a.labels["jump"]
+		f, ok := found_fact(s, jump)
+		if !testing.expect(t, ok, "no fact") do return
+		testing.expect_value(t, f.source, facts.Source.Heuristic)
+		check := leaves_out ? fmt.tprintf(", leaves out the check at 0x%04x", a.labels["check"]) : ""
+		testing.expect_value(t, f.note, fmt.tprintf("%s%s, nothing but the type of its index may limit it", NOTE, check))
+		testing.expect_value(t, len(f.value.(facts.Targets).addrs), by_type == 3 ? 254 : 129)
+		testing.expect(t, is_closed(s, a.labels["f"]) && is_closed(s, a.labels["g"]))
+		known := all_text(t, s)
+		session.set_source_enabled(s, .Heuristic, false)
+		settle(t, s)
+		expect_reported(t, s, jump)
+		testing.expect(t, !is_closed(s, a.labels["f"]) && !is_closed(s, a.labels["g"]))
+		expect_like_fresh(t, s, hex_of(asm_words(&a)), "end of the type, switched off")
 		session.set_source_enabled(s, .Heuristic, true)
 		settle(t, s)
 		expect_same(t, all_text(t, s), known, "switched on again")

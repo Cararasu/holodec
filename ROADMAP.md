@@ -525,10 +525,11 @@ Steps 1 to 7 are done.
   condition or a mask is weaker than the table is long, the entries behind it count, too. That goes for an index that is
   computed from parts and then checked (`switch (lo * 4 + hi)`), too, which is taken as one number whatever it is made of.
   They are noticed only if one cannot be lifted or a target lies in the bytes that were read. So no list is `Proven`: the
-  source is `Calling_Convention`, and the note says that the index is taken to be limited to the length.
+  source is `Calling_Convention`, and the note says that the index is taken to be limited to the length. If no check names an
+  end, as for `x > 0` over a signed byte, the source is `Heuristic`, and the note says that, too.
 - **Checks that a jump table does without:** a check against something unknown (`if (x < y)`) cannot be tried out. If the other
   checks are a limit, the list is what these leave, with the source `Heuristic` and a note that names the check. It is too
-  long if that one was tighter: 27 % of the lists in random programs that are made for it, see `src/README.md`. The
+  long if that one was tighter: 26 % of the lists in random programs that are made for it, see `src/README.md`. The
   ranges of 5.3 can say more about y.
 - **Only "does not return" is claimed:** a function that returns gets no fact, so the analysis
   cannot overrule a wrong "does not return" from a source below `Proven`. None adds one today;
