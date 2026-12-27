@@ -692,6 +692,14 @@ tables_zeros_that_are_not_assumed :: proc(t: ^testing.T) {
 		else do testing.expectf(t, slice.equal(held.targets, []u64{0x14, 0x15}) && len(held.assumed) == 1 && held.assumed[0].reg == E, "%v", held)
 		expect_targets(t, code(do_ops(op(how, reg(C), reg(checked), k(0))), branch(0x13), ret(), without_e, ret(), ret()), {}, 0x13, {0x14, 0x15})
 	}
+	// n & e is 0 if one of them is, but which one? Both are named: if only one were, or none, nobody would know what the list rests on.
+	both: Case
+	n_and_e := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.And, tmp(4), reg(N), reg(E)), op(.Or, tmp(1), tmp(0), tmp(4)), op(.ZExt, tmp(2, 16), tmp(1)), op(.Add, tmp(3, 16), tmp(2, 16), k(0x11, 16)), jump_to(tmp(3, 16)))
+	case_init(&both, code(n_and_e, ret(), ret()), {})
+	defer case_destroy(&both)
+	named := find(t, &both, 0x10)
+	defer tables.result_destroy(&named)
+	testing.expectf(t, slice.equal(named.targets, []u64{0x11, 0x12}) && len(named.assumed) == 2 && named.assumed[0].reg == N && named.assumed[1].reg == E, "%v", named)
 	// n != 0, with something unknown that gets lost.
 	lost_j := do_ops(op(.And, tmp(0), reg(J), k(0)), op(.Or, tmp(1), tmp(0), reg(N)), op(.Ne, reg(C), tmp(1), k(0)))
 	expect_refusal(t, code(lost_j, branch(0x13), ret(), with_e, ret(), ret()), {}, 0x13, .No_Values)
@@ -2012,6 +2020,291 @@ tables_check_of_some_bits :: proc(t: ^testing.T) {
 	look(t, table, FIVE, op(.AShr, reg(J), reg(I), k(1)), op(.ULt, reg(C), reg(J), k(5)))
 }
 
+// After a sum, a mask looks at all bits of the index through the carry, but what it lets through has gaps all the same.
+@(test)
+tables_check_with_gaps :: proc(t: ^testing.T) {
+	table := make([]u8, 0x2000, context.temp_allocator)
+	for &v, i in table do v = 0x40 + u8(i % 16)
+	from :: proc(first, n, step: u64) -> []u64 {
+		list := make([]u64, n, context.temp_allocator)
+		for &v, i in list do v = 0x40 + first + step * u64(i)
+		return list
+	}
+	look :: proc(t: ^testing.T, table: []u8, jump: u64, want: []u64, program: ..[]ir.Op, loc := #caller_location) {
+		if want == nil do expect_refusal(t, code(..program), table, jump, .Unlimited, filler = 0x60, loc = loc)
+		else do expect_targets(t, code(..program), table, jump, want, filler = 0x60, loc = loc)
+	}
+	// c = (tmp(9) & mask) == n
+	masked :: proc(first: []ir.Op, mask, n: u64) -> []ir.Op {
+		return slice.concatenate([][]ir.Op{first, {op(.And, tmp(10), tmp(9), k(mask)), op(.Eq, reg(C), tmp(10), k(n))}}, context.temp_allocator)
+	}
+	plus_1 := do_ops(op(.Add, tmp(9), reg(J), k(1)))
+	// The index is j, or a sum that nothing else is known of.
+	for index in ([][]ir.Op{nop(), do_ops(op(.Add, reg(J), reg(I), reg(QL)))}) {
+		// j + 1, j - 2, -j, 5 - j, 3 * j and 2 * j + 1, with the sign and some low bits
+		for x in ([]struct {code: []ir.Op, mask, n: u64}{
+			{plus_1, 0x81, 1}, {plus_1, 0xC1, 1}, {do_ops(op(.Sub, tmp(9), reg(J), k(2))), 0x83, 0}, {do_ops(op(.Neg, tmp(9), reg(J))), 0x81, 0x81}, {do_ops(op(.Sub, tmp(9), k(5), reg(J))), 0x81, 0x81},
+			{do_ops(op(.Mul, tmp(9), reg(J), k(3))), 0x81, 1}, {do_ops(op(.Add, tmp(0), reg(J), reg(J)), op(.Add, tmp(1), reg(J), tmp(0)), op(.Add, tmp(9), tmp(1), k(1))), 0x83, 3},
+		}) {
+			look(t, table, 0x14, nil, index, masked(x.code, x.mask, x.n), branch(0x14), ret(), dispatch(J))
+		}
+		// A mask of the upper bits leaves one piece, here from 15 to 30.
+		look(t, table, 0x14, from(0, 16, 1), index, masked(plus_1, 0xF0, 0x10), branch(0x14), ret(), dispatch(J))
+		// Two pieces, from 15 to 30 and from 47 to 62
+		look(t, table, 0x14, nil, index, masked(plus_1, 0xD0, 0x10), branch(0x14), ret(), dispatch(J))
+		// What such a check refuses is not in the list, if another one is a limit. That can be the one that is asked first or last.
+		look(t, table, 0x17, from(0, 5, 2), index, masked(plus_1, 0x81, 1), branch(0x14), ret(), below(J, 10), branch(0x17), ret(), dispatch(J))
+		look(t, table, 0x17, from(0, 5, 2), index, below(J, 10), branch(0x14), ret(), masked(plus_1, 0x81, 1), branch(0x17), ret(), dispatch(J))
+		// Two of these are no limit together, though they leave less than half.
+		look(t, table, 0x17, nil, index, masked(plus_1, 0x81, 1), branch(0x14), ret(), masked(plus_1, 0xC3, 1), branch(0x17), ret(), dispatch(J))
+		// j != 0 goes around, as 255 is followed by 0. It and j < 128, both no limit alone, leave 127.
+		look(t, table, 0x17, from(0, 16, 1), index, do_ops(op(.Ne, reg(C), reg(J), k(0))), branch(0x14), ret(), below(J, 128), branch(0x17), ret(), dispatch(J))
+		look(t, table, 0x17, nil, index, do_ops(op(.Ne, reg(C), reg(J), k(9))), branch(0x14), ret(), below(J, 128), branch(0x17), ret(), dispatch(J))
+	}
+
+	// The index is j with its halves swapped: a check of that is a limit, one of j is none.
+	swapped :: proc(id: arch.Reg_Id, rest: ..ir.Op) -> []ir.Op {
+		return slice.concatenate([][]ir.Op{{op(.LShr, tmp(1), reg(J), k(4)), op(.Shl, tmp(2), reg(J), k(4)), op(.Or, tmp(3), tmp(1), tmp(2)), op(.Copy, reg(id), tmp(3))}, rest}, context.temp_allocator)
+	}
+	at_swapped := indexed(tmp(4, 16), ..swapped(K, op(.ZExt, tmp(4, 16), tmp(3))))
+	look(t, table, 0x13, from(0, 5, 1), swapped(K, op(.ULt, reg(C), tmp(3), k(5))), branch(0x13), ret(), at_swapped)
+	look(t, table, 0x13, nil, below(J, 5), branch(0x13), ret(), at_swapped)
+	// Every bit but the lowest one changes two bits of j ~ (j >> 1), so bits 0 and 1 of j would have the same place: there is no order.
+	look(t, table, 0x13, nil, below(J, 3), branch(0x13), ret(), indexed(tmp(3, 16), op(.LShr, tmp(1), reg(J), k(1)), op(.Xor, tmp(2), reg(J), tmp(1)), op(.ZExt, tmp(3, 16), tmp(2))))
+
+	// Bit 15 of w gets lost in the address. The last check does not look at it, and the other one leaves 32768 to 32779. The third one lets
+	// the even ones below 12 through if bit 15 is 0, and all below 12 if it is 1. For the address that is one piece.
+	doubled := indexed(tmp(0, 16), op(.Add, tmp(0, 16), reg(W), reg(W)))
+	from_8000 := do_ops(op(.Sub, tmp(0, 16), reg(W), k(0x8000, 16)), op(.ULt, reg(C), tmp(0, 16), k(12, 16)))
+	not_8 := do_ops(op(.Add, tmp(0, 16), reg(W), reg(W)), op(.Ne, reg(C), tmp(0, 16), k(8, 16)))
+	both_ways := do_ops(op(.And, tmp(0, 16), reg(W), k(0x7FFF, 16)), op(.ULt, tmp(1, 1), tmp(0, 16), k(12, 16)), op(.And, tmp(2, 16), reg(W), k(0x8001, 16)), op(.Ne, tmp(3, 1), tmp(2, 16), k(1, 16)), op(.And, reg(C), tmp(1, 1), tmp(3, 1)))
+	twice := make([]u8, 0x2000, context.temp_allocator)
+	for &v, i in twice do v = 0x40 + u8(i / 2 % 16)
+	look(t, twice, 0x16, {0x40, 0x41, 0x42, 0x43, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B}, from_8000, branch(0x13), ret(), not_8, branch(0x16), ret(), doubled)
+	look(t, twice, 0x16, from(0, 12, 1), nop(), nop(), nop(), both_ways, branch(0x16), ret(), doubled)
+
+	// Two tables with one index. In the second one, j < 10 leaves every third entry, and j < 2 two that are far apart. With -4 <= j < 4 and
+	// j as an unsigned number, 252 to 255 are at the end of the table.
+	two :: proc(a, b: []ir.Op) -> []ir.Op {
+		tail := []ir.Op{op(.Add, tmp(3, 16), tmp(1, 16), k(TABLE + 0x400, 16)), load(CODE, tmp(4), tmp(3, 16)), op(.Add, tmp(5, 16), tmp(2, 16), k(TABLE + 0x800, 16)), load(CODE, tmp(6), tmp(5, 16)),
+			op(.And, tmp(7), tmp(4), tmp(6)), op(.ZExt, tmp(8, 16), tmp(7)), jump_to(tmp(8, 16))}
+		return slice.concatenate([][]ir.Op{a, b, tail}, context.temp_allocator)
+	}
+	unsigned, signed :: proc(n: u16) -> []ir.Op { return do_ops(op(.ZExt, tmp(n, 16), reg(J))) }, proc(n: u16) -> []ir.Op { return do_ops(op(.SExt, tmp(n, 16), reg(J))) }
+	times :: proc(n: u64) -> []ir.Op { return do_ops(op(.Mul, tmp(0), reg(J), k(n)), op(.ZExt, tmp(2, 16), tmp(0))) }
+	around_0 := do_ops(op(.Add, tmp(0), reg(J), k(4)), op(.ULt, reg(C), tmp(0), k(8)))
+	look(t, table, 0x13, from(0, 10, 1), below(J, 10), branch(0x13), ret(), two(unsigned(1), unsigned(2)))
+	look(t, table, 0x13, {0x40, 0x41, 0x42, 0x44, 0x45, 0x48, 0x49}, below(J, 10), branch(0x13), ret(), two(unsigned(1), times(3)))
+	look(t, table, 0x13, {0x40, 0x41}, below(J, 2), branch(0x13), ret(), two(unsigned(1), times(65)))
+	// h:l is the index of the first table and l:h that of the second one: no order of the two is right for both. With one table, each is.
+	lh :: proc(n: u16, low, high: arch.Reg_Id) -> []ir.Op { return do_ops(op(.Concat, tmp(n + 10, 10), reg(low), reg(high)), op(.ZExt, tmp(n, 16), tmp(n + 10, 10))) }
+	number :: proc(low, high: arch.Reg_Id) -> []ir.Op { return do_ops(op(.Concat, tmp(0, 10), reg(low), reg(high)), op(.ULt, reg(C), tmp(0, 10), k(5, 10))) }
+	look(t, table, 0x13, nil, number(L, H), branch(0x13), ret(), two(lh(1, L, H), lh(2, H, L)))
+	look(t, table, 0x13, nil, number(H, L), branch(0x13), ret(), two(lh(1, L, H), lh(2, H, L)))
+	look(t, table, 0x13, from(0, 5, 1), number(L, H), branch(0x13), ret(), two(lh(1, L, H), lh(2, L, H)))
+	look(t, table, 0x13, from(0, 5, 1), number(H, L), branch(0x13), ret(), two(lh(1, H, L), lh(2, H, L)))
+	// The same with l computed before h for both.
+	l_up := do_ops(op(.ZExt, tmp(12, 16), reg(L)), op(.Shl, tmp(13, 16), tmp(12, 16), k(5)), op(.ZExt, tmp(14, 16), reg(H)), op(.Add, tmp(2, 16), tmp(13, 16), tmp(14, 16)))
+	look(t, table, 0x13, nil, number(L, H), branch(0x13), ret(), two(lh(1, L, H), l_up))
+	look(t, table, 0x13, nil, number(H, L), branch(0x13), ret(), two(lh(1, L, H), l_up))
+	// Bits 0 and 1 of l are the lowest ones of the index and the others the highest ones, with h between them: h:l is not the index.
+	around_h := indexed(tmp(8, 16), op(.ZExt, tmp(1, 16), reg(L)), op(.And, tmp(2, 16), tmp(1, 16), k(3, 16)), op(.And, tmp(3, 16), tmp(1, 16), k(0x1C, 16)), op(.Shl, tmp(4, 16), tmp(3, 16), k(5)), op(.ZExt, tmp(5, 16), reg(H)), op(.Shl, tmp(6, 16), tmp(5, 16), k(2)),
+		op(.Or, tmp(7, 16), tmp(2, 16), tmp(4, 16)), op(.Or, tmp(8, 16), tmp(7, 16), tmp(6, 16)))
+	look(t, table, 0x13, nil, number(L, H), branch(0x13), ret(), around_h)
+	look(t, table, 0x13, {0x40, 0x41, 0x42, 0x43, 0x4C, 0x4D, 0x4E, 0x4F}, around_0, branch(0x13), ret(), two(signed(1), signed(2)))
+	look(t, table, 0x13, nil, around_0, branch(0x13), ret(), two(signed(1), unsigned(2)))
+	look(t, table, 0x13, nil, around_0, branch(0x13), ret(), two(unsigned(1), signed(2)))
+
+	// The sum of two bytes always is below 0x200, which is little for 16 bits. The other check is the limit.
+	look(t, table, 0x17, from(0, 12, 1), sum_of_two(), below_16(12), branch(0x14), ret(), below_16(0x200), branch(0x17), ret(), indexed(reg(W)))
+
+	// 2^16 combinations with checks of 35 and 42 operations, of 64 that there can be: the last check alone is enough, and it is not
+	// computed again for the list.
+	slow :: proc(n: int, limit: u64) -> []ir.Op {
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		append(&ops, op(.Copy, tmp(0, 16), reg(W)))
+		for i in 0 ..< u16(n) do append(&ops, op(.Add, tmp(i + 1, 16), tmp(i, 16), k(0, 16)))
+		append(&ops, op(.ULt, reg(C), tmp(u16(n), 16), k(limit, 16)))
+		return ops[:]
+	}
+	look(t, table, 0x16, from(0, 12, 1), slow(33, 20000), branch(0x13), ret(), slow(40, 12), branch(0x16), ret(), indexed(reg(W)))
+	// 63 operations that do not look at bit 15: they are done for one value of it.
+	without_15 := make([dynamic]ir.Op, context.temp_allocator)
+	append(&without_15, op(.Add, tmp(0, 16), reg(W), reg(W)))
+	for i in 0 ..< u16(61) do append(&without_15, op(.Add, tmp(i + 1, 16), tmp(i, 16), k(0, 16)))
+	append(&without_15, op(.Ne, reg(C), tmp(61, 16), k(8, 16)))
+	look(t, twice, 0x16, {0x40, 0x41, 0x42, 0x43, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B}, from_8000, branch(0x13), ret(), without_15[:], branch(0x16), ret(), doubled)
+	// A check with gaps costs little: it is not computed for all values.
+	gaps := make([dynamic]ir.Op, context.temp_allocator)
+	append(&gaps, op(.Add, tmp(0, 16), reg(W), k(1, 16)))
+	for i in 0 ..< u16(70) do append(&gaps, op(.Add, tmp(i + 1, 16), tmp(i, 16), k(0, 16)))
+	append(&gaps, op(.And, tmp(71, 16), tmp(70, 16), k(0x8001, 16)), op(.Eq, reg(C), tmp(71, 16), k(1, 16)))
+	look(t, table, 0x16, from(0, 6, 2), below_16(12), branch(0x13), ret(), gaps[:], branch(0x16), ret(), indexed(reg(W)))
+	// 3 * w in 16 bits can be every address, but w is the index. Its upper byte can count less than the lower one: 257 * 256 is 256.
+	low, high := op(.ZExt, tmp(1, 16), reg(I)), op(.ZExt, tmp(2, 16), reg(J))
+	number_ji := do_ops(low, high, op(.Shl, tmp(3, 16), tmp(2, 16), k(8)), op(.Add, tmp(0, 16), tmp(1, 16), tmp(3, 16)), op(.ULt, reg(C), tmp(0, 16), k(5, 16)))
+	times_ji :: proc(n: u64) -> []ir.Op {
+		return indexed(tmp(5, 16), op(.Concat, tmp(4, 16), reg(I), reg(J)), op(.Mul, tmp(5, 16), tmp(4, 16), k(n, 16)))
+	}
+	look(t, table, 0x13, {0x40, 0x43, 0x46, 0x49, 0x4C}, below_16(5), branch(0x13), ret(), indexed(tmp(0, 16), op(.Mul, tmp(0, 16), reg(W), k(3, 16))))
+	look(t, table, 0x13, {0x40, 0x43, 0x46, 0x49, 0x4C}, number_ji, branch(0x13), ret(), times_ji(3))
+	look(t, table, 0x13, from(0, 5, 1), number_ji, branch(0x13), ret(), times_ji(257))
+	// An address of 74 operations, for the sum of two bytes: that i and j are no index shows soon, and the sum has only 2^8 values.
+	far := make([dynamic]ir.Op, context.temp_allocator)
+	append(&far, op(.ZExt, tmp(30, 16), reg(J)))
+	for i in 30 ..< u16(100) do append(&far, op(.Add, tmp(i + 1, 16), tmp(i, 16), k(0, 16)))
+	look(t, table, 0x14, from(0, 12, 1), do_ops(op(.Add, reg(J), reg(I), reg(QL))), below(J, 12), branch(0x14), ret(), indexed(tmp(100, 16), ..far[:]))
+	// The same for the two bytes of w mixed into one: w is one part, but many w have the same address.
+	hash := do_ops(op(.LShr, tmp(0, 16), reg(W), k(8)), op(.Xor, tmp(1, 16), tmp(0, 16), reg(W)), op(.Extract, reg(J), tmp(1, 16), k(0)))
+	look(t, table, 0x14, from(0, 12, 1), hash, below(J, 12), branch(0x14), ret(), indexed(tmp(100, 16), ..far[:]))
+}
+
+// Random indices of two digits, h * 32 + l or l * 32 + h, and random checks. Here the number that the programmer means is known, and only
+// checks that leave one piece of it may be a limit. What `find` thinks the order of the bits is must not let another one through.
+@(test)
+tables_random_checks_with_gaps :: proc(t: ^testing.T) {
+	SEEDS :: u64(#config(TABLES_GAPS_SEEDS, 2000))
+	FROM :: u64(#config(TABLES_GAPS_FROM, 1))
+	On :: enum {
+		Number, // number - c < n
+		Differs, // number != n
+		Mask, // ((number + c) & mask) == n
+		Turned, // the number with its digits swapped < n
+		Digits, // l + h < n, as numbers of 5 bits
+		Mix, // (l ^ h) < n
+		Low_And_Bit, // l < n and a bit of h is 0
+		Entry, // what the address is made of < n
+	}
+	Check :: struct {
+		on:         On,
+		c, n, mask: u64,
+	}
+	Program :: struct {
+		turned: bool, // l is the upper digit
+		high_first: bool, // the upper digit is the first one that is computed
+		rotated: bool, // l >> 2 | l << 3 is the digit, not l
+		factor: u64, // of the address
+		flip:   u64, // number ~ flip is the index of the table
+		narrow: bool, // the product has 10 bits, not 16
+		sums:   bool, // l and h are computed first
+		checks: []Check,
+	}
+	entry_of :: proc(p: Program, number: u64) -> u64 { return (number ~ p.flip) * p.factor & (p.narrow ? 0x3FF : 0xFFFF) }
+	passes :: proc(p: Program, c: Check, number: u64) -> bool {
+		low, high := number & 31, number >> 5
+		l, h := p.turned ? high : low, p.turned ? low : high
+		if p.rotated do l = (l << 2 | l >> 3) & 31
+		switch c.on {
+		case .Number:      return (number - c.c) & 0x3FF < c.n
+		case .Differs:     return number != c.n
+		case .Mask:        return (number + c.c) & c.mask == c.n
+		case .Turned:      return low << 5 | high < c.n
+		case .Digits:      return (l + h) & 31 < c.n
+		case .Mix:         return l ~ h < c.n
+		case .Low_And_Bit: return l < c.n && h & c.mask == 0
+		case .Entry:       return entry_of(p, number) < c.n
+		}
+		return false
+	}
+	number_ops :: proc(p: Program) -> []ir.Op {
+		l := p.rotated ? tmp(33, 5) : reg(L)
+		low, high := p.turned ? reg(H) : l, p.turned ? l : reg(H)
+		rotate := do_ops(op(.LShr, tmp(34, 5), reg(L), k(2)), op(.Shl, tmp(35, 5), reg(L), k(3)), op(.Or, tmp(33, 5), tmp(34, 5), tmp(35, 5)))
+		number := do_ops(op(.Concat, tmp(0, 10), low, high))
+		if p.high_first do number = do_ops(op(.ZExt, tmp(30, 10), high), op(.Shl, tmp(31, 10), tmp(30, 10), k(5)), op(.ZExt, tmp(32, 10), low), op(.Add, tmp(0, 10), tmp(31, 10), tmp(32, 10)))
+		return slice.concatenate([][]ir.Op{p.rotated ? rotate : {}, number, {op(.Xor, tmp(1, 10), tmp(0, 10), k(p.flip, 10)), op(.ZExt, tmp(2, 16), tmp(1, 10)), op(.Mul, tmp(3, 16), tmp(2, 16), k(p.factor, 16)),
+			op(.And, tmp(4, 16), tmp(3, 16), k(p.narrow ? 0x3FF : 0xFFFF, 16))}}, context.temp_allocator)
+	}
+	check_ops :: proc(p: Program, c: Check) -> []ir.Op {
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		append(&ops, ..number_ops(p))
+		switch c.on {
+		case .Number:      append(&ops, op(.Sub, tmp(5, 10), tmp(0, 10), k(c.c, 10)), op(.ULt, reg(C), tmp(5, 10), k(c.n, 10)))
+		case .Differs:     append(&ops, op(.Ne, reg(C), tmp(0, 10), k(c.n, 10)))
+		case .Mask:        append(&ops, op(.Add, tmp(5, 10), tmp(0, 10), k(c.c, 10)), op(.And, tmp(6, 10), tmp(5, 10), k(c.mask, 10)), op(.Eq, reg(C), tmp(6, 10), k(c.n, 10)))
+		case .Turned:
+			l := p.rotated ? tmp(33, 5) : reg(L)
+			append(&ops, op(.Concat, tmp(5, 10), p.turned ? l : reg(H), p.turned ? reg(H) : l), op(.ULt, reg(C), tmp(5, 10), k(c.n, 10)))
+		case .Digits, .Mix: append(&ops, op(c.on == .Mix ? .Xor : .Add, tmp(5, 5), reg(L), reg(H)), op(.ULt, reg(C), tmp(5, 5), k(c.n, 5)))
+		case .Low_And_Bit: append(&ops, op(.ULt, tmp(5, 1), reg(L), k(c.n, 5)), op(.And, tmp(6, 5), reg(H), k(c.mask, 5)), op(.Eq, tmp(7, 1), tmp(6, 5), k(0, 5)), op(.And, reg(C), tmp(5, 1), tmp(7, 1)))
+		case .Entry:       append(&ops, op(.ULt, reg(C), tmp(4, 16), k(c.n, 16)))
+		}
+		return ops[:]
+	}
+	lists, missed, with_gaps: int
+	table := make([]u8, 0x7000)
+	defer delete(table)
+	for seed in FROM ..< FROM + SEEDS {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		p := Program {
+			turned = rand.int_max(2) == 0, high_first = rand.int_max(2) == 0, rotated = rand.int_max(3) == 0, factor = rand.int_max(2) == 0 ? 1 : 1 + 2 * u64(rand.int_max(13)), flip = rand.int_max(3) == 0 ? u64(rand.int_max(0x400)) : 0,
+			narrow = rand.int_max(3) == 0, sums = rand.int_max(3) == 0,
+		}
+		checks: [2]Check
+		for &c in checks {
+			c = {on = rand.int_max(2) == 0 ? .Number : rand.choice_enum(On), c = u64(rand.int_max(rand.int_max(2) == 0 ? 8 : 0x400)), n = 1 + u64(rand.int_max(rand.int_max(3) == 0 ? 0x3FF : 40))}
+			#partial switch c.on {
+			case .Number: if rand.int_max(2) == 0 do c.c = 0
+			case .Mask:
+				c.mask = 0x200 | 1 << u64(rand.int_max(9)) | 1 << u64(rand.int_max(9))
+				if rand.int_max(4) == 0 do c.mask = 0x3FF &~ (u64(1) << u64(1 + rand.int_max(8)) - 1)
+				c.n = u64(rand.int_max(0x400)) & c.mask
+			case .Digits, .Mix: c.n = 1 + c.n % 31
+			case .Low_And_Bit:
+				c.n = 1 + c.n % 31
+				c.mask = 1 << u64(rand.int_max(5))
+			}
+		}
+		p.checks = checks[:1 + rand.int_max(2)]
+
+		some: [0x400]bool // what the checks without gaps leave
+		slice.fill(some[:], true)
+		has_gaps := false
+		for c in p.checks {
+			changes := 0
+			for number in u64(0) ..< 0x400 do if passes(p, c, number) != passes(p, c, (number + 1) & 0x3FF) do changes += 1
+			if changes > 2 do has_gaps = true
+			else do for &yes, number in some do yes &= passes(p, c, u64(number))
+		}
+		for &b in table do b = 0x40 + u8(rand.int_max(16))
+		expected: [16]bool
+		reached := false
+		numbers: for number in u64(0) ..< 0x400 {
+			for c in p.checks do if !passes(p, c, number) do continue numbers
+			expected[table[entry_of(p, number)] - 0x40] = true
+			reached = true
+		}
+		if !reached do continue
+		want := make([dynamic]u64, context.temp_allocator)
+		for yes, i in expected do if yes do append(&want, 0x40 + u64(i))
+
+		// u and v only have a bit that matters, so that l and h can still be anything and all is tried in 2^12 steps.
+		sums := do_ops(op(.And, tmp(0, 5), reg(U), k(1, 5)), op(.Add, reg(L), reg(L), tmp(0, 5)), op(.And, tmp(1, 5), reg(V), k(1, 5)), op(.Add, reg(H), reg(H), tmp(1, 5)))
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		append(&program, p.sums ? sums : nop())
+		for c in p.checks do append(&program, check_ops(p, c), branch(START + u64(len(program)) + 3), ret())
+		append(&program, indexed(tmp(4, 16), ..number_ops(p)))
+		c: Case
+		case_init(&c, program[:], table, filler = 0x60)
+		defer case_destroy(&c)
+		r := find_once(t, &c, START + u64(len(program)) - 1)
+		defer tables.result_destroy(&r)
+		n := slice.count(some[:], true)
+		if r.refusal != .None {
+			if n < 100 do missed += 1
+			if has_gaps do with_gaps += 1
+			continue
+		}
+		lists += 1
+		testing.expectf(t, 2 * n < 0x400, "seed %d: %x, but the checks without gaps leave %d: %v", seed, r.targets, n, p)
+		testing.expectf(t, slice.equal(r.targets, want[:]), "seed %d: %x, but goes to %x: %v", seed, r.targets, want, p)
+	}
+	log.infof("%d lists, %d missed, %d refused with gaps", lists, missed, with_gaps)
+	testing.expect(t, lists > 700 && with_gaps > 300)
+}
+
 // An address that is computed in 10 bits and used in 16, as avr-gcc does it for a switch over a char: what is below 0 is at the
 // upper end of the 10 bits, and so in another row of addresses.
 @(test)
@@ -2186,6 +2479,36 @@ tables_cuts :: proc(t: ^testing.T) {
 		defer tables.result_destroy(&r)
 		testing.expectf(t, slice.equal(r.targets, []u64{0x40}) && len(r.assumed) == (with_n ? 1 : 0), "%v", r)
 	}
+}
+
+// The sign of a byte is computed after the byte, and only the upper half of w = (int)byte + n needs it. Whoever computes what one half needs, and then the rest
+// for the other half, gets a w with the sign of the byte before.
+@(test)
+tables_values_in_order :: proc(t: ^testing.T) {
+	table := make([]u8, 0x4000, context.temp_allocator)
+	for &v, i in table do v = 0x60 + u8(i % 16)
+	FULL := []u64{0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F}
+	// tmp(4) = the byte in `id` with its sign, plus n
+	extended :: proc(id: arch.Reg_Id, n: u64, rest: ..ir.Op) -> []ir.Op {
+		return slice.concatenate([][]ir.Op{{op(.AShr, tmp(2), reg(id), k(7)), op(.Concat, tmp(3, 16), reg(id), tmp(2)), op(.Add, tmp(4, 16), tmp(3, 16), k(n, 16))}, rest}, context.temp_allocator)
+	}
+	halves := []ir.Op{op(.Extract, reg(K), tmp(4, 16), k(0)), op(.Extract, reg(J), tmp(4, 16), k(8))}
+	at_jk := indexed(tmp(5, 16), op(.Concat, tmp(5, 16), reg(K), reg(J)))
+
+	// Which numbers there are: j:k is between -127 and 128, and j:k < 128 without a sign leaves just the half that is not negative.
+	below_n :: proc(n: u64) -> []ir.Op { return do_ops(op(.Concat, tmp(5, 16), reg(K), reg(J)), op(.ULt, reg(C), tmp(5, 16), k(n, 16))) }
+	sum := do_ops(op(.Add, reg(E), reg(I), reg(QL)))
+	split := extended(E, 1, halves[0], halves[1])
+	expect_refusal(t, code(sum, split, below_n(128), branch(0x15), ret(), at_jk), table, 0x15, .Unlimited, filler = 0x80)
+	expect_targets(t, code(sum, split, below_n(100), branch(0x15), ret(), at_jk), table, 0x15, FULL, filler = 0x80)
+
+	// The addresses of two tables: the first one only needs the lower byte of i + 1. The second index goes from 128 to -127 in the middle of what is left.
+	around_128 := do_ops(op(.Sub, tmp(0), reg(I), k(120)), op(.ULt, reg(C), tmp(0), k(9)))
+	around_114 := do_ops(op(.Sub, tmp(0), reg(I), k(110)), op(.ULt, reg(C), tmp(0), k(9)))
+	both := extended(I, 1, op(.Extract, tmp(5), tmp(4, 16), k(0)), op(.ZExt, tmp(6, 16), tmp(5)), op(.Add, tmp(7, 16), tmp(6, 16), k(TABLE, 16)), load(CODE, tmp(8), tmp(7, 16)),
+		op(.Add, tmp(9, 16), tmp(4, 16), k(TABLE + 0x1000, 16)), load(CODE, tmp(10), tmp(9, 16)), op(.And, tmp(11), tmp(8), tmp(10)), op(.ZExt, tmp(12, 16), tmp(11)), jump_to(tmp(12, 16)))
+	expect_refusal(t, code(around_128, branch(0x13), ret(), both), table, 0x13, .Unlimited, filler = 0x80)
+	expect_targets(t, code(around_114, branch(0x13), ret(), both), table, 0x13, {0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x6F}, filler = 0x80)
 }
 
 // How the index h:l of 10 bits is made from u and v.

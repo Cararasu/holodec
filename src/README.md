@@ -701,8 +701,10 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   highest bit that arrives there, until then the bits have only been moved, and what the masks clear does not come
   back from another way and would not be lost anyway. A mask after a sum, a `com` or a sign extension is part of the
   calculation. Or it is **conditions**: the unknowns are one index, so that without conditions all addresses are
-  different and equally far apart, and those conditions that look at the whole index leave a range less than half as
-  long. Exactly half is what a check of the sign leaves, however it is written. One that looks at a part of the index
+  different and equally far apart, and those conditions that look at the whole index and leave no gaps leave a range less
+  than half as long. Exactly half is what a check of the sign leaves, however it is written. **No gaps** means that the
+  values of the index that the condition lets through, without the help of any other one, follow each other. After the
+  highest value comes 0, so `x != 3` leaves no gaps, but `x % 2 == 1` does. One that looks at a part of the index
   (of `j` in `table[j][i]`), at some of its bits or at what a table holds (`f = table[i]; if (f != 0) goto *f;`) takes
   targets away, but says nothing about the length. Everything else is refused, also a mask for one unknown with a check
   of another. The comment on `Sink` has the reasons.
@@ -738,10 +740,18 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   A check of a sum before a jump through a table of the programmer, `uint16_t k = a + b; if (k >= 9) return; goto *table[k];`
   with two bytes, is `Unlimited` as well: gcc knows that k is small and compares with a sign (`brge`), and of 16 bits, which
   k could have for all that the code says, such a check alone leaves half.
-  A check counts by the bits that its calculation looks at: a sum or a comparison looks at all, a mask or a shift only at
+  Which bits a check looks at is worked out from its calculation: a sum or a comparison looks at all, a mask or a shift only at
   those that it keeps. So `(x & 0x8001) == 1` over a signed byte (odd and not negative) says nothing about the length, and
-  neither does `(x & 0xFE) < 10`, though that would be a limit. A check with a division, a remainder or a shift by an
+  neither does `(x & 0xFE) < 10`, though that would be a limit. After a sum, a mask looks at all bits through the carry:
+  `((x + 1) & 0x8001) == 1` does not count because it leaves gaps. A check with a division, a remainder or a shift by an
   unknown number never counts, as nobody works out which bits these look at.
+* **The index is not the address.** With entries of 3 bytes and `int x`, `t[x]` can be every address of 16 bits, and those that
+  `x < 9` leaves lie apart, but the values of x do not. What the index is made of can have its bits in another order, like the two
+  bytes of an int or `y = (x & 3) * 8 + (x >> 2)`. The order shows in the address: what a bit adds to it ends with one zero more
+  than what the bit below adds, also if the entries have 3 or 257 bytes. So `y < 5` limits `table[y]`, and `x < 5` does not: it
+  leaves 0, 8, 16, 24 and 1. If two bits would have the same place, as in `table[x ^ (x >> 1)]`, no check of x is a limit.
+* **Checks with gaps** do not count even if they are a limit, like one of `lo ^ hi`, of `x ^ 3` or of `swap(x)` in front of
+  `table[x]`. They only take values away from a list that another check limits.
 * **A list can be too long** if the only thing that limits the table is weaker than the table, and nothing in the file tells.
   Then `find` cannot know:
   * **A check or mask that is weaker than the table,** with a programmer who knows more: `if (x > 0) goto *table[x]` over a signed
