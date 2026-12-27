@@ -42,6 +42,8 @@ build/holodec.exe workingdir/fibrec.elf -functions
 build/holodec.exe workingdir/fibrec.hex -ssa
 ```
 
+`build.bat` on Windows and `./build.sh` on Linux build this program and the website below.
+
 ## Website
 
 `holodec-web` is a second program that shows the results in the browser: the functions with a search, the
@@ -52,6 +54,8 @@ calls it, what it calls, and the facts with their source.
 odin build holodec-web -out:build/holodec-web.exe -vet -strict-style
 build/holodec-web.exe fw.hex                     # or a project: fw.hex.holodec
 ```
+
+`web fw.hex` on Windows (`.\web fw.hex` in PowerShell) and `./web.sh fw.hex` on Linux do both in one go.
 
 It prints the address to open, usually http://127.0.0.1:8017/, and runs until Ctrl-C. If port 8017 is taken
 it picks a free one; `-port=N` picks one yourself. The options about the device, the entries and the facts
