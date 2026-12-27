@@ -509,8 +509,8 @@ Steps 1 to 7 are done.
   each caller.
 - **Jump tables that are not found:** a switch over one byte with more than 127 cases, one whose range the compiler knew
   without a check (`x % 5`), one that is also behind a check against another variable (`if (x < y)`), one over a
-  `char` or `int8_t` on devices with more than 128 KiB, one over a `uint32_t`, and two switches in one function that share the
-  jump of `__tablejump2__`. The jump stays unknown, which is reported. `src/README.md`, "Jump tables", has all limits.
+  `uint32_t`, and two switches in one function that share the jump of `__tablejump2__`. The jump stays
+  unknown, which is reported. `src/README.md`, "Jump tables", has all limits.
 - **Time for deeply nested jump tables:** every switch that is only reached through a case of another one takes a run of
   the whole analysis more, up to 63 deep. Beyond that the program gets no jump table at all. The time is also quadratic in
   the switches of one function. And every change of a fact finds all tables anew.

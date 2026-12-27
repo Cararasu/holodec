@@ -247,10 +247,11 @@ Part :: struct {
 //   together again. So at every place the bits must end lower than without these Ands, and at least one bit that the sink
 //   would depend on without them must get lost.
 // - By conditions, all its unknowns together: they are one index, i.e. without conditions all values are different and
-//   equally far apart. Every condition that counts here depends on all bits that the sink depends on, and on no others
-//   but higher ones of the same unknowns. Under these conditions, the range from the lowest to the highest value is less
-//   than half as long as without them: exactly half is what a check of the sign leaves. A condition on one part of the
-//   index says nothing about the other part, and one on what a table holds nothing about its length.
+//   equally far apart, at least in their lower bits, see `is_short`. Every condition that counts here depends on all bits
+//   that the sink depends on, and on no others but higher ones of the same unknowns. Under these conditions, the range
+//   from the lowest to the highest value is less than half as long as without them: exactly half is what a check of the
+//   sign leaves. A condition on one part of the index says nothing about the other part, and one on what a table holds
+//   nothing about its length.
 //
 // The higher bits are for avr-gcc's switch over an int with a table that is read by lpm: the index is doubled in 16 bits,
 // so its highest bit gets lost, but the check looks at it. `x < 0x8003` does not limit such a table.
@@ -985,40 +986,60 @@ all_hold :: proc(x: ^Search, conditions: []Condition, lists: [][]ssa.Value_Id) -
 // Whether all `values` are different and equally far apart, and those that pass are in a range of less than half of them.
 // 0 comes after `last`, and if the values go all around, the range can begin at any of them. `at` has the place of each value in
 // the row of all of them.
+//
+// An address can be computed in fewer bits than the space has. avr-gcc makes a char an int with its sign, and adds a table in 16 bits,
+// or that int without a sign in 24. Then the values below the table are 0x10000 too high, and there are two rows. So they
+// only have to be equally far apart in some number of lower bits, the largest one for which they are. Those that
+// pass must be in one piece in all bits: a table does not go on somewhere else.
 @(private = "file")
 is_short :: proc(values: []u64, passes: []bool, last: u64) -> (at: []u32, short: bool) {
+	at = make([]u32, len(values))
+	row := make([]u32, len(values)) // 1 + the index of the value at each place
+	for lower := last; lower >= u64(len(values) - 1) && lower != 0; lower >>= 1 {
+		step, even := in_a_row(values, lower, at, row)
+		if !even do continue
+		// The longest gap between two that pass is what the range leaves out. It can be in the middle if the first value comes
+		// again after the last one. If not, that range is no single piece.
+		first, begin, end := -1, 0, 0
+		longest := 0
+		for i, place in row do if passes[i - 1] {
+			if first < 0 do first, begin = place, place
+			else if place - end - 1 > longest do longest, begin = place - end - 1, place
+			end = place
+		}
+		if first < 0 do return at, true // nothing passes
+		if outside := first + len(row) - 1 - end; outside >= longest do longest, begin = outside, first
+		if 2 * longest <= len(row) do return at, false
+		start := values[row[begin] - 1]
+		for v, i in values do if passes[i] {
+			place := (int(at[i]) - begin) %% len(row)
+			if (v - start) & last != u64(place) * step do return at, false
+		}
+		return at, true
+	}
+	return at, false
+}
+
+// Whether the values are different and equally far apart in the bits of `lower`, and what their places are.
+@(private = "file")
+in_a_row :: proc(values: []u64, lower: u64, at, row: []u32) -> (step: u64, even: bool) {
 	// The table can go over the end of the space, so its lowest value is looked for around the first one.
-	unused := uint(bits.count_leading_zeros(last))
+	unused := uint(bits.count_leading_zeros(lower))
 	below, above := i64(0), i64(0)
 	for v in values {
 		d := i64((v - values[0]) << unused) >> unused
 		below, above = min(below, d), max(above, d)
 	}
 	lowest, length, gaps := values[0] + u64(below), u64(above - below), u64(len(values) - 1)
-	step := length / gaps
+	step = length / gaps
 	if step == 0 || step * gaps != length do return
-	Place :: enum u8 { Empty, Failed, Passed }
-	places := make([]Place, len(values))
-	at = make([]u32, len(values))
+	slice.zero(row)
 	for v, i in values {
-		place := ((v - lowest) & last) / step
-		if place * step != (v - lowest) & last || places[place] != .Empty do return
-		places[place] = passes[i] ? .Passed : .Failed
-		at[i] = u32(place)
+		place := ((v - lowest) & lower) / step
+		if place * step != (v - lowest) & lower || row[place] != 0 do return
+		row[place], at[i] = u32(i + 1), u32(place)
 	}
-	// The longest row that does not pass is what the range leaves out.
-	begin, row, longest := -1, 0, 0
-	for p, i in places {
-		row += 1
-		if p != .Passed do continue
-		if begin < 0 do begin = i
-		else do longest = max(longest, row - 1)
-		row = 0
-	}
-	if begin < 0 do return at, true // nothing passes
-	outside := begin + row
-	if (length + step) & last == 0 do outside = max(outside, longest)
-	return at, 2 * outside > len(values)
+	return step, true
 }
 
 // --- cuts ---------------------------------------------------------------------------------------

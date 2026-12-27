@@ -706,6 +706,11 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   (of `j` in `table[j][i]`) or at what a table holds (`f = table[i]; if (f != 0) goto *f;`) takes targets away, but
   says nothing about the length. Everything else is refused, also a mask for one unknown with a check of another. The
   comment on `Sink` has the reasons.
+* **The address may be computed in fewer bits** than the space has. For a `switch` over a `char` or `int8_t`, gcc extends the
+  index to 16 bits with its sign, and on devices with more than 128 KiB adds that to an address of 24 bits. So
+  without a check the addresses are two groups 0x10000 words apart, and on the others, too, if the table is so low that
+  the address goes below 0. That is why they only have to be equally far apart in some number of lower bits. Those that pass
+  the conditions must follow each other in all bits, so they are in one of the groups.
 * **An index that is computed first and then checked** (`switch (lo * 4 + hi)`) is measured from there on: if every way from the
   unknowns to the address and to the condition leads through the same few values (a **cut**, on AVR the two bytes of the
   sum), the rule for conditions is asked again as if the program had loaded these from data memory. What they are made of does not
@@ -724,9 +729,7 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   cases are refused there, too. For `x >> 4`, `swap; andi 15` is a mask, but a shift is none. A
   switch that pushes the address of the case and returns to it (`push; push; ret`, avr-gcc -O0 on devices without
   `jmp`) counts as a return and is not looked at. `& 0xFF` on a wider value counts as a mask, although it can be only
-  a cast. A `switch` over a `char` or `int8_t` is refused on devices with more than 128 KiB: gcc extends the index to
-  16 bits with its sign, but adds it to an address of 24 bits, so without a check the addresses are two groups 0x10000
-  words apart. On the others that happens if the table is so low that the address goes below 0. One over a `uint32_t`
+  a cast. A `switch` over a `uint32_t`
   is an `Unknown_Condition`, as only the check looks at the upper bytes. So is, as `Unlimited`, one over a `uint32_t` that was
   computed from less: a cut can have 16 bits that matter, and so can the unknowns and tables that it is made from.
   Two switches in one function that share a jump (`__tablejump2__`) stay unknown, as the index there is a phi, of which
@@ -738,7 +741,8 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
 * **A list can be too long** if the only thing that limits the table is weaker than the table, and nothing in the file tells.
   Then `find` cannot know:
   * **A check or mask that is weaker than the table,** with a programmer who knows more: `if (x > 0) goto *table[x]` over a signed
-    byte gives 127 entries, `table[x & 15]` always 16.
+    byte gives 127 entries, `table[x & 15]` always 16. A check of the sign and another one count together, so
+    `x >= 0 && x >= 10` is like `x > 9`.
   * **A stricter check that is not one edge on every way,** like `if (x < 5 || x == 7) goto *table[x & 15]`: the ways of `||` meet
     before the jump. So do those of a check whose result is kept: `ok = y ? x < 5 : x < 9; ...; if (ok) goto *table[x & 15]`.
   * **A stricter check of a copy** that is not seen as one: it went through data memory or a call (`if (is_valid(x))`), the same

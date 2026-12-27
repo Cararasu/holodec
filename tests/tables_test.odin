@@ -1041,6 +1041,8 @@ tables_uneven_indices :: proc(t: ^testing.T) {
 	// 2 * i + (bit 0 ^ bit 1)
 	uneven := indexed(tmp(5, 16), wide, half, op(.Xor, tmp(2, 16), tmp(0, 16), tmp(1, 16)), op(.And, tmp(3, 16), tmp(2, 16), k(1, 16)), op(.Shl, tmp(4, 16), tmp(0, 16), k(1)), op(.Add, tmp(5, 16), tmp(4, 16), tmp(3, 16)))
 	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), uneven, nop(), nop(), ret()), SAME, 0x13, .Unlimited)
+	// The one that is left cannot be too far from another, but the others are.
+	expect_refusal(t, code(below(I, 1), branch(0x13), ret(), uneven, nop(), nop(), ret()), SAME, 0x13, .Unlimited)
 	// i | bit 1 of i, which gives 3 for 2 and for 3
 	twice := indexed(tmp(4, 16), wide, half, op(.And, tmp(3, 16), tmp(1, 16), k(1, 16)), op(.Or, tmp(4, 16), tmp(0, 16), tmp(3, 16)))
 	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), twice, nop(), nop(), ret()), SAME, 0x13, .Unlimited)
@@ -1955,6 +1957,108 @@ tables_check_of_a_computed_index :: proc(t: ^testing.T) {
 	accepted(t, 9, FULL, 0x1A, sum_of_two(), at_least_3, branch(0x14), ret(), below_16(12), branch(0x17), ret(), to_minus_3, branch(0x1A), ret(), at_w)
 }
 
+// An address that is computed in 10 bits and used in 16, as avr-gcc does it for a switch over a char: what is below 0 is at the
+// upper end of the 10 bits, and so in another row of addresses.
+@(test)
+tables_address_of_fewer_bits :: proc(t: ^testing.T) {
+	// goto *image[(u with its sign + from) & 1023]
+	to :: proc(from: u64, ops: ..ir.Op) -> []ir.Op {
+		tail := []ir.Op{op(.Add, tmp(1, 10), tmp(0, 10), k(from, 10)), op(.ZExt, tmp(2, 16), tmp(1, 10)), load(CODE, tmp(3), tmp(2, 16)), op(.ZExt, tmp(4, 16), tmp(3)), jump_to(tmp(4, 16))}
+		return slice.concatenate([][]ir.Op{ops, tail}, context.temp_allocator)
+	}
+	extended := op(.SExt, tmp(0, 10), reg(U))
+	below_u :: proc(n: u64, minus := u64(0)) -> []ir.Op { return do_ops(op(.Sub, tmp(0, 5), reg(U), k(minus & 31, 5)), op(.ULt, reg(C), tmp(0, 5), k(n, 5))) }
+	look :: proc(t: ^testing.T, check, jump: []ir.Op, first, n: int, loc := #caller_location) {
+		image := make([]u8, 0x1000, context.temp_allocator)
+		slice.fill(image, 0x40)
+		for i in 0 ..< n do image[first + i] = 0x20 + u8(i)
+		c: Case
+		case_init(&c, code(check, branch(0x13), ret(), jump), image, base = 0, filler = 0x40)
+		defer case_destroy(&c)
+		r := find(t, &c, 0x13, loc = loc)
+		defer tables.result_destroy(&r)
+		good := n == 0 ? r.refusal == .Unlimited : r.refusal == .None && len(r.targets) == n
+		for a, i in r.targets do if a != 0x20 + u64(i) do good = false
+		testing.expectf(t, good, "%v, want %d", r, n, loc = loc)
+	}
+	// Some of -16 to 15 are below address 0.
+	for from in ([]u64{0, 5, 15}) {
+		look(t, below_u(10), to(from, extended), int(from), 10)
+		look(t, below_u(15), to(from, extended), int(from), 15)
+		look(t, below_u(16), to(from, extended), 0, 0) // only not negative
+	}
+	// From -3 to 3, all above 0, and in two pieces.
+	look(t, below_u(7, minus = 29), to(8, extended), 5, 7)
+	look(t, below_u(7, minus = 29), to(3, extended), 0, 7)
+	look(t, below_u(7, minus = 29), to(2, extended), 0, 0)
+	look(t, below_u(7, minus = 29), to(0, extended), 0, 0)
+	look(t, below_u(3, minus = 29), to(0, extended), 0x3FD, 3) // all of it at the upper end
+	// Without a sign there is one row, and the same check leaves both ends of it. That is one range only if the row goes around.
+	unsigned := op(.ZExt, tmp(0, 10), reg(U))
+	look(t, below_u(7), to(0x100, unsigned), 0x100, 7)
+	look(t, below_u(7, minus = 29), to(0x100, unsigned), 0, 0)
+	look(t, below_u(7, minus = 29), to(0x3F0, unsigned), 0, 0)
+	// u + 64 for odd ones: the lower bits are in a row, but a check gives every other one from another place.
+	odd := []ir.Op{op(.ZExt, tmp(5, 10), reg(U)), op(.And, tmp(6, 10), tmp(5, 10), k(1, 10)), op(.Shl, tmp(7, 10), tmp(6, 10), k(6)), op(.Or, tmp(0, 10), tmp(5, 10), tmp(7, 10))}
+	look(t, below_u(5), to(0x100, ..odd), 0, 0)
+	look(t, below_u(1), to(0x100, ..odd), 0x100, 1)
+	// Rows of 8 with gaps are no address of fewer bits, though the check leaves a part of one.
+	rows := []ir.Op{op(.ZExt, tmp(5, 10), reg(U)), op(.And, tmp(6, 10), tmp(5, 10), k(7, 10)), op(.And, tmp(7, 10), tmp(5, 10), k(24, 10)), op(.Shl, tmp(8, 10), tmp(7, 10), k(3)), op(.Or, tmp(0, 10), tmp(6, 10), tmp(8, 10))}
+	look(t, below_u(5), to(0x100, ..rows), 0, 0)
+}
+
+// The same at random: with or without a sign, a step of 1 to 3, any place in the 10 bits, and any range that passes. There must
+// be a list, the right one, exactly if less than half passes and is in one piece in the 16 bits.
+@(test)
+tables_random_addresses_of_fewer_bits :: proc(t: ^testing.T) {
+	SEEDS :: u64(#config(TABLES_BITS_SEEDS, 1000))
+	FROM :: u64(#config(TABLES_BITS_FROM, 1))
+	lists, two_pieces, too_many := 0, 0, 0
+	for seed in FROM ..< FROM + SEEDS {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		signed, inverted := rand.int_max(3) > 0, rand.int_max(2) == 0
+		step, lowest, n := u64(1 + rand.int_max(3)), u64(rand.int_max(32)), u64(1 + rand.int_max(18))
+		from := rand.int_max(2) == 0 ? u64(rand.int_max(1024)) : u64(rand.int_max(120) - 60) & 1023 // often close to 0
+		image := make([]u8, 0x1000, context.temp_allocator)
+		for &b in image do b = 0x40 + u8(rand.int_max(16))
+		start, one_piece, in_code := u64(0), true, false
+		listed: [0x100]bool
+		for i in 0 ..< n {
+			u := (lowest + i) & 31
+			if signed && u >= 16 do u -= 32
+			address := (u * step + from) & 1023
+			if i == 0 do start = address
+			else if address != start + i * step do one_piece = false
+			if address >= START && address < 0x28 do in_code = true // the code, or one of the targets
+			image[address] = 0x20 + u8(rand.int_max(8))
+			listed[image[address]] = true
+		}
+		want := make([dynamic]u64, context.temp_allocator)
+		for yes, to in listed do if yes do append(&want, u64(to))
+
+		// The range that passes, or the one that does not
+		first, length := inverted ? (lowest + n) & 31 : lowest, inverted ? 32 - n : n
+		check := do_ops(op(.Sub, tmp(0, 5), reg(U), k(first, 5)), op(.ULt, tmp(1, 1), tmp(0, 5), k(length, 5)), op(.Xor, reg(C), tmp(1, 1), k(inverted ? 1 : 0, 1)))
+		jump := do_ops(op(signed ? .SExt : .ZExt, tmp(0, 10), reg(U)), op(.Mul, tmp(1, 10), tmp(0, 10), k(step, 10)), op(.Add, tmp(2, 10), tmp(1, 10), k(from, 10)), op(.ZExt, tmp(3, 16), tmp(2, 10)), load(CODE, tmp(4), tmp(3, 16)), op(.ZExt, tmp(5, 16), tmp(4)), jump_to(tmp(5, 16)))
+		c: Case
+		case_init(&c, code(check, branch(0x13), ret(), jump), image, base = 0, filler = 0x60)
+		defer case_destroy(&c)
+		r := find_once(t, &c, 0x13)
+		defer tables.result_destroy(&r)
+		good := r.refusal == .Unlimited
+		if one_piece && n < 16 {
+			lists += 1
+			good = r.refusal == .None && slice.equal(r.targets, want[:]) || r.refusal == .Reads_Code && in_code
+		} else if n < 16 do two_pieces += 1
+		else do too_many += 1
+		testing.expectf(t, good, "seed %d: signed %v, %d * u + %d, u from %d, %d of them: %v, goes to %x", seed, signed, step, from, lowest, n, r, want)
+	}
+	log.infof("%d lists, %d in two pieces, %d too many", lists, two_pieces, too_many)
+	testing.expect(t, lists > 300 && two_pieces > 150 && too_many > 100)
+}
+
 // What the measuring of a cut needs, and what it must not mix up.
 @(test)
 tables_cuts :: proc(t: ^testing.T) {
@@ -2134,7 +2238,7 @@ index_passes :: proc(c: Index_Check, x: u64) -> bool {
 // one of each part that it is made of. A check of anything else only takes entries out. A check knows the index if what
 // it looks at is never the same for two of them: the low half does if the upper one always is 0. l ^ h can be the same for two, but
 // it is made of the whole index and of nothing else, so it can take the upper end of a range away. So is the upper half of u - c
-// and of 2 * u, if nothing else than u is unknown.
+// and of 2 * u, if nothing else than u is unknown, and that of u with its sign: x >= 0 and x >= 10 together are like x > 9.
 @(private = "file")
 index_limit :: proc(p: ^Index_Program) -> (whole, parts: bool) {
 	// The length of the shortest range that has all of these, which can go over the end.
@@ -2173,7 +2277,7 @@ index_limit :: proc(p: ^Index_Program) -> (whole, parts: bool) {
 			if by_index[index] != 0 && by_index[index] != int(x) + 1 do only_index = false
 			index_at[x], by_index[index] = int(after) + 1, int(x) + 1
 		}
-		made_of_all := c.on == .Low_Xor_High || (c.on == .High && c.late && (p.change == .Minus || p.change == .Doubled) && !uses_v)
+		made_of_all := c.on == .Low_Xor_High || (c.on == .High && p.form == .Signed && !uses_v) || (c.on == .High && c.late && (p.change == .Minus || p.change == .Doubled) && !uses_v)
 		counts[i] = knows || (only_index && made_of_all)
 	}
 	for u in u64(0) ..< 32 do for v in u64(0) ..< 32 {
