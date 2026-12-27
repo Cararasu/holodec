@@ -703,9 +703,9 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   calculation. Or it is **conditions**: the unknowns are one index, so that without conditions all addresses are
   different and equally far apart, and those conditions that look at the whole index leave a range less than half as
   long. Exactly half is what a check of the sign leaves, however it is written. One that looks at a part of the index
-  (of `j` in `table[j][i]`) or at what a table holds (`f = table[i]; if (f != 0) goto *f;`) takes targets away, but
-  says nothing about the length. Everything else is refused, also a mask for one unknown with a check of another. The
-  comment on `Sink` has the reasons.
+  (of `j` in `table[j][i]`), at some of its bits or at what a table holds (`f = table[i]; if (f != 0) goto *f;`) takes
+  targets away, but says nothing about the length. Everything else is refused, also a mask for one unknown with a check
+  of another. The comment on `Sink` has the reasons.
 * **The address may be computed in fewer bits** than the space has. For a `switch` over a `char` or `int8_t`, gcc extends the
   index to 16 bits with its sign, and on devices with more than 128 KiB adds that to an address of 24 bits. So
   without a check the addresses are two groups 0x10000 words apart, and on the others, too, if the table is so low that
@@ -738,6 +738,10 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   A check of a sum before a jump through a table of the programmer, `uint16_t k = a + b; if (k >= 9) return; goto *table[k];`
   with two bytes, is `Unlimited` as well: gcc knows that k is small and compares with a sign (`brge`), and of 16 bits, which
   k could have for all that the code says, such a check alone leaves half.
+  A check counts by the bits that its calculation looks at: a sum or a comparison looks at all, a mask or a shift only at
+  those that it keeps. So `(x & 0x8001) == 1` over a signed byte (odd and not negative) says nothing about the length, and
+  neither does `(x & 0xFE) < 10`, though that would be a limit. A check with a division, a remainder or a shift by an
+  unknown number never counts, as nobody works out which bits these look at.
 * **A list can be too long** if the only thing that limits the table is weaker than the table, and nothing in the file tells.
   Then `find` cannot know:
   * **A check or mask that is weaker than the table,** with a programmer who knows more: `if (x > 0) goto *table[x]` over a signed

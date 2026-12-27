@@ -317,6 +317,14 @@ tables_copies_of_the_sign :: proc(t: ^testing.T) {
 	r := find_once(t, &c, 0x10, any_size = true)
 	defer tables.result_destroy(&r)
 	testing.expectf(t, slice.equal(r.targets, []u64{0x11, 0x12, 0x21, 0x22}), "%v", r)
+	// Bit 7, and whether i + i overflows, which also needs bit 6.
+	both := []ir.Op{op(.Add, tmp(0), reg(I), reg(I)), op(.Overflow, tmp(1, 1), tmp(0)), op(.Extract, tmp(2, 1), reg(I), k(7)), op(.Concat, tmp(5, 2), tmp(1, 1), tmp(2, 1)), op(.ZExt, tmp(3, 16), tmp(5, 2))}
+	o: Case
+	case_init(&o, code(slice.concatenate([][]ir.Op{both, to}, context.temp_allocator)), {}, filler = 4)
+	defer case_destroy(&o)
+	four := find_once(t, &o, 0x10, any_size = true)
+	defer tables.result_destroy(&four)
+	testing.expectf(t, slice.equal(four.targets, []u64{0x11, 0x12, 0x13, 0x14}), "%v", four)
 }
 
 @(test)
@@ -1572,7 +1580,7 @@ tables_limits_of_the_work :: proc(t: ^testing.T) {
 		ops := make([dynamic]ir.Op, context.temp_allocator)
 		append(&ops, op(.And, reg(W), reg(W), k(0x7FFF, 16)))
 		for _ in 0 ..< more do append(&ops, op(.Add, reg(W), reg(W), k(0, 16)))
-		append(&ops, op(.LShr, tmp(7, 16), reg(W), k(8)), op(.And, tmp(8, 16), reg(W), k(0xFF, 16)), op(.Xor, tmp(1, 16), tmp(7, 16), tmp(8, 16)), op(.And, tmp(2), reg(N), k(1)), op(.ZExt, tmp(3, 16), tmp(2)), op(.Mul, tmp(4, 16), tmp(3, 16), k(0x8000, 16)))
+		append(&ops, op(.LShr, tmp(7, 16), reg(W), k(8)), op(.And, tmp(8, 16), reg(W), k(0xFF, 16)), op(.Xor, tmp(1, 16), tmp(7, 16), tmp(8, 16)), op(.And, tmp(2), reg(N), k(1)), op(.ZExt, tmp(3, 16), tmp(2)), op(.Mul, tmp(4, 16), tmp(3, 16), k(0x8001, 16)))
 		append(&ops, op(.Add, tmp(5, 16), tmp(1, 16), tmp(4, 16)), op(.Add, tmp(6, 16), tmp(5, 16), k(0x11, 16)), jump_to(tmp(6, 16)))
 		c: Case
 		case_init(&c, code(ops[:]), {}, filler = 0x100)
@@ -1955,6 +1963,53 @@ tables_check_of_a_computed_index :: proc(t: ^testing.T) {
 	to_minus_3 := do_ops(op(.Sub, tmp(0, 16), reg(W), k(3, 16)), op(.Copy, reg(W), tmp(0, 16)), op(.Ne, reg(C), tmp(0, 16), k(100, 16)))
 	at_least_3 := do_ops(op(.ULe, reg(C), k(3, 16), reg(W)))
 	accepted(t, 9, FULL, 0x1A, sum_of_two(), at_least_3, branch(0x14), ret(), below_16(12), branch(0x17), ret(), to_minus_3, branch(0x1A), ret(), at_w)
+}
+
+// A check of the sign and of a few low bits, like c % 2 == 1, leaves less than half of i, but says nothing about its end. It must not
+// count as one of the whole index, whatever it is computed with.
+@(test)
+tables_check_of_some_bits :: proc(t: ^testing.T) {
+	MASK_AT :: 0x1F00
+	table := make([]u8, 0x2000, context.temp_allocator)
+	for &v, i in table do v = 0x40 + u8(i % 8)
+	table[MASK_AT] = 0x81
+	look :: proc(t: ^testing.T, table: []u8, want: []u64, ops: ..ir.Op, loc := #caller_location) {
+		program := code(do_ops(..ops), branch(0x13), ret(), dispatch(J))
+		if want == nil do expect_refusal(t, program, table, 0x13, .Unlimited, filler = 0x60, loc = loc)
+		else do expect_targets(t, program, table, 0x13, want, filler = 0x60, loc = loc)
+	}
+	copy_i := op(.Copy, reg(J), reg(I))
+	// The bits `mask` of tmp(9) are `n`.
+	are :: proc(mask, n: u64) -> (ir.Op, ir.Op) { return op(.And, tmp(10), tmp(9), k(mask)), op(.Eq, reg(C), tmp(10), k(n)) }
+	and_81, is_1 := are(0x81, 1)
+	and_1, is_low_1 := are(1, 1)
+
+	// lsl; sbc makes a byte of the sign. With each mask for that byte and the lower bits of i.
+	for m in ([][3]u64{{0x80, 1, 1}, {0x80, 7, 3}, {0x80, 3, 0}, {0xFF, 0x81, 1}, {0x40, 1, 1}, {1, 0x0F, 5}}) {
+		look(t, table, nil, copy_i, op(.Add, tmp(0), reg(I), reg(I)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), tmp(0), tmp(0), tmp(1, 1)), op(.And, tmp(3), tmp(2), k(m[0])), op(.And, tmp(4), reg(I), k(m[1])),
+			op(.Concat, tmp(5, 16), tmp(4), tmp(3)), op(.Eq, reg(C), tmp(5, 16), k(m[2], 16)))
+	}
+	// i + i overflows if bit 7 is not bit 6: this leaves the odd ones from -63 to 63.
+	look(t, table, nil, op(.Add, reg(J), reg(I), k(64)), op(.Add, tmp(0), reg(I), reg(I)), op(.Overflow, tmp(1, 1), tmp(0)), op(.ZExt, tmp(2), tmp(1, 1)), op(.Shl, tmp(3), tmp(2), k(1)), op(.And, tmp(4), reg(I), k(1)), op(.Or, tmp(9), tmp(3), tmp(4)), op(.Eq, reg(C), tmp(9), k(1)))
+	// (i | 0x7E) == 0x7F, also with a mask that is no constant, but always the same
+	look(t, table, nil, copy_i, op(.Or, tmp(0), reg(I), k(0x7E)), op(.Eq, reg(C), tmp(0), k(0x7F)))
+	always := op(.Xor, tmp(0), reg(K), reg(K))
+	look(t, table, nil, copy_i, always, op(.Or, tmp(1), tmp(0), k(0x7E)), op(.Or, tmp(2), reg(I), tmp(1)), op(.Eq, reg(C), tmp(2), k(0x7F)))
+	look(t, table, nil, copy_i, always, op(.Or, tmp(1), tmp(0), k(0x81)), op(.And, tmp(2), reg(I), tmp(1)), op(.Eq, reg(C), tmp(2), k(1)))
+	// or one that is loaded
+	look(t, table, nil, copy_i, load(CODE, tmp(0), k(TABLE + MASK_AT, 16)), op(.And, tmp(1), reg(I), tmp(0)), op(.Eq, reg(C), tmp(1), k(1)))
+	// The sign by an arithmetic shift, and bit 0 by a product that loses the others.
+	look(t, table, nil, copy_i, op(.AShr, tmp(0), reg(I), k(7)), op(.And, tmp(1), tmp(0), k(0x80)), op(.And, tmp(2), reg(I), k(1)), op(.Or, tmp(9), tmp(1), tmp(2)), and_81, is_1)
+	look(t, table, nil, copy_i, op(.Mul, tmp(0), reg(I), k(0x80)), op(.LShr, tmp(1), tmp(0), k(7)), op(.And, tmp(2), reg(I), k(0x80)), op(.Or, tmp(9), tmp(1), tmp(2)), and_81, is_1)
+	// A remainder is a mask, and i >> (i & 0) is i.
+	look(t, table, nil, copy_i, op(.SRem, tmp(9), reg(I), k(2)), and_81, is_1)
+	look(t, table, nil, copy_i, op(.And, tmp(0), reg(I), k(0)), op(.LShr, tmp(9), reg(I), tmp(0)), and_81, is_1)
+	look(t, table, nil, copy_i, op(.Copy, tmp(9), reg(I)), and_1, is_low_1)
+
+	// These look at all of it: i | 0 with a 0 that is no constant, and i >> 1, which is the index then.
+	FIVE := []u64{0x40, 0x41, 0x42, 0x43, 0x44}
+	look(t, table, FIVE, copy_i, always, op(.Or, tmp(1), reg(I), tmp(0)), op(.ULt, reg(C), tmp(1), k(5)))
+	look(t, table, FIVE, op(.AShr, reg(J), reg(I), k(1)), op(.ULt, reg(C), reg(J), k(5)))
 }
 
 // An address that is computed in 10 bits and used in 16, as avr-gcc does it for a switch over a char: what is below 0 is at the

@@ -44,6 +44,7 @@ Branch :: enum u16 {
 	Less      = 0xF004, // brlt
 	Not_Less  = 0xF404, // brge
 	Not_Equal = 0xF401, // brne
+	Equal     = 0xF001, // breq
 }
 
 // The answer about the jump at the byte address `jump` in the function at `entry`.
@@ -245,6 +246,11 @@ tables_avr_index_of_two_parts :: proc(t: ^testing.T) {
 	signed := words(enc_rr(MOV, 25, 24), enc_rr(ADD, 25, 25), enc_rr(SBC, 25, 25))
 	expect(t, join(signed, below_12, otherwise_return(.Below), JUMP_16), 12)
 	expect(t, join(signed, compare_16(128), otherwise_return(.Below), JUMP_16), 0, .Unlimited)
+	// (x & mask) == n for that index looks at the sign and a few low bits, not at the whole index: movw r18, r24; andi; andi; cpi; cpc
+	for m in ([][2]u16{{0x8001, 1}, {0x8007, 3}, {0x8003, 0}, {0xFF81, 1}, {0x4001, 1}, {0x800F, 5}}) {
+		some := words(0x019C, enc_ri(ANDI, 18, m[0] & 0xFF), enc_ri(ANDI, 19, m[0] >> 8), enc_ri(CPI, 18, m[1]), enc_rr(CPC, 19, 1))
+		expect(t, join(signed, some, otherwise_return(.Equal), JUMP_16), 0, .Unlimited)
+	}
 }
 
 // r1 after a call and after a mul, as avr-gcc uses it.
@@ -321,6 +327,7 @@ passes :: proc(s: Step, x: u16, all: u16) -> bool {
 	case .Less:      return v ~ sign < s.n ~ sign
 	case .Not_Less:  return v ~ sign >= s.n ~ sign
 	case .Not_Equal: return v != s.n
+	case .Equal:     return v == s.n
 	}
 	return true
 }

@@ -286,6 +286,7 @@ Condition :: struct {
 	slot:     int, // the edge
 	used:     bool,
 	loads:    bool, // it depends on what is loaded from an address that varies
+	vague:    bool, // nobody knows exactly which bits it looks at, see `asks_too_much`
 	cone:     []ssa.Value_Id,
 	matter:   []u64, // per unknown of the target, the bits that it depends on
 	parts:    []Part, // the same, without those that it does not depend on
@@ -478,7 +479,8 @@ kind_of :: proc(x: ^Search, id: ssa.Value_Id) -> Value_Kind {
 }
 
 // The arguments that a value depends on, and the index of the first of them. x - x - c is 0 - c whatever x is, and
-// a carry or overflow of it follows from that result alone (ir.carries: with x == y nothing else is left).
+// a carry or overflow of it follows from that result alone (ir.carries: with x == y nothing else is left). One of x + x + c
+// follows from x alone, so that is what it depends on, and not the sum.
 @(private = "file")
 inputs :: proc(x: ^Search, id: ssa.Value_Id) -> (list: []ssa.Value_Id, first: int) {
 	if kind_of(x, id) != .Computed do return
@@ -486,6 +488,8 @@ inputs :: proc(x: ^Search, id: ssa.Value_Id) -> (list: []ssa.Value_Id, first: in
 	#partial switch x.f.values[id].code {
 	case .Load: first = 1 // the memory
 	case .Sub, .Xor: if list[0] == list[1] do first = 2
+	case .Carry, .Overflow:
+		if _, ok := doubled(x.f, list[0]); ok do return ssa.args(x.f, list[0])[:1], 0
 	}
 	return list[first:], first
 }
@@ -631,6 +635,11 @@ collect :: proc(x: ^Search, root: ssa.Value_Id, only_new := false) -> (cone: []s
 			if x.walked > MAX_WALK do return nil, false
 			#partial switch x.f.values[top.id].kind {
 			case .Entry, .Phi, .Result: settle(x, top.id)
+			case .Op:
+				// `asked` wants to know a mask or a factor that always is the same number, like r18 after clr r18.
+				#partial switch x.f.values[top.id].code {
+				case .And, .Or, .Mul, .Shl, .LShr, .AShr: for arg in ssa.args(x.f, top.id) do if x.f.values[arg].kind == .Op do settle(x, arg)
+				}
 			}
 		}
 		id := top.id
@@ -660,14 +669,9 @@ demand :: proc(x: ^Search, root: ssa.Value_Id, cone: []ssa.Value_Id, direct := f
 	#reverse for id in cone {
 		v := &f.values[id]
 		if direct && v.code == .Load && x.varies[id] do continue
-		if v.kind == .Op && (v.code == .Carry || v.code == .Overflow) && x.matter[id] != 0 {
-			// It asks for bits of the sum, which here do not have all that it needs, see `asked`.
-			sum := ssa.args(f, id)[0]
-			if term, ok := doubled(f, sum); ok do x.matter[term] |= ir.mask(v.code == .Carry ? u8(v.imm) : f.values[sum].bits)
-		}
 		list, first := inputs(x, id)
 		is_copy := id in copies
-		for arg, i in list do x.matter[arg] |= (is_copy ? x.matter[id] : asked(f, id, first + i, x.matter[id])) & ir.mask(f.values[arg].bits)
+		for arg, i in list do x.matter[arg] |= (is_copy ? x.matter[id] : asked(x, id, first + i, x.matter[id])) & ir.mask(f.values[arg].bits)
 	}
 }
 
@@ -681,24 +685,27 @@ doubled :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> (term: ssa.Value_Id, ok: 
 
 // The bits of argument `i` that the bits `d` of the operation `id` depend on, or more; the caller cuts them to the
 // width of the argument. Bits outside of it can be anything then, without changing those in `d`.
+//
+// For `is_about_all`, more would be wrong. So these are only bits that the operation looks at, but for those in `asks_too_much`.
+// A sum or a comparison looks at all bits up to the highest one, also if a constant has zeros there, as in x < 8.
 @(private = "file")
-asked :: proc(f: ^ssa.Function, id: ssa.Value_Id, i: int, d: u64) -> u64 {
-	constant :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> (u64, bool) {
-		v := &f.values[id]
-		return v.imm, v.kind == .Const
-	}
+asked :: proc(x: ^Search, id: ssa.Value_Id, i: int, d: u64) -> u64 {
 	up_to_highest :: proc(d: u64) -> u64 { return ir.mask(64 - u8(bits.count_leading_zeros(d))) }
 
 	ALL :: ~u64(0)
 	if d == 0 do return 0
+	f := x.f
 	v := &f.values[id]
 	list := ssa.args(f, id)
 	width := f.values[list[0]].bits
 	#partial switch v.code {
-	case .Copy, .Not, .Or, .Xor, .ZExt:
+	case .Copy, .Not, .Xor, .ZExt:
 		return d
+	case .Or:
+		c, known := other_number(x, list, i)
+		return known ? d &~ c : d
 	case .And:
-		c, known := constant(f, list[1 - i])
+		c, known := other_number(x, list, i)
 		return known ? d & c : d
 	case .SExt:
 		return d &~ ir.mask(width) == 0 ? d : d | u64(1) << uint(width - 1)
@@ -706,20 +713,68 @@ asked :: proc(f: ^ssa.Function, id: ssa.Value_Id, i: int, d: u64) -> u64 {
 		return d << uint(v.imm)
 	case .Concat:
 		return i == 0 ? d : d >> uint(width)
-	case .Add, .Sub, .Mul, .Neg:
+	case .Mul: // by 2^n, or a multiple of it, the highest n bits get lost
+		c, known := other_number(x, list, i)
+		if !known do return up_to_highest(d)
+		if c == 0 do return 0
+		return (c & (c - 1) == 0 ? d : up_to_highest(d)) >> uint(bits.count_trailing_zeros(c))
+	case .Add, .Sub, .Neg:
 		// x + x + c is a shift, and c is its lowest bit. On AVR that makes an index a word address: the bit that gets lost
 		// at the top must not count, or two indices would give one address.
 		if _, shift := doubled(f, id); shift do return i == 2 ? d & 1 : d >> 1
 		return up_to_highest(d) // a carry only goes up
-	case .Carry:
-		return ir.mask(u8(v.imm)) // of the sum, from which it goes on to what that was made from
-	case .Shl, .LShr:
-		n, known := constant(f, list[1])
-		if i == 1 || !known do return ALL
-		if n >= u64(width) do return 0
-		return v.code == .Shl ? d >> uint(n) : d << uint(n)
+	case .Carry, .Overflow:
+		n := v.code == .Carry ? u8(v.imm) : width
+		// The carry of x + x is the bit of x that gets lost, and it overflows if that is not the one below. If this asked for all of
+		// x, a check of the sign and bit 0 would be one of the whole index, as a sign is copied with such a carry.
+		if _, ok := doubled(f, list[0]); ok do return ir.mask(n) &~ ir.mask(n - (v.code == .Carry ? 1 : 2))
+		return ir.mask(n) // of the sum, from which it goes on to what that was made from
+	case .Shl, .LShr, .AShr:
+		if i == 1 do return ALL
+		n, known := other_number(x, list, i)
+		if !known do return ALL
+		sign := u64(1) << uint(width - 1)
+		if n >= u64(width) do return v.code == .AShr ? sign : 0
+		if v.code == .Shl do return d >> uint(n)
+		copies := v.code == .AShr && d &~ (ir.mask(width) >> uint(n)) != 0
+		return d << uint(n) | (copies ? sign : 0)
 	}
 	return ALL
+}
+
+// The number that a value always is, if it is a constant or `settle` has found one.
+@(private = "file")
+number_of :: proc(x: ^Search, id: ssa.Value_Id) -> (n: u64, known: bool) {
+	return value_of(x, id), x.f.values[id].kind == .Const || x.state[id] == .Known
+}
+
+// The number that the argument beside `i` always is. If both are known by `settle`, neither counts here: with two zeros, each
+// would say that the other one does not matter, and what they were assumed from would not be named.
+@(private = "file")
+other_number :: proc(x: ^Search, list: []ssa.Value_Id, i: int) -> (n: u64, known: bool) {
+	n, known = number_of(x, list[1 - i])
+	if x.state[list[i]] == .Known && x.f.values[list[1 - i]].kind != .Const do known = false
+	return
+}
+
+// Whether `asked` can say more for this operation than it looks at: a division by a power of 2 is a mask or a shift, and if nobody
+// knows by how much something is shifted, it need not be all. Nor if a mask or a factor depends on no unknown but is no number that
+// `asked` knows, like one that is loaded from a constant address. x.open must be known.
+@(private = "file")
+asks_too_much :: proc(x: ^Search, id: ssa.Value_Id) -> bool {
+	is_number :: proc(x: ^Search, id: ssa.Value_Id) -> bool {
+		_, known := number_of(x, id)
+		return known
+	}
+	if !x.open[id] || kind_of(x, id) != .Computed do return false
+	list := ssa.args(x.f, id)
+	#partial switch x.f.values[id].code {
+	case .UDiv, .URem, .SDiv, .SRem: return true
+	case .Shl, .LShr, .AShr:         return !is_number(x, list[1])
+	case .Mul, .And, .Or:
+		for arg in list do if !x.open[arg] && !is_number(x, arg) do return true
+	}
+	return false
 }
 
 // --- the length of a table ----------------------------------------------------------------------
@@ -884,7 +939,7 @@ measure :: proc(x: ^Search, sinks: []Sink, conditions: []Condition) -> Refusal {
 		}
 		if !first.only_cut {
 			counting := make([dynamic]Condition)
-			for c in conditions do if !c.loads && is_about_all(c.parts, first.parts) do append(&counting, c)
+			for c in conditions do if !c.loads && !c.vague && is_about_all(c.parts, first.parts) do append(&counting, c)
 			_, limited := is_limited(x, group[:], counting[:]) or_return
 			if limited do continue
 		}
@@ -1133,7 +1188,9 @@ look_from :: proc(x: ^Search, sinks: []Sink, limited: []bool, conditions: []Cond
 		c := c
 		ok: bool
 		c.cone, c.parts, ok = look(x, c.value)
-		if ok && is_about_all(c.parts, same[0].parts) do append(&about, c)
+		c.vague = false
+		for id in c.cone do if asks_too_much(x, id) do c.vague = true
+		if ok && !c.vague && is_about_all(c.parts, same[0].parts) do append(&about, c)
 	}
 	return same[:], about[:]
 }
@@ -1286,6 +1343,8 @@ find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusa
 			}
 		case .Known:
 			c.needs |= x.needs[id]
+		case .Computed:
+			if asks_too_much(x, id) do c.vague = true
 		}
 		// It holds always or never, whatever the target's unknowns are. That it holds is nothing that the list rests on, so an
 		// assumption that only such a condition needs is not named: without it, the condition would be about something else.
