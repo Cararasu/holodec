@@ -98,9 +98,10 @@ JUMP_16 := []u16{0x01FC, 0x0FEE, 0x1FFF, 0x50E0, 0x48F0, 0x9005, 0x91F4, 0x2DE0,
 @(private = "file")
 JUMP_8 := []u16{0x2FE8, 0x27FF, 0x0FEE, 0x1FFF, 0x50E0, 0x48F0, 0x9005, 0x91F4, 0x2DE0, IJMP} // mov r30, r24; eor r31, r31; ...
 
-// A table with 0x200 + i in the first `n` entries, and what looks like others behind it. `n` = 0: a refusal.
+// A table with 0x200 + i in the first `n` entries, and what looks like others behind it. `n` = 0: a refusal. `left_out`: so many checks are left
+// out.
 @(private = "file")
-expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.None, loc := #caller_location) {
+expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.None, left_out := 0, loc := #caller_location) {
 	image := make([]u16, 0x8000, context.temp_allocator)
 	slice.fill(image, RET)
 	copy(image, program)
@@ -108,7 +109,7 @@ expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.
 	jump, _ := slice.linear_search(program, IJMP)
 	r := look(t, bytes_of(image), 0, 0, u64(jump) * 2, loc = loc)
 	defer tables.result_destroy(&r)
-	good := r.refusal == refusal && len(r.targets) == n
+	good := r.refusal == refusal && len(r.targets) == n && len(r.left_out) == left_out && (left_out == 0 || r.source == .Heuristic)
 	for to, i in r.targets do if to != 0x400 + 2 * u64(i) do good = false
 	testing.expectf(t, good, "%v with %x, want %v with %d", r.refusal, r.targets, refusal, n, loc = loc)
 }
@@ -169,7 +170,14 @@ tables_avr_conditions_that_must_be_used :: proc(t: ^testing.T) {
 	expect(t, join(words(enc_rr(0x2000, 1, 1)), otherwise_return(.Not_Equal), plus_r1, JUMP_8), 0, .No_Values)
 	expect(t, join(words(enc_rr(0x2000, 1, 1), 0xF001 | 1 << 3, RET), plus_r1, JUMP_8), 8)
 	// r24 < r22 is about r24, too, but nobody knows r22. r22 < 5 is about something else.
-	expect(t, join(words(enc_ri(ANDI, 24, 7), enc_rr(0x1400, 24, 22)), otherwise_return(.Below), JUMP_8), 0, .Unknown_Condition)
+	below_r22 := join(words(enc_rr(0x1400, 24, 22)), otherwise_return(.Below))
+	expect(t, join(words(enc_ri(ANDI, 24, 7)), below_r22, JUMP_8), 8, left_out = 1)
+	expect(t, join(below_r22, JUMP_8), 0, .Unknown_Condition)
+	// cpc r25, r1 needs a 0, and is no check of something else then. In both orders, and with a mask that would be enough without it.
+	expect(t, join(below_r22, below_5, otherwise_return(.Below), JUMP_16), 5, left_out = 1)
+	expect(t, join(below_5, otherwise_return(.Below), below_r22, JUMP_16), 5, left_out = 1)
+	expect(t, join(and_7, below_r22, below_5, otherwise_return(.Below), JUMP_16), 5, left_out = 1)
+	expect(t, join(and_7, below_5, otherwise_return(.Below), below_r22, JUMP_16), 5, left_out = 1)
 	expect(t, join(words(enc_ri(ANDI, 24, 7), enc_ri(CPI, 22, 5)), otherwise_return(.Below), JUMP_8), 8)
 }
 
@@ -430,7 +438,7 @@ count_different :: proc(x: []u16, drop: uint, seen: []bool) -> (n: int) {
 @(test)
 tables_avr_random :: proc(t: ^testing.T) {
 	SEEDS :: u64(#config(TABLES_AVR_SEEDS, 250))
-	lists, lists_16, lists_r1, lists_loaded, without, mixed: int
+	lists, lists_16, lists_r1, lists_loaded, without, mixed, weaker: int
 	refusals: [tables.Refusal]int
 	x_all, seen, passed := make([]u16, 0x10000), make([]bool, 0x10000), make([]bool, 0x10000)
 	image := make([]u16, 0x8000)
@@ -535,11 +543,17 @@ tables_avr_random :: proc(t: ^testing.T) {
 		if wide do lists_16 += 1
 		if r1 do lists_r1 += 1
 		if loaded do lists_loaded += 1
+		// x against r22, or a check of all of x if the jump only has a part of it. What the others leave is not known here.
+		if len(r.left_out) > 0 {
+			weaker += 1
+			for to in want do testing.expectf(t, slice.contains(r.targets, to), "seed %d: %x, but goes to %x, %v", seed, r.targets, want, steps)
+			continue
+		}
 		testing.expectf(t, limited, "seed %d: %x without a limit, signed %v, last mask %x, %v", seed, r.targets, signed, last_mask, steps)
 		testing.expectf(t, slice.equal(r.targets, want[:]), "seed %d: %x, but goes to %x, wide %v, signed %v, last mask %x, %v", seed, r.targets, want, wide, signed, last_mask, steps)
 	}
-	log.infof("%d lists, %d with 16 bits, %d with r1, %d with a check of the entry; %d of %d without a limit, %d with an unknown bound; %v",
-		lists, lists_16, lists_r1, lists_loaded, without, SEEDS, mixed, refusals)
+	log.infof("%d lists, %d with 16 bits, %d with r1, %d with a check of the entry; %d of %d without a limit, %d with an unknown bound, %d without a check; %v",
+		lists, lists_16, lists_r1, lists_loaded, without, SEEDS, mixed, weaker, refusals)
 	testing.expect(t, lists > 30 && lists_16 > 12 && lists_r1 > 3 && lists_loaded > 4 && without > 50 && mixed > 8)
 }
 

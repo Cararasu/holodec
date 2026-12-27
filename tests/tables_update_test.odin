@@ -82,6 +82,14 @@ check :: proc(a: ^Asm, n: u16, other: string) {
 	put(a, enc_ri(CPI, 24, n), 0xF008) // brcs over the next one
 	go(a, other)
 }
+// Goes to `other` if r24 >= r22. Nobody knows what r22 is. The branch is at the label `name`.
+@(private = "file")
+check_r22 :: proc(a: ^Asm, name, other: string) {
+	put(a, enc_rr(0x1400, 24, 22))
+	mark(a, name)
+	put(a, 0xF008)
+	go(a, other)
+}
 // Puts the word address `table` + r24 into Z. With `zero` its high byte starts from r1, which only then has to be 0.
 @(private = "file")
 point :: proc(a: ^Asm, table: string, zero := false) {
@@ -201,6 +209,7 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 			value: u64,
 		}
 		places := make(map[Number]bit_set[tables.Assumed_Place], context.temp_allocator)
+		left_out := make([dynamic]u64, context.temp_allocator)
 		for m in functions.owners(&s.analysis.fns, jump) {
 			fn := &s.analysis.fns.list[m.fn]
 			f, err := ssa.build(&s.code, fn)
@@ -213,6 +222,7 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 			append(&all, ..r.targets)
 			source = min(source, r.source)
 			for x in r.assumed do places[{x.reg, x.value}] += x.places
+			append(&left_out, ..r.left_out)
 			testing.expect(t, !r.unknown_ways || strings.contains(fact.note, "no way back"), fact.note, loc = loc)
 		}
 		// The note names each number once, with all places where one of them needs it.
@@ -222,6 +232,12 @@ expect_facts_agree :: proc(t: ^testing.T, s: ^session.Session, name := "", loc :
 			text := fmt.tprintf(", %s = %d%s,", s.fe.arch.registers[number.reg].name, number.value, where_)
 			testing.expectf(t, strings.contains(fmt.tprintf("%s,", fact.note), text), "%s: %s does not say %s", name, fact.note, text, loc = loc)
 		}
+		// So does it each check that one of them does without.
+		slice.sort(left_out[:])
+		checks := strings.builder_make(context.temp_allocator)
+		for at, i in slice.unique(left_out[:]) do fmt.sbprintf(&checks, i == 0 ? " 0x%04x" : ", 0x%04x", at)
+		if len(left_out) == 0 do testing.expectf(t, !strings.contains(fact.note, "leaves out"), "%s: %s", name, fact.note, loc = loc)
+		else do testing.expectf(t, source == .Heuristic && strings.contains(fact.note, strings.to_string(checks)), "%s: %s does not say %s", name, fact.note, strings.to_string(checks), loc = loc)
 		slice.sort(all[:])
 		list := slice.unique(all[:])
 		value := fact.value.(facts.Targets)
@@ -236,11 +252,11 @@ NOTE :: "jump table, assumes its index is limited to its length"
 
 // The fact of `table`, and its targets are the first `n` entries.
 @(private = "file")
-expect_table :: proc(t: ^testing.T, s: ^session.Session, a: ^Asm, table: string, n: int, note := NOTE, loc := #caller_location) {
+expect_table :: proc(t: ^testing.T, s: ^session.Session, a: ^Asm, table: string, n: int, note := NOTE, source := facts.Source.Calling_Convention, loc := #caller_location) {
 	f, ok := found_fact(s, a.labels[fmt.tprintf("%s.j", table)])
 	if !testing.expectf(t, ok, "no fact for %s", table, loc = loc) do return
 	expect_entries(t, f, a, {{table, n}}, loc)
-	testing.expect_value(t, f.source, facts.Source.Calling_Convention, loc = loc)
+	testing.expect_value(t, f.source, source, loc = loc)
 	testing.expect_value(t, f.note, note, loc = loc)
 }
 
@@ -890,6 +906,208 @@ tables_session_source_that_takes_turns :: proc(t: ^testing.T) {
 	}
 }
 
+// if (x < y) in front of a switch over x. Without heuristics there is no list, but it is there to be seen.
+@(test)
+tables_session_check_left_out :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	a := asm_make()
+	check_r22(&a, "check", "end")
+	switch_on(&a, "t", "end", "a", "b", "a")
+	mark(&a, "a")
+	put(&a, INC)
+	go(&a, "end")
+	mark(&a, "b")
+	fetch(&a)
+	switch_on(&a, "u", "end", "end", "a")
+	mark(&a, "end")
+	put(&a, RET)
+	s := start(t, &a)
+	if s == nil do return
+	defer session.close(s)
+	binary := hex_of(asm_words(&a))
+	jump := a.labels["t.j"]
+	note := fmt.tprintf("%s, leaves out the check at 0x%04x", NOTE, a.labels["check"])
+	expect_table(t, s, &a, "t", 3, note, .Heuristic)
+	expect_table(t, s, &a, "u", 2)
+	testing.expect(t, is_closed(s, 0))
+	known := all_text(t, s)
+	expect_like_fresh(t, s, binary, "left out")
+	for by_key in ([]bool{true, false}) {
+		if by_key do testing.expect_value(t, session.set_fact_enabled(s, targets_key(jump), .Heuristic, false), facts.Error.None)
+		else do session.set_source_enabled(s, .Heuristic, false)
+		settle(t, s)
+		expect_table(t, s, &a, "t", 3, note, .Heuristic)
+		expect_reported(t, s, jump)
+		testing.expect(t, !has_code(s, 0, a.labels["b"]) && !is_closed(s, 0), "the cases are still there")
+		expect_like_fresh(t, s, binary, "switched off")
+		if by_key do testing.expect_value(t, session.set_fact_enabled(s, targets_key(jump), .Heuristic, true), facts.Error.None)
+		else do session.set_source_enabled(s, .Heuristic, true)
+		settle(t, s)
+		expect_same(t, all_text(t, s), known, "switched on again")
+	}
+	// Whoever takes the convention away keeps this one.
+	session.set_source_enabled(s, .Calling_Convention, false)
+	settle(t, s)
+	expect_table(t, s, &a, "t", 3, fmt.tprintf("%s, no way back from unknown code", note), .Heuristic) // that of the other switch
+	testing.expect(t, has_code(s, 0, a.labels["b"]) && !is_closed(s, 0))
+}
+
+// Functions that share a jump. The fact is as weak as the weakest list, and names the checks of all.
+@(test)
+tables_session_shared_jump_with_checks_left_out :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for weaker in 1 ..= 3 { // f, g or both
+		a := asm_make()
+		call(&a, "g")
+		call(&a, "f")
+		put(&a, RET)
+		for name, i in ([]string{"f", "g"}) {
+			mark(&a, name)
+			if weaker & (1 << uint(i)) != 0 do check_r22(&a, fmt.tprintf("check %s", name), "end")
+			check(&a, 2, "end")
+			table := fmt.tprintf("t%s", name)
+			point(&a, table, zero = i == 1)
+			go(&a, "jump")
+			entries(&a, table, "end", fmt.tprintf("c%s", name))
+			mark(&a, fmt.tprintf("c%s", name))
+			put(&a, INC, RET)
+		}
+		mark(&a, "jump")
+		put(&a, IJMP)
+		mark(&a, "end")
+		put(&a, RET)
+		s := start(t, &a)
+		if s == nil do return
+		defer session.close(s)
+		jump := a.labels["jump"]
+		notes := []string{
+			fmt.tprintf("the check at 0x%04x", a.labels["check f"]), fmt.tprintf("the check at 0x%04x", a.labels["check g"]),
+			fmt.tprintf("the checks at 0x%04x, 0x%04x", a.labels["check f"], a.labels["check g"]),
+		}
+		f, ok := found_fact(s, jump)
+		if !testing.expect(t, ok, "no fact") do return
+		expect_entries(t, f, &a, {{"tf", 2}, {"tg", 2}})
+		testing.expect_value(t, f.source, facts.Source.Heuristic)
+		testing.expect_value(t, f.note, fmt.tprintf("%s, r1 = 0, leaves out %s", NOTE, notes[weaker - 1]))
+		testing.expect(t, is_closed(s, a.labels["f"]) && is_closed(s, a.labels["g"]))
+		known := all_text(t, s)
+		// Without heuristics neither has a case, also the one with only a check that is known: the jump has one fact.
+		session.set_source_enabled(s, .Heuristic, false)
+		settle(t, s)
+		expect_reported(t, s, jump)
+		testing.expect(t, !is_closed(s, a.labels["f"]) && !is_closed(s, a.labels["g"]))
+		expect_like_fresh(t, s, hex_of(asm_words(&a)), "shared, switched off")
+		// Such a list adds no code, so it does not count for the limit. It goes only if others are too much.
+		s.tables.max_shared = 0
+		testing.expect_value(t, session.set_fact(s, facts.make_key(.Stack_Delta, facts.function(0)), facts.Stack_Delta_Info{}, "test"), facts.Error.None)
+		settle(t, s)
+		_, ok = found_fact(s, jump)
+		testing.expect(t, ok && !s.tables.too_much_shared, "a list that is switched off counts for the limit")
+		s.tables.max_shared = tables.MAX_SHARED
+		testing.expect_value(t, session.remove_fact(s, facts.make_key(.Stack_Delta, facts.function(0))), facts.Error.None)
+		session.set_source_enabled(s, .Heuristic, true)
+		settle(t, s)
+		expect_same(t, all_text(t, s), known, "switched on again")
+	}
+}
+
+// The checks are in the note once and by address: one is in the code that both functions share, and that of the first function comes last.
+@(test)
+tables_session_order_of_checks_left_out :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	a := asm_make()
+	call(&a, "f")
+	call(&a, "g")
+	put(&a, RET)
+	mark(&a, "f")
+	go(&a, "in f")
+	mark(&a, "g")
+	check_r22(&a, "check g", "end")
+	check(&a, 2, "end")
+	point(&a, "t")
+	mark(&a, "jump")
+	check_r22(&a, "check of both", "end")
+	mark(&a, "t.j")
+	put(&a, IJMP)
+	mark(&a, "in f")
+	check_r22(&a, "check f", "end")
+	check(&a, 2, "end")
+	point(&a, "t")
+	go(&a, "jump")
+	entries(&a, "t", "end", "a")
+	mark(&a, "a")
+	put(&a, INC)
+	mark(&a, "end")
+	put(&a, RET)
+	s := start(t, &a)
+	if s == nil do return
+	defer session.close(s)
+	testing.expect_value(t, len(functions.owners(&s.analysis.fns, a.labels["t.j"])), 2)
+	note := fmt.tprintf("%s, leaves out the checks at 0x%04x, 0x%04x, 0x%04x", NOTE, a.labels["check g"], a.labels["check of both"], a.labels["check f"])
+	expect_table(t, s, &a, "t", 2, note, .Heuristic)
+}
+
+// A check is left out only as long as the cases of the jump are not known, or only since they are. In the first program one of them goes back
+// behind the check with a new index, which that check says nothing about. In the second one r22 is 2 until a case
+// loads another number and goes back. So with heuristics switched off, there is no answer that agrees with the functions: with
+// two cases it is the weaker one, which does not count, and without them it is the one that does. The loop gives up on this jump alone.
+@(test)
+tables_session_check_left_out_for_a_while :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for later in ([]bool{false, true}) {
+		a := asm_make()
+		if later {
+			put(&a, enc_ri(LDI, 22, 2), enc_ri(0x7000, 24, 3)) // andi
+			mark(&a, "back")
+			check_r22(&a, "check", "end")
+		} else {
+			check_r22(&a, "check", "end")
+			mark(&a, "back")
+			check(&a, 4, "end")
+		}
+		dispatch(&a, "t")
+		entries(&a, "t", "end", "a", "next", "end")
+		mark(&a, "a")
+		if later do put(&a, 0x9160, 0x0100) // lds r22
+		else do fetch(&a)
+		go(&a, "back")
+		mark(&a, "next")
+		put(&a, INC)
+		mark(&a, "end")
+		fetch(&a)
+		switch_on(&a, "u", "last", "last", "last")
+		mark(&a, "last")
+		put(&a, RET)
+		binary := hex_of(asm_words(&a))
+		s := start(t, &a)
+		if s == nil do return
+		defer session.close(s)
+		weaker := fmt.tprintf("%s, leaves out the check at 0x%04x", NOTE, a.labels["check"])
+		testing.expect(t, s.tables.runs > 2, "the first answer was right, so this tests nothing")
+		if later do expect_table(t, s, &a, "t", 4, weaker, .Heuristic)
+		else do expect_table(t, s, &a, "t", 4)
+		expect_like_fresh(t, s, binary, "for a while")
+		known := all_text(t, s)
+
+		for by_key in ([]bool{false, true}) {
+			if by_key do session.set_fact_enabled(s, targets_key(a.labels["t.j"]), .Heuristic, false)
+			else do session.set_source_enabled(s, .Heuristic, false)
+			settle(t, s)
+			// In the first program the cases never count, so nothing changes the answer.
+			if later do expect_unknown(t, s, &a, "t")
+			else {
+				expect_table(t, s, &a, "t", 4, weaker, .Heuristic)
+				expect_reported(t, s, a.labels["t.j"])
+			}
+			expect_like_fresh(t, s, binary, "for a while, switched off")
+			if by_key do session.set_fact_enabled(s, targets_key(a.labels["t.j"]), .Heuristic, true)
+			else do session.set_source_enabled(s, .Heuristic, true)
+			settle(t, s)
+			expect_same(t, all_text(t, s), known, "switched on again")
+		}
+	}
+}
+
 // `count` functions with a switch of 8 cases each. They go through the `jumps`, one after the other.
 @(private = "file")
 many_switches :: proc(count: int, jumps: ..string) -> (a: Asm) {
@@ -1459,7 +1677,7 @@ tables_session_save_and_reopen :: proc(t: ^testing.T) {
 
 @(private = "file")
 Random_Counts :: struct {
-	updates, tables, unknown, switched_off, warnings: int,
+	updates, tables, weaker, unknown, switched_off, warnings: int,
 }
 
 @(private = "file")
@@ -1476,7 +1694,7 @@ random_change :: proc(s: ^session.Session, jumps, places: []u64) {
 		addrs := slice.clone([]u64{at, rand.choice(places)}, context.temp_allocator)
 		session.set_fact(s, targets_key(jump), facts.Targets{addrs = addrs, complete = rand.int_max(2) == 0}, "test")
 	case 3, 4:
-		source := facts.Source.Calling_Convention
+		source := rand.int_max(3) == 0 ? facts.Source.Heuristic : .Calling_Convention
 		session.set_fact_enabled(s, targets_key(jump), source, facts.is_suppressed(&s.fs, targets_key(jump), source))
 	case 5:
 		source := rand.choice([]facts.Source{.Proven, .Calling_Convention, .Heuristic})
@@ -1513,6 +1731,7 @@ change_at_random :: proc(t: ^testing.T, binary: []u8, device: string, jumps, pla
 		counts.updates += 1
 		counts.tables += expect_facts_agree(t, s, what)
 		for fn in s.analysis.fns.list do if fn.unknown_exit do counts.unknown += 1
+		for jump in jumps do if f, ok := found_fact(s, jump); ok && strings.contains(f.note, "leaves out") do counts.weaker += 1
 		for jump in jumps do if f, ok := found_fact(s, jump); ok && facts.winner(&s.fs, f.key) != f.id do counts.switched_off += 1
 		if !expect_like_fresh(t, s, binary, what) do return false
 		if testing.failed(t) do return false
@@ -1548,6 +1767,7 @@ tables_session_random_programs :: proc(t: ^testing.T) {
 				dispatch(&a, table, zero = rand.int_max(2) == 0)
 				entries(&a, table, some(names[:]), some(names[:]))
 			case 7: // with the jump that others use
+				if rand.int_max(3) == 0 do check_r22(&a, "a check", some(names[:]))
 				if rand.int_max(4) > 0 do check(&a, 2, some(names[:]))
 				point(&a, table)
 				go(&a, "jump")
@@ -1567,7 +1787,7 @@ tables_session_random_programs :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 	}
 	log.infof("%v", counts)
-	testing.expectf(t, counts.tables > 300 && counts.unknown > 300 && counts.switched_off > 30, "this tests little: %v", counts)
+	testing.expectf(t, counts.tables > 300 && counts.weaker > 30 && counts.unknown > 300 && counts.switched_off > 30, "this tests little: %v", counts)
 	testing.expect_value(t, ssa.live_functions, at_start)
 }
 
@@ -1609,7 +1829,7 @@ tables_session_random_changes_on_the_corpus :: proc(t: ^testing.T) {
 // taken back behind the back of the session, and forms that were asked for.
 @(private = "file")
 Wild_Counts :: struct {
-	updates, tables, shared, too_much, warnings, failed, failed_later, imports: int,
+	updates, tables, weaker, shared, too_much, warnings, failed, failed_later, imports: int,
 }
 
 @(private = "file")
@@ -1634,6 +1854,7 @@ wild_program :: proc(pieces: int) -> (a: Asm, names: []string) {
 		}
 		table := fmt.tprintf("t%s", name)
 		cases := make([]string, 2 + rand.int_max(5), context.temp_allocator)
+		if rand.int_max(4) == 0 do check_r22(&a, "a check", some(names))
 		for &c in cases do c = some(names)
 		switch rand.int_max(12) {
 		case 0, 1: put(&a, RET)
@@ -1728,7 +1949,7 @@ expect_forms_current :: proc(t: ^testing.T, s: ^session.Session, what: string) {
 
 // -define:HOLODEC_TABLES_PROGRAMS=N and -define:HOLODEC_TABLES_SEED=N try others.
 WILD_PROGRAMS :: #config(HOLODEC_TABLES_PROGRAMS, 12)
-WILD_SEED :: #config(HOLODEC_TABLES_SEED, 3) // it has something of everything, and takes about 5 s
+WILD_SEED :: #config(HOLODEC_TABLES_SEED, 8) // it has something of everything, and takes about 5 s
 
 @(test)
 tables_session_random_everything :: proc(t: ^testing.T) {
@@ -1763,6 +1984,7 @@ tables_session_random_everything :: proc(t: ^testing.T) {
 			if err.kind != .None do counts.warnings += 1
 			if s.tables.too_much_shared do counts.too_much += 1
 			counts.tables += expect_facts_agree(t, s, what)
+			for jump in jumps do if f, ok := found_fact(s, jump); ok && strings.contains(f.note, "leaves out") do counts.weaker += 1
 			for jump in jumps do if _, ok := found_fact(s, jump); ok && len(functions.owners(&s.analysis.fns, jump)) > 1 {
 				counts.shared += 1
 				testing.expect(t, !s.tables.too_much_shared, what)
@@ -1777,8 +1999,8 @@ tables_session_random_everything :: proc(t: ^testing.T) {
 		}
 	}
 	log.infof("%v", counts)
-	if WILD_PROGRAMS == 12 && WILD_SEED == 3 {
-		enough := counts.tables > 50 && counts.shared > 0 && counts.too_much > 0 && counts.warnings > 0 && counts.failed > 0 && counts.failed_later > 0 && counts.imports > 0
+	if WILD_PROGRAMS == 12 && WILD_SEED == 8 {
+		enough := counts.tables > 50 && counts.weaker > 10 && counts.shared > 0 && counts.too_much > 0 && counts.warnings > 0 && counts.failed > 0 && counts.failed_later > 0 && counts.imports > 0
 		testing.expectf(t, enough, "this tests little: %v", counts)
 	}
 	testing.expect_value(t, ssa.live_functions, at_start)

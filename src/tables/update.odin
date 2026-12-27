@@ -85,7 +85,7 @@ Loop :: struct {
 // results goes for this, too. Afterwards `a.built` has the functions built by any of the runs.
 //
 // A jump gets a fact if every function that has its code gets an answer from `find`. The list is the union of
-// theirs, the source the weakest, and the note names what any of them assumed. If one refuses, there is no
+// theirs, the source the weakest, and the note names what any of them assumed or did without. If one refuses, there is no
 // fact: control can come to the jump through that function, and nothing would say so. A jump that somebody else
 // has given targets, be it an incomplete list, is not looked at. If shared jumps would add more code to the functions
 // than MAX_SHARED, no jump that several functions have gets a fact for the rest of the update. It has to be all of
@@ -108,8 +108,10 @@ Loop :: struct {
 // - get a longer list with all the old targets, at most MAX_TARGETS times;
 // - change in another way, MAX_REVISIONS times: a list that is not longer (code is gone, as a function turned out never
 //   to return), or another source of which one is switched off and one is not, so that the fact starts or stops to count.
-//   The source is Calling_Convention, and changes only if an answer starts or stops to need a register, at the entry or after a
-//   call, for which there is a Location_Value fact with a weaker source;
+//   The source can change in both directions, as often as the functions do: an answer starts or stops to need a register for which there is
+//   a Location_Value fact with a weaker source, or to leave out a check. A case can lead to where that check says nothing about the index any
+//   more, or change what it compares with, which was a number before. If the weaker source is switched off, the fact without its cases and
+//   with them can take turns, and this ends that;
 // - be dropped for the rest of the update, if there is no answer any more, or at one such change too many. What
 //   is dropped does not come back, or two jumps could take turns: with one of them known, the other has no answer,
 //   and the first one had it only without the second;
@@ -339,6 +341,7 @@ ask_functions :: proc(l: ^Loop, jumps: []u64, ka: runtime.Allocator) {
 answer_of :: proc(l: ^Loop, jump: u64) -> (all: Result) {
 	targets := make([dynamic]u64, context.temp_allocator)
 	found := make([dynamic]Assumption, context.temp_allocator)
+	left_out := make([dynamic]u64, context.temp_allocator)
 	all.source = .Calling_Convention // at most
 	for m in functions.owners(&l.a.fns, jump) {
 		r, known := l.answers[Ask{l.a.fns.list[m.fn].entry, jump}]
@@ -348,6 +351,7 @@ answer_of :: proc(l: ^Loop, jump: u64) -> (all: Result) {
 		all.source = min(all.source, r.source)
 		all.unknown_ways ||= r.unknown_ways
 		for x in r.assumed do add_assumption(&found, x)
+		append(&left_out, ..r.left_out)
 	}
 	if len(targets) == 0 do return {refusal = .No_Jump}
 	slice.sort(targets[:])
@@ -357,6 +361,8 @@ answer_of :: proc(l: ^Loop, jump: u64) -> (all: Result) {
 	// entry and the other after a call.
 	sort_assumed(found[:], l.s.fe.arch)
 	all.assumed = found[:]
+	slice.sort(left_out[:])
+	all.left_out = slice.unique(left_out[:])
 	return
 }
 

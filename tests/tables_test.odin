@@ -150,7 +150,7 @@ find :: proc(t: ^testing.T, c: ^Case, jump: u64, loc := #caller_location) -> tab
 	testing.expect_value(t, err, facts.Error.None, loc = loc)
 	with_cases := find_once(t, c, jump, loc = loc)
 	defer tables.result_destroy(&with_cases)
-	testing.expectf(t, with_cases.refusal == .None && slice.equal(with_cases.targets, r.targets) && slice.equal(with_cases.assumed, r.assumed),
+	testing.expectf(t, with_cases.refusal == .None && slice.equal(with_cases.targets, r.targets) && slice.equal(with_cases.assumed, r.assumed) && slice.equal(with_cases.left_out, r.left_out) && with_cases.source == r.source,
 		"with cases: %v, without: %v", with_cases, r, loc = loc)
 	facts.retract(&c.fs, id)
 	return r
@@ -177,7 +177,8 @@ find_once :: proc(t: ^testing.T, c: ^Case, jump: u64, any_size := false, loc := 
 	lifted := len(c.s.instrs)
 	r := tables.find(f, &c.s, &c.fs, &reads, jump, any_size = any_size)
 	testing.expect_value(t, len(c.s.instrs), lifted, loc = loc)
-	if r.refusal != .None do testing.expect(t, r.targets == nil && r.assumed == nil, "a refusal with results", loc = loc)
+	if r.refusal != .None do testing.expect(t, r.targets == nil && r.assumed == nil && r.left_out == nil, "a refusal with results", loc = loc)
+	testing.expect(t, len(r.left_out) == 0 || r.source == .Heuristic, "a check is left out, and nobody can switch that off", loc = loc)
 	return r
 }
 
@@ -189,7 +190,7 @@ expect_targets :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, w
 	r := find(t, &c, jump, loc = loc)
 	defer tables.result_destroy(&r)
 	testing.expectf(t, r.refusal == .None && slice.equal(r.targets, want), "%v", r, loc = loc)
-	testing.expect(t, len(r.assumed) == 0 && r.source == .Calling_Convention, "nothing had to be assumed", loc = loc)
+	testing.expect(t, len(r.assumed) == 0 && len(r.left_out) == 0 && r.source == .Calling_Convention, "nothing had to be assumed", loc = loc)
 }
 
 @(private = "file")
@@ -200,6 +201,26 @@ expect_refusal :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, w
 	r := find(t, &c, jump, loc = loc)
 	defer tables.result_destroy(&r)
 	testing.expectf(t, r.refusal == want, "%v, want %v", r, want, loc = loc)
+}
+
+// A list with a check that is left out. `note` is without its first part, "" if nobody asks.
+@(private = "file")
+expect_weaker :: proc(t: ^testing.T, code: [][]ir.Op, table: []u8, jump: u64, want, left_out: []u64, note := "", given: []Given = {}, filler := u64(0), loc := #caller_location) {
+	c: Case
+	case_init(&c, code, table, filler = filler)
+	defer case_destroy(&c)
+	for f in given {
+		_, err := facts.add(&c.fs, facts.make_key(.Location_Value, f.subject), facts.Const_Value{f.value}, f.source)
+		testing.expect_value(t, err, facts.Error.None, loc = loc)
+	}
+	r := find(t, &c, jump, loc = loc)
+	defer tables.result_destroy(&r)
+	testing.expectf(t, r.refusal == .None && slice.equal(r.targets, want) && slice.equal(r.left_out, left_out), "%v", r, loc = loc)
+	testing.expect_value(t, r.source, len(left_out) > 0 ? facts.Source.Heuristic : .Calling_Convention, loc = loc)
+	if note == "" do return
+	sb := strings.builder_make(context.temp_allocator)
+	tables.write_note(&sb, &r, &c.arch)
+	testing.expect_value(t, strings.to_string(sb), strings.concatenate({"jump table, assumes its index is limited to its length", note}, context.temp_allocator), loc = loc)
 }
 
 // --- short ways to write operations. All of it is in the temporary allocator ---------------------
@@ -463,7 +484,7 @@ tables_conditions_that_do_not_count :: proc(t: ^testing.T) {
 	// So also with a mask: which of the 4 there are is up to j. If both ways go on, the condition says nothing.
 	only := do_ops(op(.And, tmp(0), reg(I), k(3)), op(.ZExt, tmp(1, 16), tmp(0)), op(.Add, tmp(2, 16), tmp(1, 16), k(0x13, 16)), jump_to(tmp(2, 16)))
 	expect_targets(t, code(either, branch(0x12), only, nop(), nop(), nop(), ret()), {}, 0x12, {0x13, 0x14, 0x15, 0x16})
-	expect_refusal(t, code(either, branch(0x13), go(0x18), only, nop(), nop(), nop(), nop(), ret()), {}, 0x13, .Unknown_Condition)
+	expect_weaker(t, code(either, branch(0x13), go(0x18), only, nop(), nop(), nop(), nop(), ret()), {}, 0x13, {0x13, 0x14, 0x15, 0x16}, {0x11})
 	// Two together, one after the other.
 	expect_targets(t, code(below(I, 4), branch(0x13), ret(), do_ops(op(.ULt, reg(C), k(1), reg(I))), branch(0x16), ret(), dispatch(I), ret(), ret()), {0x99, 0x99, 0x17, 0x18, 0x99}, 0x16, {0x17, 0x18})
 	expect_refusal(t, code(below(I, 4), branch(0x13), ret(), do_ops(op(.ULt, reg(C), k(8), reg(I))), branch(0x16), ret(), dispatch(I), ret(), ret()), SAME, 0x16, .No_Values)
@@ -490,14 +511,262 @@ tables_case_of_another_switch :: proc(t: ^testing.T) {
 	r := look(t, I, nop())
 	defer tables.result_destroy(&r)
 	testing.expectf(t, r.refusal == .None && slice.equal(r.targets, []u64{0x17, 0x18, 0x19}), "%v", r)
-	// goto *first[i ^ v] says something about i, too, but nobody knows v.
+	// goto *first[i ^ v] says something about i, too, but nobody knows v. That i < 8 is the limit then: second[-2] to second[5].
 	unknown := look(t, K, do_ops(op(.ZExt, tmp(0), reg(V)), op(.Xor, reg(K), reg(I), tmp(0))))
 	defer tables.result_destroy(&unknown)
-	testing.expect_value(t, unknown.refusal, tables.Refusal.Unknown_Condition)
+	testing.expectf(t, slice.equal(unknown.targets, []u64{0x17, 0x18, 0x19, 0x1A}) && slice.equal(unknown.left_out, []u64{0x14}), "%v", unknown)
 	// goto *first[v] has nothing to do with i.
 	other := look(t, K, do_ops(op(.ZExt, reg(K), reg(V))))
 	defer tables.result_destroy(&other)
 	testing.expectf(t, other.refusal == .Not_Lifted || other.refusal == .None && len(other.targets) == 4, "%v", other)
+}
+
+// i < j or the like, which nobody can try out. The other checks have to limit the table.
+@(test)
+tables_checks_that_are_left_out :: proc(t: ^testing.T) {
+	table := make([]u8, 0x2000, context.temp_allocator)
+	for &v, i in table do v = 0x60 + u8(i % 16)
+	FULL := []u64{0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F}
+	compare :: proc(c: ir.Op_Code, a, b: arch.Reg_Id) -> []ir.Op { return do_ops(op(c, reg(C), reg(a), reg(b))) }
+	i_j, to := compare(.ULt, I, J), dispatch(I)
+	mask_7 := do_ops(op(.And, reg(I), reg(I), k(7)))
+	look :: proc(t: ^testing.T, table: []u8, jump: u64, want, left_out: []u64, note: string, program: ..[]ir.Op, given: []Given = {}, loc := #caller_location) {
+		expect_weaker(t, code(..program), table, jump, want, left_out, note = note, given = given, filler = 0x80, loc = loc)
+	}
+	refused :: proc(t: ^testing.T, table: []u8, jump: u64, program: ..[]ir.Op, loc := #caller_location) {
+		expect_refusal(t, code(..program), table, jump, .Unknown_Condition, filler = 0x80, loc = loc)
+	}
+	AT_11, AT_14 :: ", leaves out the check at 0x0011", ", leaves out the check at 0x0014"
+
+	// In both orders, and with a mask before or behind it.
+	look(t, table, 0x16, FULL[:4], {0x11}, AT_11, i_j, branch(0x13), ret(), below(I, 4), branch(0x16), ret(), to)
+	look(t, table, 0x16, FULL[:4], {0x14}, AT_14, below(I, 4), branch(0x13), ret(), i_j, branch(0x16), ret(), to)
+	look(t, table, 0x14, FULL[:8], {0x11}, AT_11, i_j, branch(0x13), ret(), mask_7, to)
+	look(t, table, 0x14, FULL[:8], {0x12}, ", leaves out the check at 0x0012", mask_7, i_j, branch(0x14), ret(), to)
+	// It also takes something out if it is no check of the length.
+	look(t, table, 0x16, FULL[:4], {0x11}, AT_11, compare(.Ne, I, J), branch(0x13), ret(), below(I, 4), branch(0x16), ret(), to)
+	// All others count, not only the one that is the limit.
+	look(t, table, 0x19, {0x60, 0x61, 0x63}, {0x14}, AT_14, do_ops(op(.Ne, reg(C), reg(I), k(2))), branch(0x13), ret(), i_j, branch(0x16), ret(), below(I, 4), branch(0x19), ret(), to)
+
+	// Nothing else is a limit. Then the first reason stays: it is what is missing.
+	refused(t, table, 0x13, i_j, branch(0x13), ret(), to)
+	refused(t, table, 0x16, i_j, branch(0x13), ret(), below(I, 128), branch(0x16), ret(), to)
+	refused(t, table, 0x16, i_j, branch(0x13), ret(), below(J, 4), branch(0x16), ret(), to)
+	refused(t, table, 0x16, i_j, branch(0x13), ret(), do_ops(op(.And, tmp(0), reg(I), k(0x81)), op(.Eq, reg(C), tmp(0), k(1))), branch(0x16), ret(), to)
+
+	// A check of j alone has nothing to do with the index, whatever is known about i and j.
+	look(t, table, 0x19, FULL[:4], {0x11}, AT_11, i_j, branch(0x13), ret(), below(J, 9), branch(0x16), ret(), below(I, 4), branch(0x19), ret(), to)
+
+	// It brings in no bits. With all of q, there would be too many, and that bit 12 is 1 would be a condition.
+	low := do_ops(op(.Copy, reg(I), reg(QL)))
+	q_j := do_ops(op(.ZExt, tmp(0, 64), reg(J)), op(.ULt, reg(C), tmp(0, 64), reg(Q)))
+	bit_12 := do_ops(op(.Extract, reg(C), reg(Q), k(12)))
+	look(t, table, 0x1A, FULL[:4], {0x11}, AT_11, q_j, branch(0x13), ret(), bit_12, branch(0x16), ret(), low, below(I, 4), branch(0x1A), ret(), to)
+	// A check that is used does bring them in, and then one of these with j is left out, too.
+	q_13 := do_ops(op(.Extract, tmp(0, 13), reg(Q), k(0)), op(.ULt, reg(C), tmp(0, 13), k(4, 13)))
+	high_j := do_ops(op(.Extract, tmp(0, 4), reg(Q), k(9)), op(.ZExt, tmp(1), tmp(0, 4)), op(.ULt, reg(C), tmp(1), reg(J)))
+	look(t, table, 0x17, FULL[:4], {0x11}, AT_11, high_j, branch(0x13), ret(), q_13, branch(0x16), ret(), low, to)
+	look(t, table, 0x17, FULL[:4], {0x14}, AT_14, q_13, branch(0x13), ret(), high_j, branch(0x16), ret(), low, to)
+	look(t, table, 0x17, FULL[:4], {0x14}, AT_14, q_13, branch(0x13), ret(), q_j, branch(0x16), ret(), low, to)
+	expect_targets(t, code(high_j, branch(0x13), ret(), below(QL, 4), branch(0x16), ret(), low, to), table, 0x17, FULL[:4], filler = 0x80)
+
+	// n:i < 4 is a check of i if n is 0, which only the attempt with assumptions knows. Whoever leaves it out before that gets the 8 of the mask.
+	masked := indexed(tmp(1, 16), op(.And, tmp(0), reg(I), k(7)), op(.ZExt, tmp(1, 16), tmp(0)))
+	with_n := do_ops(op(.Sub, tmp(0), reg(I), k(4)), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), reg(N), k(0), tmp(1, 1)), op(.Carry, reg(C), tmp(2), k(8)))
+	look(t, table, 0x16, FULL[:4], {0x11}, AT_ENTRY + AT_11, i_j, branch(0x13), ret(), with_n, branch(0x16), ret(), masked)
+	look(t, table, 0x16, FULL[:4], {0x14}, AT_ENTRY + AT_14, with_n, branch(0x13), ret(), i_j, branch(0x16), ret(), masked)
+	// The same for one that only looks as if j mattered: i < 4 + (j & n)
+	j_and_n := do_ops(op(.And, tmp(0), reg(J), reg(N)), op(.Add, tmp(1), tmp(0), k(4)), op(.ULt, reg(C), reg(I), tmp(1)))
+	look(t, table, 0x16, FULL[:4], {0x14}, AT_ENTRY + AT_14, j_and_n, branch(0x13), ret(), i_j, branch(0x16), ret(), masked)
+	// i < j + n is left out with n as without it. Nothing that is used needs n then, so nobody has to know about it.
+	plus_n := do_ops(op(.Add, tmp(0), reg(J), reg(N)), op(.ULt, reg(C), reg(I), tmp(0)))
+	look(t, table, 0x13, FULL[:8], {0x11}, AT_11, plus_n, branch(0x13), ret(), masked)
+	look(t, table, 0x16, FULL[:4], {0x11}, AT_11, plus_n, branch(0x13), ret(), below(I, 4), branch(0x16), ret(), to)
+	// Nor is n = 0 assumed if it works without, though that would be a shorter list.
+	either_n := indexed(tmp(3, 16), op(.And, tmp(0), reg(I), k(1)), op(.And, tmp(1), reg(N), k(2)), op(.Or, tmp(2), tmp(0), tmp(1)), op(.ZExt, tmp(3, 16), tmp(2)))
+	look(t, table, 0x13, FULL[:4], {0x11}, AT_11, i_j, branch(0x13), ret(), either_n)
+	// What a call leaves in n is not assumed if the function does not follow the convention. Then n is something else like j.
+	look(t, table, 0x14, FULL[:8], {0x12}, ", leaves out the check at 0x0012", call_far(), with_n, branch(0x14), ret(), masked, given = {{facts.function(START, facts.register_loc(N)), 1, .User}})
+	look(t, table, 0x14, FULL[:4], {}, AFTER, call_far(), with_n, branch(0x14), ret(), masked)
+
+	// What j or n is made from does not matter, as long as it is not the index. If it is, there is no list: see tables_conditions_on_derived_values.
+	from_memory := do_ops(load(DATA, tmp(0), k(0x20, 16)), op(.ULt, reg(C), reg(I), tmp(0)))
+	look(t, table, 0x16, FULL[:4], {0x11}, AT_11, from_memory, branch(0x13), ret(), below(I, 4), branch(0x16), ret(), to)
+	at_i := do_ops(op(.ZExt, tmp(0, 16), reg(I)), load(DATA, tmp(1), tmp(0, 16)), op(.ULt, reg(C), reg(I), tmp(1)))
+	refused(t, table, 0x16, at_i, branch(0x13), ret(), below(I, 4), branch(0x16), ret(), to)
+	refused(t, table, 0x19, i_j, branch(0x13), ret(), at_i, branch(0x16), ret(), below(I, 4), branch(0x19), ret(), to)
+	// A computed index, with a check of it and one of a part of it.
+	look(t, table, 0x17, FULL[:12], {0x12}, ", leaves out the check at 0x0012", sum_of_two(), compare(.ULt, I, K), branch(0x14), ret(), below_16(12), branch(0x17), ret(), indexed(reg(W)))
+
+	// Several, by their addresses, and no more than 8.
+	for count in ([]int{3, 8, 9, 12}) {
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		left_out := make([dynamic]u64, context.temp_allocator)
+		note := strings.builder_make(context.temp_allocator)
+		strings.write_string(&note, ", leaves out the checks at")
+		for i in 0 ..< count {
+			here := START + u64(len(program))
+			append(&program, i_j, branch(here + 3), ret())
+			append(&left_out, here + 1)
+			if i < 8 do fmt.sbprintf(&note, i == 0 ? " 0x%04x" : ", 0x%04x", here + 1)
+		}
+		if count > 8 do fmt.sbprintf(&note, " and %d more", count - 8)
+		append(&program, mask_7, to)
+		look(t, table, START + u64(len(program)) - 1, FULL[:8], left_out[:], strings.to_string(note), ..program[:])
+	}
+}
+
+// A check of x for the test below, or one that also needs y.
+@(private = "file")
+Weaker_Kind :: enum {
+	Below,      // x < n
+	At_Least,   // n <= x
+	Not,        // x != n
+	With_Zero,  // the same as Below for n:x, where the register n is 0 by convention
+	Only_Y,     // y < n
+	Below_Y,    // from here on with y: x < y
+	Up_To_Y,    // x <= y
+	At_Least_Y, // y <= x
+	Not_Y,      // x != y
+	Sum,        // x + y < n
+	Difference, // x - y < n
+}
+@(private = "file")
+Weaker_Check :: struct {
+	kind: Weaker_Kind,
+	n:    u64,
+}
+@(private = "file")
+weaker_passes :: proc(c: Weaker_Check, x, y: u64) -> bool {
+	switch c.kind {
+	case .Below, .With_Zero: return x < c.n
+	case .At_Least:          return c.n <= x
+	case .Not:               return x != c.n
+	case .Only_Y:            return y < c.n
+	case .Below_Y:           return x < y
+	case .Up_To_Y:           return x <= y
+	case .At_Least_Y:        return y <= x
+	case .Not_Y:             return x != y
+	case .Sum:               return (x + y) & 255 < c.n
+	case .Difference:        return (x - y) & 255 < c.n
+	}
+	return false
+}
+
+// goto *table[x & mask] behind checks of x, and of x and a y of which the program says nothing. Only the programmer knows that it is between
+// two numbers, and the table has just the entries that this leaves. So the list must be what the checks of x alone leave, if that is
+// limited, and none otherwise. It never misses a real entry, but is too long if one of the checks with y was the tighter one. How often?
+@(test)
+tables_random_checks_left_out :: proc(t: ^testing.T) {
+	SEEDS :: u64(#config(TABLES_WEAKER_SEEDS, 3000))
+	FROM :: u64(#config(TABLES_WEAKER_FROM, 1))
+	REAL, BEHIND :: 0x80, 0xA0
+	lists, longer, twice, refused, with_zero, masked, only_lower: int
+	kinds, longer_with: [Weaker_Kind]int
+	for seed in FROM ..< FROM + SEEDS {
+		free_all(context.temp_allocator)
+		gen := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&gen)
+		mask := u64(255)
+		if rand.int_max(3) == 0 do mask = rand.choice([]u64{7, 15, 31, 63})
+		checks := make([]Weaker_Check, 1 + rand.int_max(4), context.temp_allocator)
+		for &c, i in checks {
+			// At least one has y.
+			c.kind = i == 0 ? Weaker_Kind(int(Weaker_Kind.Below_Y) + rand.int_max(6)) : rand.choice([]Weaker_Kind{.Below, .Below, .Below, .At_Least, .Not, .With_Zero, .Only_Y, .Below_Y, .Not_Y})
+			c.n = 1 + u64(rand.int_max(40))
+			if c.kind == .Below && rand.int_max(6) == 0 do c.n = u64(rand.choice([]int{127, 128, 129, 200}))
+			if c.kind == .At_Least do c.n = u64(rand.int_max(10))
+		}
+		rand.shuffle(checks)
+		y_from := u64(rand.int_max(4))
+		y_to := y_from + u64(rand.int_max(40))
+
+		real, rest: [256]bool
+		passing, first, last := 0, 0, 0
+		for x in u64(0) ..< 256 {
+			own := true
+			for c in checks do if c.kind < .Only_Y && !weaker_passes(c, x, 0) do own = false
+			if !own do continue
+			if passing == 0 do first = int(x)
+			passing += 1
+			last = int(x)
+			rest[x & mask] = true
+			ys: for y in y_from ..= y_to {
+				for c in checks do if !weaker_passes(c, x, y) do continue ys
+				real[x & mask] = true
+				break
+			}
+		}
+		if !slice.contains(real[:], true) do continue // it never gets to the jump
+		table: [0x100]u8
+		for &v, i in table do v = real[i] ? u8(REAL + rand.int_max(8)) : u8(BEHIND + rand.int_max(16))
+
+		program := make([dynamic][]ir.Op, context.temp_allocator)
+		left_out := make([dynamic]u64, context.temp_allocator)
+		x, y := reg(I), reg(J)
+		for c in checks {
+			n := k(c.n)
+			ops: []ir.Op
+			switch c.kind {
+			case .Below:      ops = below(I, c.n)
+			case .At_Least:   ops = do_ops(op(.ULe, reg(C), n, x))
+			case .Not:        ops = do_ops(op(.Ne, reg(C), x, n))
+			case .With_Zero:  ops = do_ops(op(.Sub, tmp(0), x, n), op(.Carry, tmp(1, 1), tmp(0), k(8)), op(.Sub, tmp(2), reg(N), k(0), tmp(1, 1)), op(.Carry, reg(C), tmp(2), k(8)))
+			case .Only_Y:     ops = below(J, c.n)
+			case .Below_Y:    ops = do_ops(op(.ULt, reg(C), x, y))
+			case .Up_To_Y:    ops = do_ops(op(.ULe, reg(C), x, y))
+			case .At_Least_Y: ops = do_ops(op(.ULe, reg(C), y, x))
+			case .Not_Y:      ops = do_ops(op(.Ne, reg(C), x, y))
+			case .Sum:        ops = do_ops(op(.Add, tmp(0), x, y), op(.ULt, reg(C), tmp(0), n))
+			case .Difference: ops = do_ops(op(.Sub, tmp(0), x, y), op(.ULt, reg(C), tmp(0), n))
+			}
+			here := START + u64(len(program))
+			if c.kind >= .Below_Y do append(&left_out, here + 1)
+			append(&program, ops, branch(here + 3), ret())
+		}
+		append(&program, indexed(tmp(1, 16), op(.And, tmp(0), x, k(mask)), op(.ZExt, tmp(1, 16), tmp(0))))
+		// The checks of x leave what is between two numbers, and at times without one of these.
+		limited := mask != 255 || 2 * (last - first + 1) < 256
+		want: [0x100]bool
+		for yes, i in rest do if yes do want[table[i]] = true
+
+		c: Case
+		case_init(&c, program[:], table[:], filler = 0x100)
+		defer case_destroy(&c)
+		r := find_once(t, &c, START + u64(len(program)) - 1)
+		defer tables.result_destroy(&r)
+		if !limited {
+			refused += 1
+			testing.expectf(t, r.refusal == .Unknown_Condition, "seed %d: %v without a limit: %v", seed, r, checks)
+			continue
+		}
+		listed: [0x100]bool
+		for to in r.targets do listed[to] = true
+		testing.expectf(t, r.refusal == .None && listed == want && r.source == .Heuristic && slice.equal(r.left_out, left_out[:]), "seed %d: %v, want left out %x: %v, mask %d", seed, r, left_out, checks, mask)
+		zeros := false
+		for c in checks do if c.kind == .With_Zero do zeros = true
+		testing.expectf(t, (len(r.assumed) == 1) == zeros, "seed %d: %v: %v", seed, r.assumed, checks)
+		lists += 1
+		if zeros do with_zero += 1
+		if mask != 255 do masked += 1
+		n_real, n_rest := slice.count(real[:], true), slice.count(rest[:], true)
+		highest_real, _ := slice.linear_search_reverse(real[:], true)
+		highest_rest, _ := slice.linear_search_reverse(rest[:], true)
+		for kind in Weaker_Kind.Below_Y ..= max(Weaker_Kind) {
+			has := false
+			for c in checks do if c.kind == kind do has = true
+			if !has do continue
+			kinds[kind] += 1
+			if highest_rest > highest_real do longer_with[kind] += 1
+		}
+		if highest_rest > highest_real {
+			longer += 1
+			if n_rest >= 2 * n_real do twice += 1
+		} else if n_rest > n_real do only_lower += 1
+	}
+	log.infof("%d lists, %d go on behind the end of the table (%d of them at least twice as long), %d have more only before it; %d refused, %d with a zero, %d with a mask; with each check %v, longer %v",
+		lists, longer, twice, only_lower, refused, with_zero, masked, kinds, longer_with)
+	testing.expect(t, SEEDS != 3000 || (lists > 1000 && longer > 300 && lists - longer > 300 && refused > 300 && with_zero > 150 && masked > 300))
 }
 
 // Conditions on what is made from the index, but not only by calculations.
@@ -2825,7 +3094,7 @@ tables_checks_close_to_the_index :: proc(t: ^testing.T) {
 	FROM :: u64(#config(TABLES_INDEX_FROM, 1))
 	REAL :: OUT + 0x10 // 8 targets
 	BEHIND :: OUT + 0x18
-	with_limit, without, lists, lists_by_whole: int
+	with_limit, without, lists, lists_by_whole, weaker: int
 	forms: [Form]int
 	changes: [Change]int
 	for seed in FROM ..< FROM + SEEDS {
@@ -2878,10 +3147,16 @@ tables_checks_close_to_the_index :: proc(t: ^testing.T) {
 			changes[p.change] += 1
 		}
 		p.first = nil // too long to print
+		// u + 2 * v if the index is made of u alone. What the others leave is not known here, but it is all of that.
+		if len(r.left_out) > 0 {
+			weaker += 1
+			for to in want do testing.expectf(t, slice.contains(r.targets, to), "seed %d: %x, but goes to %x: %v", seed, r.targets, want, p)
+			continue
+		}
 		testing.expectf(t, whole || parts, "seed %d: %x without a limit: %v", seed, r.targets, p)
 		testing.expectf(t, slice.equal(r.targets, want[:]), "seed %d: %x, but goes to %x: %v", seed, r.targets, want, p)
 	}
-	log.infof("%d with a limit, %d without, %d lists, %d by a check of the whole index alone, %v, %v", with_limit, without, lists, lists_by_whole, forms, changes)
+	log.infof("%d with a limit, %d without, %d lists, %d by a check of the whole index alone, %d without a check, %v, %v", with_limit, without, lists, lists_by_whole, weaker, forms, changes)
 	testing.expect(t, without > 500 && lists > 300 && lists_by_whole > 300)
 }
 

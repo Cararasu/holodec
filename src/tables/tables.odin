@@ -26,7 +26,7 @@ Refusal :: enum u8 {
 	Not_A_Table,       // the target does not depend on anything unknown
 	Too_Many_Unknowns, // more than MAX_BITS bits that the target and its conditions depend on
 	Too_Long,          // the calculation, or what the conditions are computed from, is too large
-	Unknown_Condition, // a condition for the jump also depends on something that the target does not depend on
+	Unknown_Condition, // a condition for the jump also depends on something that the target does not depend on, and the others are not enough
 	Unlimited,         // nothing says how long the table is, see Sink
 	No_Values,         // no combination passes the conditions
 	Too_Many_Targets,
@@ -67,7 +67,10 @@ Result :: struct {
 	// The function can also leave to somewhere unknown. If control came back from there to behind the conditions, they
 	// would say nothing, so this assumes that it does not.
 	unknown_ways: bool,
-	// For a fact about it: Calling_Convention, or that of a weaker assumption. Never Proven, as nothing in the file says how
+	// The addresses of the checks that could not be used, sorted, each once; nil if there are none and with a refusal. What they turn
+	// away is in the list all the same.
+	left_out:     []u64,
+	// For a fact about it: Calling_Convention, that of a weaker assumption, or Heuristic if a check is left out. Never Proven, as nothing in the file says how
 	// long a table is. That it ends where the checks and masks before it end the index is an assumption about compilers.
 	source:       facts.Source,
 }
@@ -75,19 +78,32 @@ Result :: struct {
 result_destroy :: proc(r: ^Result, allocator := context.allocator) {
 	delete(r.targets, allocator)
 	delete(r.assumed, allocator)
+	delete(r.left_out, allocator)
 	r^ = {}
 }
 
 // The note for a fact, e.g. "jump table, assumes its index is limited to its length, r1 = 0 also after calls, eind = 0". It names all
-// that this answer assumes: "r1 = 0" is about the entry alone, "r1 = 0 after calls" about calls alone.
+// that this answer assumes: "r1 = 0" is about the entry alone, "r1 = 0 after calls" about calls alone. After that comes what it does without:
+// "leaves out the check at 0x0152".
 write_note :: proc(sb: ^strings.Builder, r: ^Result, a: ^arch.Architecture) {
 	strings.write_string(sb, "jump table, assumes its index is limited to its length")
 	for x in r.assumed {
 		fmt.sbprintf(sb, x.value < 10 ? ", %s = %d" : ", %s = 0x%x", a.registers[x.reg].name, x.value)
 		if .After_Calls in x.places do strings.write_string(sb, .Entry in x.places ? " also after calls" : " after calls")
 	}
+	for at, i in r.left_out {
+		if i == MAX_NOTED {
+			fmt.sbprintf(sb, " and %d more", len(r.left_out) - i)
+			break
+		}
+		if i == 0 do strings.write_string(sb, len(r.left_out) == 1 ? ", leaves out the check at" : ", leaves out the checks at")
+		fmt.sbprintf(sb, i == 0 ? " 0x%04x" : ", 0x%04x", at)
+	}
 	if r.unknown_ways do strings.write_string(sb, ", no way back from unknown code")
 }
+// So many checks that are left out are named in a note.
+@(private = "file")
+MAX_NOTED :: 8
 
 // Adds `a` to a list that has each register and value once.
 @(private)
@@ -125,6 +141,10 @@ sort_assumed :: proc(list: []Assumption, a: ^arch.Architecture) {
 // again with these registers at 0 when the function is entered and after every call, or at the values that Location_Value
 // facts give, see `assumptions`. Only then are facts read, all through `rs`.
 //
+// If a condition also depends on something else (Unknown_Condition), like `x < y`, the same is done once more, and such conditions are left
+// out, see `find_conditions`. The others must limit the table by themselves then. The answer says which are missing, and its source is Heuristic:
+// the list is too long if one of these is the tighter check. If that gives no list, the refusal is the first one.
+//
 // The answer is about this function: another one can share the jump and come to it with other values.
 //
 // `any_size` is for tests of the calculation: it does not ask what limits the table.
@@ -143,20 +163,31 @@ find :: proc(f: ^ssa.Function, s: ^blocks.Store, fs: ^facts.Store, rs: ^facts.Re
 		x.doms = doms
 		x.edges = ssa.dominating_edges(f, &doms, at)
 	}
-	r = attempt(&x, &scratch, allocator)
+	r = both_attempts(&x, fs, rs, &scratch, allocator)
+	if r.refusal != .Unknown_Condition do return
+	x.leave_out = true
+	if weaker := both_attempts(&x, fs, rs, &scratch, allocator); weaker.refusal == .None do return weaker
+	return
+}
+
+// Without assumptions and, if these could help, with them.
+@(private = "file")
+both_attempts :: proc(x: ^Search, fs: ^facts.Store, rs: ^facts.Read_Set, scratch: ^virtual.Arena, allocator: runtime.Allocator) -> (r: Result) {
+	x.given = 0
+	r = attempt(x, scratch, allocator)
 	if r.refusal == .None || !x.could_assume do return
 
 	// The caller's allocator is in the context here, as the read set can grow.
-	zeros := f.arch.zero_at_entry
+	zeros := x.f.arch.zero_at_entry
 	assert(len(zeros) <= MAX_ZEROS)
-	x.assumed = make([]Assumption, 2 * len(zeros), virtual.arena_allocator(&scratch))
+	x.assumed = make([]Assumption, 2 * len(zeros), virtual.arena_allocator(scratch))
 	for reg, i in zeros {
-		entry, after, has_after := assumptions(fs, rs, f, reg)
+		entry, after, has_after := assumptions(fs, rs, x.f, reg)
 		x.assumed[2 * i], x.assumed[2 * i + 1] = entry, after
 		x.given |= 1 << uint(2 * i)
 		if has_after do x.given |= 1 << uint(2 * i + 1)
 	}
-	return attempt(&x, &scratch, allocator)
+	return attempt(x, scratch, allocator)
 }
 
 // What a register of Architecture.zero_at_entry holds at the entry and after a call, by the facts or else by the convention.
@@ -288,6 +319,7 @@ Condition :: struct {
 	term:     ^ssa.Terminator,
 	slot:     int, // the edge
 	used:     bool,
+	left_out: bool, // see Search.leave_out
 	loads:    bool, // it depends on what is loaded from an address that varies
 	vague:    bool, // nobody knows exactly which bits it looks at, see `asks_too_much`
 	cone:     []ssa.Value_Id,
@@ -295,7 +327,7 @@ Condition :: struct {
 	parts:    []Part, // the same, without those that it does not depend on
 	others:   bool, // it depends on another unknown, too
 	derived:  bool, // and one of these is made from an unknown of the target, see find_derived
-	zeros:    bool, // one of these could be known in the second attempt
+	zeros:    bool, // one of these could be known with assumptions
 	needs:    u64, // the assumptions that it depends on
 }
 
@@ -329,9 +361,11 @@ Search :: struct {
 	unknown_ways: bool,
 	doms:         ssa.Dominators,
 	edges:        []ssa.Pred, // that dominate the jump, the last one first
-	walked:       int, // of MAX_WALK, by both attempts
+	walked:       int, // of MAX_WALK, by all attempts
 	assumed:      []Assumption, // two for each of Architecture.zero_at_entry, for its entry value and after calls
 	given:        u64, // those that may be used. None in the first attempt
+	leave_out:    bool, // conditions that also depend on something else
+	left_out:     [dynamic]u64, // the addresses of those that were, in this attempt
 	could_assume: bool, // an unknown could be known with assumptions
 	unknowns:     [dynamic]Unknown,
 	used:         u64, // the assumptions that the answer needs
@@ -352,7 +386,7 @@ Search :: struct {
 	walk:         u32,
 	list:         [dynamic]ssa.Value_Id, // of the last walk
 	stack:        [dynamic]Frame,
-	work:         int, // of MAX_WORK, by both attempts
+	work:         int, // of MAX_WORK, by all attempts
 	reserve:      struct {walked, work: int}, // what this attempt uses for cuts, or while it does so, what is used of the usual budgets
 	on_reserve:   bool,
 	cut:          []bool, // per value: it counts as an unknown for now
@@ -388,6 +422,7 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	f := x.f
 	n := len(f.values)
 	x.unknowns = make([dynamic]Unknown)
+	x.left_out = make([dynamic]u64)
 	x.used = 0
 	x.unknown_at, x.stamp = make([]u32, n), make([]u32, n)
 	x.derived, x.related, x.open = make([]bool, n), make([]bool, n), make([]bool, n)
@@ -449,6 +484,11 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	for a, i in x.assumed do if x.used & (1 << uint(i)) != 0 {
 		add_assumption(&assumed, a)
 		r.source = min(r.source, a.source)
+	}
+	if len(x.left_out) > 0 {
+		r.source = .Heuristic
+		slice.sort(x.left_out[:])
+		r.left_out = slice.clone(x.left_out[:], allocator)
 	}
 	sort_assumed(assumed[:], f.arch)
 	if len(assumed) > 0 do r.assumed = slice.clone(assumed[:], allocator)
@@ -1434,6 +1474,11 @@ range_of :: proc(has: []bool, places: []u32) -> int {
 // They are in the order to look at them. First those that load nothing, from the jump back, as the last check of an index is
 // most often the one that refuses nearly all values. Then those that load, in the order that the program comes to them,
 // so that one that guards a load of the next does so here, too.
+//
+// With x.leave_out, a condition that also depends on another unknown is left out instead, and noted: `x < y` brings in no bits and no
+// assumptions. Two kinds still end the search. If an assumption could settle one of the unknowns, the attempt with
+// assumptions has to look at it first, as the check may be a usable one then: `cpc r25, r1`. And a condition on something that was made from the
+// index, like `ok[x]` or a phi, may well be the check that the program relies on. Lists without these were wrong too often.
 @(private = "file")
 find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusal) {
 	find_derived(x) or_return
@@ -1490,13 +1535,16 @@ find_conditions :: proc(x: ^Search) -> (conditions: []Condition, refusal: Refusa
 	for more := true; more; {
 		more = false
 		for &c in list {
-			if c.used do continue
+			if c.used || c.left_out do continue
 			c.used = c.derived
 			for u, i in x.unknowns do if u.matter & c.matter[i] != 0 do c.used = true
 			if !c.used do continue
 			if c.others {
 				if c.zeros do x.could_assume = true
-				return nil, .Unknown_Condition
+				if !x.leave_out || c.derived || (c.zeros && x.given == 0) do return nil, .Unknown_Condition
+				append(&x.left_out, c.term.addr)
+				c.used, c.left_out = false, true
+				continue
 			}
 			total := 0
 			for &u, i in x.unknowns {

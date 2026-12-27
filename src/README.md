@@ -336,10 +336,11 @@ points" changes no file. Facts of the analysis are never saved.
 about the same key, so the last one on an address wins, and both also make the address an entry,
 unless `-noentry` is given for it. `-returns` is for a function that the analysis wrongly takes for
 one that never returns. `-no-heuristic` disables the `Heuristic` source, vector-table guesses and
-entries guessed from tail calls alike, and `-no-proven` the `Proven` source: no function counts as
-never returning unless the user says so. Entries are still guessed then, but code after calls that
+entries guessed from tail calls and weak lists of jump tables alike, and `-no-proven` the `Proven` source: no
+function counts as never returning unless the user says so. Entries are still guessed then, but code after calls that
 never return is reached, which can change a guess. Jump tables have the source `Calling_Convention`, or a weaker one,
-so `-no-proven` leaves them alone. There is no flag to switch that source off: a program does it with
+so `-no-proven` leaves them alone, and `-no-heuristic` takes only those that are a guess themselves (see "Jump
+tables"). There is no flag to switch `Calling_Convention` off: a program does it with
 `session.set_source_enabled`, and saved in a project or an exported file of decisions (`-import`) it works here,
 too. The website cannot do it. All jumps whose table has this source are unknown then, and reported as such.
 `-no-guess` hides only the entries guessed from tail calls. It is no source but an option of the session
@@ -687,13 +688,13 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
 * Only bits that matter count, at most 16 for all unknowns of the target and its conditions together. `x - x` and `x ^
   x` do not depend on x.
 * A **condition** holds if every way to the jump takes that one edge of the branch (`ssa.dominating_edges`). Those
-  that have nothing to do with the bits that the target depends on are left out. All others must be used, or the list
-  could be too long and nobody would know: if one of them also depends on something that the target does not depend on
-  (`if (x < y) switch (x)`), the answer is `Unknown_Condition`.
+  that have nothing to do with the bits that the target depends on do not matter. All others should be used, or the list
+  can be too long. One that also depends on something that the target does not depend on (`if (x < y) switch (x)`) cannot be:
+  see "Checks that are left out".
   Higher bits of the same unknown are the exception: avr-gcc doubles a 16-bit index in 16 bits, which loses bit 15,
   but the check looks at it. They are tried out with the rest.
   The edge of a `switch` that already has its targets is a condition like that of a branch: in its case, its target is
-  the address of the case. A condition on a phi, or on what is loaded from data memory at an address, is refused as well
+  the address of the case. A condition on a phi, or on what is loaded from data memory at an address, is an `Unknown_Condition`
   if the phi or the address is made from the unknown (`if (ok[x]) switch (x)`): it says something about x, but not what.
   A condition that depends on nothing unknown is always looked at, so an assumed zero that contradicts a check gives no list.
 * **Something must limit the length of every table**, or the walk would go on behind its end. That is either a
@@ -732,8 +733,8 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   switch that pushes the address of the case and returns to it (`push; push; ret`, avr-gcc -O0 on devices without
   `jmp`) counts as a return and is not looked at. `& 0xFF` on a wider value counts as a mask, although it can be only
   a cast. A `switch` over a `uint32_t`
-  is an `Unknown_Condition`, as only the check looks at the upper bytes. So is, as `Unlimited`, one over a `uint32_t` that was
-  computed from less: a cut can have 16 bits that matter, and so can the unknowns and tables that it is made from.
+  is an `Unknown_Condition`, as only the check looks at the upper bytes, and nothing else is a limit. So is, as
+  `Unlimited`, one over a `uint32_t` that was computed from less: a cut can have 16 bits that matter, and so can the unknowns and tables that it is made from.
   Two switches in one function that share a jump (`__tablejump2__`) stay unknown, as the index there is a phi, of which
   nothing is known. A target that depends on nothing unknown is no table and is refused, too: the jump of
   `__prologue_saves__` goes back to each caller.
@@ -777,10 +778,26 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
     follow the convention: the register is unknown after a call, and a switch that needs it is refused.
   * Nothing is assumed about what an ordered write (`arch.Register.write_orders_memory`) leaves, about memory, or about the
     way back from an unknown jump.
+* **Checks that are left out:** what `x < y` or `x != y` turns away depends on y, which nobody knows. If both attempts end with
+  `Unknown_Condition`, they are made again without such checks. The others must limit the table by themselves, by the same rules. The
+  source of the answer is `Heuristic` then, so `-no-heuristic` takes the list away, and the note names the check by the address of its branch:
+  `leaves out the check at 0x0152`, or the first 8 and how many more there are.
+  * The compiler's own check of a `switch` is one of the others, so for `if (x < y) switch (x)` the list is right. **It is too
+    long if the check that is left out is the tighter one,** like that of n in `if (x < 100 && x < n) goto *table[x]`. In the random programs of
+    `tables_random_checks_left_out` that is so for 472 of 1765 lists (27 %), and 263 of these are at least twice as long as the table. None
+    misses an entry. These programs have 1 to 4 checks, at least one of them with a y (`<`, `<=`, `>=`, `!=`, a sum or a difference), the
+    others mostly `x < n` with n up to 40, and every third a mask of 3 to 6 bits. y is one of up to 40 numbers in a row that begin at 0 to 3, and
+    the table has exactly the entries that this leaves. Real programs have such a table far less often.
+  * If only a check like that is there, the jump stays unknown, with the first reason: `Unknown_Condition`.
+  * One that only needs an assumed zero, like `cpc r25, r1`, is not left out: the attempt with zeros uses it.
+  * A check of something that is made from the index, through a phi or a load (`if (ok[x])`), is never left out. In the
+    reviews, lists without one were wrong too often.
+  * For `if (x < 5) goto *table[x & 15]` over an int, the upper byte of x is such a y: the target does not depend on it. The
+    check is left out, and the mask gives 16 entries.
 * **No list is `Proven`.** Nothing in the file says how long a table is. The length is taken from the checks and
   masks before it, and in rare cases these are weaker than the table is long, so that what lies behind it counts, too. So
-  the source of an answer is `Calling_Convention`, or that of a weaker `Location_Value` fact that it needs. A stronger one,
-  also the user's, does not raise it.
+  the source of an answer is `Calling_Convention`, or that of a weaker `Location_Value` fact that it needs, or `Heuristic` if a check
+  is left out. A stronger fact, also the user's, does not raise it.
 * If the function has **another exit to somewhere unknown**, control could come back from there behind the conditions.
   The result then says that it assumes otherwise (`unknown_ways`). With two switches in a row that is so only until both
   have their targets. What is assumed for the other list is not named.
@@ -800,12 +817,14 @@ every computed jump without targets, adds facts, and starts over, until a round 
 reasons for all of this:
 
 * **All functions that have the jump are asked,** each with its own form. The fact is the union of their lists, has the
-  weakest of their sources, and its note names everything that one of them assumed. If one refuses, there is no fact.
+  weakest of their sources, and its note names everything that one of them assumed or left out. If one refuses, there is no fact.
 * **Every fact is checked again** on the functions that it leads to. The loop ends only when `find` gives exactly the list,
   source and note of every fact, on forms with the cases of all jumps. A list that got longer replaces the old one. A fact
-  without an answer is dropped, and its jump stays unknown for the rest of the update.
+  without an answer is dropped, and its jump stays unknown for the rest of the update. So does one whose source goes to and fro between
+  one that is switched off and one that is not: the cases can lead back and make a check useless that was needed without them.
 * The note names all that this answer assumes: always "its index is limited to its length", and where it is needed also `r1 = 0`,
-  `eind = 0` and "no way back from unknown code". `r1 = 0` is about the entry of the function, `r1 = 0 after calls` about calls, and
+  `eind = 0`, "leaves out the check at 0x0152" and "no way back from unknown code". `r1 = 0` is about the entry of the
+  function, `r1 = 0 after calls` about calls, and
   `r1 = 0 also after calls` about both. If facts give two numbers, both are named: `r1 = 1, r1 = 0 after calls`. `-facts` shows it:
 
   ```

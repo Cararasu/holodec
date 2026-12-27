@@ -508,14 +508,14 @@ Steps 1 to 7 are done.
   It needs targets per function, i.e. a `Jump_Targets` fact with the function in its key, or a copy of such a stub in
   each caller.
 - **Jump tables that are not found:** a switch over one byte with more than 127 cases, one whose range the compiler knew
-  without a check (`x % 5`), one that is also behind a check against another variable (`if (x < y)`), one over a
+  without a check (`x % 5`), one that is also behind a check of something that is read with its index (`if (ok[x])`), one over a
   `uint32_t`, and two switches in one function that share the jump of `__tablejump2__`. The jump stays
   unknown, which is reported. `src/README.md`, "Jump tables", has all limits.
 - **Time for deeply nested jump tables:** every switch that is only reached through a case of another one takes a run of
   the whole analysis more, up to 63 deep. Beyond that the program gets no jump table at all. The time is also quadratic in
   the switches of one function. And every change of a fact finds all tables anew.
 - **`Proven` means proven from the facts in effect:** a no-return claim can rest on a jump table, which always assumes
-  something (its source is `Calling_Convention`), or on a wrong `User` fact about a jump, and does not say so. Accepted
+  something (its source is `Calling_Convention`, or even `Heuristic`), or on a wrong `User` fact about a jump, and does not say so. Accepted
   for now. A source or a note that carries the weakest assumption on would need the claims to know which facts they
   rest on.
 - **r1 and EIND after a call:** jump tables that need it take them to be 0 there, as avr-gcc's convention says. If the
@@ -526,6 +526,10 @@ Steps 1 to 7 are done.
   computed from parts and then checked (`switch (lo * 4 + hi)`), too, which is taken as one number whatever it is made of.
   They are noticed only if one cannot be lifted or a target lies in the bytes that were read. So no list is `Proven`: the
   source is `Calling_Convention`, and the note says that the index is taken to be limited to the length.
+- **Checks that a jump table does without:** a check against something unknown (`if (x < y)`) cannot be tried out. If the other
+  checks are a limit, the list is what these leave, with the source `Heuristic` and a note that names the check. It is too
+  long if that one was tighter: 27 % of the lists in random programs that are made for it, see `src/README.md`. The
+  ranges of 5.3 can say more about y.
 - **Only "does not return" is claimed:** a function that returns gets no fact, so the analysis
   cannot overrule a wrong "does not return" from a source below `Proven`. None adds one today;
   revisit with an ABI or heuristic producer (`abort`, `exit`).
