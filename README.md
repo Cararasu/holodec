@@ -73,6 +73,11 @@ the blocks; "Reset layout" puts them back. If two pages move blocks of the same 
 where all blocks of the function are on that page. Blocks that are gone because of a new fact are where you had put them if
 you take the fact back, unless you have used "Reset layout" meanwhile.
 
+"SSA" shows a function in SSA form, as `holodec -ssa` prints it: every value has a name of its own. Click on a name to
+mark where the value is defined and used; beside the code is what is known about it. With the keyboard the arrow keys
+left and right go to the names in a line, and Enter marks. Escape takes the mark away. "Complete" also shows what the
+short text leaves out, such as flags that nothing uses. The text is still long, as nothing is simplified yet.
+
 There are two kinds of blocks. The page of a function shows the function's own: they end only where this function
 jumps. The blocks of the whole program are also split where any other function jumps in, so there can be more of them
 for the same code. `vfprintf` in `workingdir/fibrec.elf` has 2 of its own, and 3 in the whole program.

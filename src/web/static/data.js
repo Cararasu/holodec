@@ -22,7 +22,7 @@ export async function ask(path, options = {}) {
 	return body;
 }
 
-// Fetches everything but the functions' own blocks and the IR, which come when they are needed.
+// Fetches everything but the functions' own blocks, the IR and the SSA forms, which come when they are needed.
 export async function load() {
 	for (let tries = 0; tries < 5; tries++) {
 		const [program, facts, first] = await Promise.all(

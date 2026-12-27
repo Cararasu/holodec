@@ -261,7 +261,8 @@ rejected (test).
       call result to its SSA value, also for copies and constants, and for every value the
       instructions it comes from. Passes change values only through one `replace` that carries
       this along; the validator checks that no place is lost.
-- [x] `-ssa` in the CLI. The website shows SSA only once it is simplified (phase 5).
+- [x] `-ssa` in the CLI. The website shows it, too, as a view of a function beside the listing and
+      the graph. Phase 5 makes it readable.
 - [x] Jump tables: recognised on SSA, they give `Jump_Targets` facts, which flow back into L2.
       (Package `tables`. In 14 of the 15 builds of switch_dense all 20 targets are found; the 15th has
       no computed jump, see "Unknown exits" below.)

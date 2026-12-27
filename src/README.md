@@ -1,8 +1,8 @@
 # holodec (Odin rewrite)
 
 Layered decompiler. Layers 0 to 2 exist for classic AVR; layer 2 is the fact store and function
-composition. Of layer 3 there is the construction of the SSA form, which `-ssa` prints and in which the targets of
-jump tables are found, and its validator and interpreter, which only the tests use yet.
+composition. Of layer 3 there is the construction of the SSA form, which `-ssa` prints, the website shows, and in
+which the targets of jump tables are found, and its validator and interpreter, which only the tests use yet.
 
 ```
 L0  loader   file -> memory map, entry points, symbols                 (Intel HEX, ELF32)
@@ -19,7 +19,8 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              manifest; imports no other package of holodec
     session  the library for programs built on holodec: open, change facts,
              update, save
-    export   what a session has found as JSON; only reads a session
+    export   what a session has found as JSON; only reads a session, but
+             for its cache of SSA forms
     strict_json  reads JSON of a known form token by token, for input that others
              can write
     web      the website: requests and answers as plain data, and the server that
@@ -1165,11 +1166,13 @@ new states; `place.js` has the address and all links, `data.js` what the server 
 `details.js` the right side, `dom.js` making elements. For the graph `graph.js` says where blocks and lines go,
 `drawing.js` draws them and moves blocks, `moves.js` keeps and saves positions. `ssa.js` shows a function in SSA form.
 
-* **All state is in the address:** `#f=ENTRY&i=INSTRUCTION` or `#l=ADDRESS`, `&ir=1`, `&view=graph`, `&view=ssa`, `&all=1` (the complete text of the SSA form). Addresses are parsed as
+* **All state is in the address:** `#f=ENTRY&i=INSTRUCTION` or `#l=ADDRESS`, `&ir=1`, `&view=graph` or `&view=ssa`, `&all=1`
+  (the complete text of the SSA form). Only the marked value of the SSA view is not. Addresses are parsed as
   numbers before they are used. Selecting an instruction replaces the entry in the history, links add one. How far the
   code was scrolled is kept in the entry, too.
-  What was selected while an answer was on its way is written to the address first, and `draw` reads that again before it shows the answer.
-  Going back before the answer is there leaves the page as it is, with what was selected meanwhile; a link leads to what it says.
+  What was selected while an answer was on its way is written to the address first, and `draw` reads that again before it
+  shows the answer. Going back before the answer is there leaves the page as it is, with what was selected meanwhile; a link
+  leads to what it says.
 * **Text from the server** becomes a text node in `el`, or goes through `show`: control characters and those that
   change the direction are shown as `\x01` and `\u202e`, and the backslash is doubled, as in `write_decision`; so are characters that cannot be
   seen. A function whose name starts with a digit or is 4 or more hexadecimal digits is `0x010c (at 0x0104)`, and its name never
@@ -1181,8 +1184,26 @@ new states; `place.js` has the address and all links, `data.js` what the server 
   The listing is needed as a whole because only its blocks say which functions share an instruction.
 * **The function view shows `functions[].blocks`, the whole program `listing.blocks`,** so one block of a function
   can be several there. "partly shared" is a block that others have only a part of.
-* **The listing and the graph of a function** have their rows from `instructionRow`, so selecting, arrow keys and scrolling to an
-  instruction are the same code in `app.js`.
+* **All views** have their rows from `codeRow` (the listing and the graph by way of `instructionRow`), so selecting, arrow keys and
+  scrolling to an instruction are the same code in `app.js`.
+* **The SSA view** shows the blocks, lines and pieces of `/api/ssa` as they are and parses no text. It relies only on the
+  format, so it stays when the SSA form is simplified. If there is no form, it says why.
+  * Blocks have their number (`b3`), with links to the blocks before and after them. The names of values are bold, but not those of
+    constants. Lines have the address of their instruction; it is shown once if the next lines come from it, too. A line without one,
+    like a phi, belongs to the start of its block.
+  * "Complete" switches to the text of `-ssa=all`. "IR" means nothing here and is hidden, but stays as it was for the other views.
+  * The selected instruction is kept when the view changes. Several lines can come from one: its first one is selected
+    (`rowsByInstruction`), and the others are highlighted, too. For one without a line it is the first line of the nearest
+    instruction before it in its block that has one, or else the first of the block, and the right side says so.
+  * A click on the name of a value marks it wherever the text has it, its definition most strongly. A second click on it, a click on
+    a line or another value, or Escape takes the mark away. Without a mouse: up and down go to a line, left and right to the names
+    and links in it, and Enter or Space marks the value or takes the mark away.
+  * The right side then shows the name, what the value is if it is a constant, a phi or there at the entry, its width or the
+    space whose contents it is, the register, a link to its definition, how often this text uses it, and the instructions it
+    comes from, as links into the listing.
+  * Names and numbers of values are good for one answer only. So the mark is gone when the view, "Complete" or the state of the
+    project changes. A link to a block knows its line (`goalOf`), but the address gets only the instruction, as several blocks can
+    start with the same one.
 * **The graph has the function's own blocks** as elements, and the lines behind them as SVG. The namespace comes from the
   `<svg>` in `index.html`, as no script may have an address in it. What no line can show (tail calls, unknown targets, code
   that could not be read) is said below the block.
@@ -1212,8 +1233,16 @@ new states; `place.js` has the address and all links, `data.js` what the server 
 ### The server
 
 `src/web/serve.odin` is the only file that uses `core:http/server`: `web.listen`, `serve`, `shutdown` and
-`destroy`. The program is `holodec-web/main.odin`; `tools/web/smoke.py` runs it in CI,
-and `tools/web/check_page.py` compares what a browser shows with the export.
+`destroy`. The program is `holodec-web/main.odin`; `tools/web/smoke.py` runs it in CI, and
+`tools/web/check_page.py` checks the page in Chrome or Edge without a window. Without a browser it checks nothing and says so,
+which is an error in CI.
+
+* It compares the listing, the graph and the SSA form (short and complete) of some functions with the export and `/api/ssa`:
+  the page is read as a tree after its scripts have run.
+* It uses the SSA view as a user does, with real clicks and keys, in three browsers at the same time: changing
+  the view, marking, links, going back, "Complete", answers that come late, and projects that change meanwhile.
+  `tools/web/devtools.py` drives the browser for that over its debugging protocol, with only the standard
+  library of Python.
 
 * **One thread:** `listen`, `serve` and `destroy` are called on the thread of the session, and requests are
   answered there one after the other. A changed project is loaded there, too, so others wait for that long.
