@@ -749,7 +749,8 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   `x < 9` leaves lie apart, but the values of x do not. What the index is made of can have its bits in another order, like the two
   bytes of an int or `y = (x & 3) * 8 + (x >> 2)`. The order shows in the address: what a bit adds to it ends with one zero more
   than what the bit below adds, also if the entries have 3 or 257 bytes. So `y < 5` limits `table[y]`, and `x < 5` does not: it
-  leaves 0, 8, 16, 24 and 1. If two bits would have the same place, as in `table[x ^ (x >> 1)]`, no check of x is a limit.
+  leaves 0, 8, 16, 24 and 1. What is added or xored before the bits change places does not count for the order: then a check that leaves
+  one piece of x can leave two of the index. If two bits would have the same place, as in `table[x ^ (x >> 1)]`, no check of x is a limit.
 * **Checks with gaps** do not count even if they are a limit, like one of `lo ^ hi`, of `x ^ 3` or of `swap(x)` in front of
   `table[x]`. They only take values away from a list that another check limits.
 * **A list can be too long** if the only thing that limits the table is weaker than the table, and nothing in the file tells.

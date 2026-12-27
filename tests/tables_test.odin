@@ -2060,6 +2060,8 @@ tables_check_with_gaps :: proc(t: ^testing.T) {
 		// j != 0 goes around, as 255 is followed by 0. It and j < 128, both no limit alone, leave 127.
 		look(t, table, 0x17, from(0, 16, 1), index, do_ops(op(.Ne, reg(C), reg(J), k(0))), branch(0x14), ret(), below(J, 128), branch(0x17), ret(), dispatch(J))
 		look(t, table, 0x17, nil, index, do_ops(op(.Ne, reg(C), reg(J), k(9))), branch(0x14), ret(), below(J, 128), branch(0x17), ret(), dispatch(J))
+		// j / 128 == 0 is the same as j < 128, but nobody works out which bits a division looks at.
+		look(t, table, 0x17, nil, index, do_ops(op(.UDiv, tmp(9), reg(J), k(128)), op(.Eq, reg(C), tmp(9), k(0))), branch(0x14), ret(), do_ops(op(.Ne, reg(C), reg(J), k(0))), branch(0x17), ret(), dispatch(J))
 	}
 
 	// The index is j with its halves swapped: a check of that is a limit, one of j is none.
@@ -2082,6 +2084,15 @@ tables_check_with_gaps :: proc(t: ^testing.T) {
 	for &v, i in twice do v = 0x40 + u8(i / 2 % 16)
 	look(t, twice, 0x16, {0x40, 0x41, 0x42, 0x43, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B}, from_8000, branch(0x13), ret(), not_8, branch(0x16), ret(), doubled)
 	look(t, twice, 0x16, from(0, 12, 1), nop(), nop(), nop(), both_ways, branch(0x16), ret(), doubled)
+
+	// The index is h:l without the highest bit of each, 8 bits. Each check looks at one of these two bits, and lets everything through if it is 1:
+	// index != 200 or that of h, and index < 10 or that of l. For the second one, the bit of h is what makes no difference.
+	halves := []ir.Op{op(.Extract, tmp(1, 4), reg(L), k(0)), op(.Extract, tmp(2, 4), reg(H), k(0)), op(.Concat, tmp(3), tmp(1, 4), tmp(2, 4))}
+	or_top :: proc(halves: []ir.Op, c: ir.Op_Code, n: u64, top: arch.Reg_Id) -> []ir.Op {
+		return slice.concatenate([][]ir.Op{halves, {op(c, tmp(4, 1), tmp(3), k(n)), op(.Extract, tmp(5, 1), reg(top), k(4)), op(.Or, reg(C), tmp(4, 1), tmp(5, 1))}}, context.temp_allocator)
+	}
+	of_halves := indexed(tmp(6, 16), halves[0], halves[1], halves[2], op(.ZExt, tmp(6, 16), tmp(3)))
+	look(t, table, 0x16, nil, or_top(halves, .Ne, 200, H), branch(0x13), ret(), or_top(halves, .ULt, 10, L), branch(0x16), ret(), of_halves)
 
 	// Two tables with one index. In the second one, j < 10 leaves every third entry, and j < 2 two that are far apart. With -4 <= j < 4 and
 	// j as an unsigned number, 252 to 255 are at the end of the table.
@@ -2422,6 +2433,15 @@ tables_cuts :: proc(t: ^testing.T) {
 			load(CODE, tmp(6), tmp(5, 16)), op(.And, tmp(7), tmp(1), tmp(6)), op(.ZExt, tmp(8, 16), tmp(7)), jump_to(tmp(8, 16)))
 		narrow := do_ops(op(.ZExt, tmp(0, 16), reg(U)), op(.ZExt, tmp(1, 16), reg(QL)), op(.Add, reg(W), tmp(0, 16), tmp(1, 16)))
 		check(t, .Unlimited, SAME, 0x14, narrow, below_16(12), branch(0x14), ret(), two)
+	}
+	// j is 0, 1 or 2, plus 0, 6 or 12, and both tables have it as index, the second one 41 * j. There, the values below 3 are nearly as far apart as all
+	// that there are, from 12 * 41 = -20 to 82.
+	small := do_ops(op(.And, tmp(0), reg(I), k(1)), op(.Extract, tmp(1, 1), reg(I), k(1)), op(.ZExt, tmp(2), tmp(1, 1)), op(.Add, tmp(3), tmp(0), tmp(2)), op(.Extract, tmp(4, 1), reg(I), k(2)), op(.ZExt, tmp(5), tmp(4, 1)),
+		op(.Extract, tmp(6, 1), reg(I), k(3)), op(.ZExt, tmp(7), tmp(6, 1)), op(.Add, tmp(8), tmp(5), tmp(7)), op(.Mul, tmp(9), tmp(8), k(6)), op(.Add, reg(J), tmp(3), tmp(9)))
+	for factor in ([]u64{1, 41}) {
+		tables_of_j := do_ops(op(.ZExt, tmp(0, 16), reg(J)), op(.Add, tmp(1, 16), tmp(0, 16), k(TABLE, 16)), load(CODE, tmp(2), tmp(1, 16)), op(.Mul, tmp(3), reg(J), k(factor)), op(.ZExt, tmp(4, 16), tmp(3)), op(.Add, tmp(5, 16), tmp(4, 16), k(TABLE + 0x800, 16)),
+			load(CODE, tmp(6), tmp(5, 16)), op(.And, tmp(7), tmp(2), tmp(6)), op(.ZExt, tmp(8, 16), tmp(7)), jump_to(tmp(8, 16)))
+		check(t, factor == 1 ? .None : .Unlimited, SAME, 0x14, small, below(J, 3), branch(0x14), ret(), tables_of_j)
 	}
 	// Both bytes of an entry, and both limited.
 	word := do_ops(op(.Add, tmp(0, 16), reg(W), reg(W)), op(.Add, tmp(1, 16), tmp(0, 16), k(TABLE, 16)), load(CODE, tmp(2), tmp(1, 16)), op(.Add, tmp(3, 16), tmp(1, 16), k(1, 16)), load(CODE, tmp(4), tmp(3, 16)), op(.And, tmp(5), tmp(2), tmp(4)), op(.ZExt, tmp(6, 16), tmp(5)), jump_to(tmp(6, 16)))
