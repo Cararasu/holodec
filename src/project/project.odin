@@ -371,14 +371,22 @@ Save :: struct {
 	change:    Layout_Change,
 }
 
-// Tries for up to `wait`.
+// Tries for up to `wait`. With `overwrite`, a try can also find that a file has appeared, or that the one to save over is gone. Nobody
+// has to be waited for then, so the next try comes at once, whatever time is left. That happens once: if the file comes
+// and goes, it is like one that is in use.
 @(private = "file")
 save_until :: proc(s: ^Save, wait: time.Duration) -> (err: Error) {
 	start := time.tick_now()
 	locked: Error
+	changed_over := false
 	for {
 		retry: bool
+		replace := s.replace
 		if retry, err = try_save(s); !retry do return err
+		if s.replace != replace && !changed_over {
+			changed_over = true
+			continue
+		}
 		// Once somebody was seen to use the file, a "denied" at the end is about that as well.
 		if err.kind == .Locked do locked = err
 		if !pause(start, wait) do return locked.kind != .None ? locked : err

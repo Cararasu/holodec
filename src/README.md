@@ -1469,7 +1469,8 @@ Package `session` decides which file that is.
   `read_seen` reads only what is compared, and `seen_equal` compares it, for a look without a save.
 * **Waiting.** While another program uses the file, `write` and `write_layout` try again every 5 to 15 ms for 1 s in all
   (`wait`), then the error is `.Locked` and nothing was saved. `read` does not wait, `session.open`
-  does. On Windows a file or folder that may not be written to also takes that second until its
+  does. With `overwrite`, if a file appears where there was none, or the one that was there is gone, `write` tries again
+  once at once, however much of the time is left. On Windows a file or folder that may not be written to also takes that second until its
   `.Write_Failed`.
 * **A lock of our own on Windows.** `core:archive` locks the project and its temporary file, but on
   Windows it has to give up both locks just before the rename. So there each of the two also holds

@@ -281,7 +281,7 @@ container_write_errors :: proc(t: ^testing.T) {
 Intruder :: struct {
 	backing: mem.Allocator,
 	path:    string,
-	data:    []byte,
+	data:    []byte, // nil for a junction that leads nowhere
 	done:    bool,
 }
 
@@ -289,7 +289,7 @@ Intruder :: struct {
 intruder_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	i := (^Intruder)(data)
 	if mode != .Free && !i.done {
-		i.done = os.write_entire_file(i.path, i.data) == nil
+		i.done = i.data == nil ? make_dangling_junction(i.path) : os.write_entire_file(i.path, i.data) == nil
 	}
 	return i.backing.procedure(i.backing.data, mode, size, alignment, old, old_size, loc)
 }
@@ -313,17 +313,80 @@ container_file_that_appears_during_a_write :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(data), "mine")
 	testing.expect(t, !os.exists(PATH + "-temp"), "a temporary file is left")
 
-	// With `overwrite` it is saved over, if it is a project.
+	// With `overwrite` it is saved over, if it is a project, also if there is no time left.
 	other := small_project(t, PATH)
 	defer delete(other)
 	os.remove(PATH)
 	intruder = Intruder{context.allocator, PATH, other, false}
 	c.device = "atmega8"
-	err = project.write(PATH, &c, &seen, mem.Allocator{intruder_proc, &intruder}, overwrite = true)
+	err = project.write(PATH, &c, &seen, mem.Allocator{intruder_proc, &intruder}, overwrite = true, wait = 0)
 	defer project.seen_destroy(&seen)
 	testing.expect(t, intruder.done, "no file has appeared, so this tests nothing")
 	testing.expectf(t, err.kind == .None && c.revision == 2, "revision %d: %s", c.revision, error_text(err))
 	expect_clean(t, PATH)
+}
+
+// A file to save over that disappears during the save. `write` calls nothing of the test between the
+// look for the file and the opening of it, so a junction to a folder that does not exist takes its
+// place: it is there for the look, and when it is opened there is nothing. Elsewhere there is nothing
+// like it: on Linux a link that leads nowhere is not there for the look either.
+@(test)
+container_file_that_disappears_during_a_write :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		PATH :: "build/container_disappears.holodec"
+		os.remove(PATH)
+		defer os.remove(PATH)
+		c := small_contents()
+		seen: project.Seen
+
+		// A new file is tried at once, also if there is no time left. Windows denies that, as the junction
+		// is still there. Without that try the error would be Changed_On_Disk.
+		if !testing.expect(t, make_dangling_junction(PATH), "no junction, so this tests nothing") do return
+		err := project.write(PATH, &c, &seen, overwrite = true, wait = 0)
+		denied: os.Error = .Permission_Denied
+		testing.expectf(t, err.kind == .Write_Failed && err.cause == archive.Error(denied), "got %s", error_text(err))
+
+		// Here it appears first. The try to save over it is the one more that there is, so no new file is
+		// tried after it. Two programs that go on like that could keep `write` busy forever.
+		os.remove(PATH)
+		intruder := Intruder{context.allocator, PATH, nil, false}
+		err = project.write(PATH, &c, &seen, mem.Allocator{intruder_proc, &intruder}, overwrite = true, wait = 0)
+		testing.expect(t, intruder.done, "no junction has appeared, so this tests nothing")
+		testing.expectf(t, err.kind == .Changed_On_Disk && err.revision == 0, "got %s", error_text(err))
+		testing.expect(t, !seen.exists && seen.manifest == nil && c.revision == 0, "an error has changed something")
+		testing.expect(t, !os.exists(PATH + "-temp"), "a temporary file is left")
+	}
+}
+
+// Windows only. A junction needs no special rights there, unlike a symbolic link.
+@(private = "file")
+make_dangling_junction :: proc(path: string) -> bool {
+	when ODIN_OS == .Windows {
+		Mount_Point :: struct {
+			tag:                        u32,
+			length, reserved:           u16,
+			name_offset, name_length:   u16,
+			print_offset, print_length: u16,
+			names:                      [64]u16,
+		}
+		NAME :: `\??\C:\holodec-no-such-folder`
+
+		// The name and an empty one to show, each with a zero behind it.
+		data := Mount_Point{tag = win32.IO_REPARSE_TAG_MOUNT_POINT, name_length = 2 * len(NAME), print_offset = 2 * len(NAME) + 2}
+		for ch, i in NAME do data.names[i] = u16(ch)
+		data.length = u16(offset_of(Mount_Point, names) - offset_of(Mount_Point, name_offset)) + data.print_offset + 2
+		size := u32(offset_of(Mount_Point, name_offset)) + u32(data.length)
+
+		if os.make_directory(path) != nil do return false
+		flags := u32(win32.FILE_FLAG_BACKUP_SEMANTICS | win32.FILE_FLAG_OPEN_REPARSE_POINT)
+		folder := win32.CreateFileW(win32.utf8_to_wstring(path), win32.GENERIC_WRITE, 0, nil, win32.OPEN_EXISTING, flags, nil)
+		if folder == win32.INVALID_HANDLE_VALUE do return false
+		defer win32.CloseHandle(folder)
+		returned: u32
+		return bool(win32.DeviceIoControl(folder, win32.FSCTL_SET_REPARSE_POINT, &data, size, nil, 0, &returned, nil))
+	} else {
+		return false
+	}
 }
 
 // A rename that is refused after everything has been written. On Windows this name is a stream of the
