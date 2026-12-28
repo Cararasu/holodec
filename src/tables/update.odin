@@ -76,6 +76,7 @@ Loop :: struct {
 	fs:      ^facts.Store,
 	reads:   facts.Read_Set, // of all searches. Nobody asks if it is stale: every change starts from nothing
 	jumps:   map[u64]Jump,
+	done:    Done, // by all searches
 	// The answers about the functions as they are. A function that is built again loses its own. What `find` reads
 	// besides the function are Location_Value facts, which nobody changes during an update.
 	answers: map[Ask]Result,
@@ -218,6 +219,7 @@ update :: proc(u: ^Updater, a: ^functions.Analysis, s: ^blocks.Store, fs: ^facts
 		built   = make(map[u64]bool, ka),
 	}
 	facts.read_set_init(&l.reads, ka)
+	done_init(&l.done, ka)
 
 	facts.retract_by_producer(fs, u.producer) // cannot fail, the producer is ours
 	err := run_functions(&l)
@@ -638,7 +640,7 @@ ask :: proc(l: ^Loop, open: []Open, ka: runtime.Allocator) {
 		}
 		last = o
 		r := Result{refusal = .No_Jump}
-		if form != nil do r = find(form, l.s, l.fs, &l.reads, o.jump, ka)
+		if form != nil do r = find(form, l.s, l.fs, &l.reads, o.jump, ka, done = &l.done)
 		if r.refusal != .None do refused[o.jump] = true
 		l.answers[Ask{fn.entry, o.jump}] = r
 	}

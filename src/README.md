@@ -29,8 +29,8 @@ L3  ssa      one function in SSA form: values, places in the program, printer,
              validator, interpreter
     tables   where a computed jump goes, found on the SSA form (tables.odin), what
              limits a table (limits.odin), whether somebody has chosen its end
-             (chosen_end.odin), and the loop that makes facts of that for
-             layer 2 (update.odin)
+             (chosen_end.odin), what has been calculated already (done.odin), and
+             the loop that makes facts of that for layer 2 (update.odin)
 L3+          simplification, signatures, AST: not written yet
 ```
 
@@ -1028,7 +1028,9 @@ reasons for all of this:
     it, right before the jump. Each way limits the index, but no check holds for the phi of both, so `find` says
     `Unlimited`. These switches stay unknown.
   * A site needs an SSA form of a copy of its function in every round, and what has no list at the end is asked again and
-    again.
+    again. `find` does the same calculation only once in an update, also for several functions (`src/tables/done.odin`).
+    That is where the time went with many functions that share jumps: a program of 170 such functions took 22 s with
+    -o:speed, and now takes 1.3 s.
   * **`MAX_SHARED` does not bound the time.** It counts what is known before a run of `functions.update`, so it works one
     round late if that run finds many more functions with the same jump. How long that takes depends on the
     code. In a debug build, with a first switch whose 8 cases call all the other functions: about 9 s for 100 functions and

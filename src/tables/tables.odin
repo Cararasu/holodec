@@ -7,7 +7,8 @@
 // Assumed without a check: the program does not write to its code space.
 //
 // This file has the search itself: `find` and its attempts, the calculation, the conditions, and trying all combinations. limits.odin finds
-// out where a table ends, chosen_end.odin whether somebody has chosen that end, and update.odin makes facts of the answers.
+// out where a table ends, chosen_end.odin whether somebody has chosen that end, done.odin remembers what has been calculated, and update.odin
+// makes facts of the answers.
 package tables
 
 import "base:runtime"
@@ -155,11 +156,11 @@ sort_assumed :: proc(list: []Assumption, a: ^arch.Architecture) {
 //
 // The answer is about this function: another one can share the jump and come to it with other values.
 //
-// `any_size` is for tests of the calculation: it does not ask what limits the table.
-find :: proc(f: ^ssa.Function, s: ^blocks.Store, fs: ^facts.Store, rs: ^facts.Read_Set, jump: u64, allocator := context.allocator, any_size := false) -> (r: Result) {
+// `any_size` is for tests of the calculation: it does not ask what limits the table. `done` changes nothing but the time.
+find :: proc(f: ^ssa.Function, s: ^blocks.Store, fs: ^facts.Store, rs: ^facts.Read_Set, jump: u64, allocator := context.allocator, any_size := false, done: ^Done = nil) -> (r: Result) {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
-	x := Search{f = f, s = s, any_size = any_size}
+	x := Search{f = f, s = s, any_size = any_size, done = done}
 	{
 		context.allocator = virtual.arena_allocator(&scratch)
 		at, target, found := find_jump(f, jump)
@@ -325,7 +326,7 @@ Condition :: struct {
 }
 
 // What `settle` knows about a value.
-@(private = "file")
+@(private)
 State :: enum u8 {
 	Not_Looked_At,
 	Open, // no argument has said anything yet
@@ -350,6 +351,7 @@ Search :: struct {
 	f:            ^ssa.Function,
 	s:            ^blocks.Store,
 	any_size:     bool,
+	done:         ^Done, // or nil
 	target:       ssa.Value_Id,
 	unknown_ways: bool,
 	doms:         ssa.Dominators,
@@ -410,8 +412,6 @@ end_reserve :: proc(x: ^Search) {
 
 @(private = "file")
 attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocator) -> (r: Result) {
-	defer end_reserve(x)
-	x.reserve = {}
 	context.allocator = virtual.arena_allocator(scratch)
 	f := x.f
 	n := len(f.values)
@@ -456,20 +456,10 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	if len(x.unknowns) == 0 do return {refusal = .Not_A_Table}
 	if bits_of_target > MAX_BITS do return {refusal = .Too_Many_Unknowns}
 
-	sinks: []Sink
 	conditions: []Condition
 	targets: []u64
 	conditions, r.refusal = find_conditions(x)
-	if r.refusal == .None && !x.any_size {
-		sinks, r.refusal = find_sinks(x, cone)
-		if r.refusal == .None do r.refusal = measure(x, sinks, conditions)
-		if r.refusal == .None && x.only_type && len(x.left_out) > 0 do r.refusal = .Unlimited
-	}
-	if r.refusal == .None {
-		if x.on_reserve do x.work = 0
-		targets, r.refusal = enumerate(x, conditions, cone)
-	}
-	if r.refusal == .None do r.refusal = check_targets(x, targets)
+	if r.refusal == .None do targets, r.refusal = calculate_once(x, conditions, cone)
 	if r.refusal != .None do return
 
 	r.targets = slice.clone(targets, allocator)
@@ -489,6 +479,22 @@ attempt :: proc(x: ^Search, scratch: ^virtual.Arena, allocator: runtime.Allocato
 	}
 	sort_assumed(assumed[:], f.arch)
 	if len(assumed) > 0 do r.assumed = slice.clone(assumed[:], allocator)
+	return
+}
+
+// The targets, and x.only_type. Whatever this looks at has to be in what `calculate_once` compares.
+@(private)
+calculate :: proc(x: ^Search, conditions: []Condition, cone: []ssa.Value_Id) -> (targets: []u64, refusal: Refusal) {
+	x.reserve = {}
+	defer end_reserve(x)
+	if !x.any_size {
+		sinks := find_sinks(x, cone) or_return
+		measure(x, sinks, conditions) or_return
+		if x.only_type && len(x.left_out) > 0 do return nil, .Unlimited
+	}
+	if x.on_reserve do x.work = 0
+	targets = enumerate(x, conditions, cone) or_return
+	check_targets(x, targets) or_return
 	return
 }
 
@@ -536,7 +542,7 @@ inputs :: proc(x: ^Search, id: ssa.Value_Id) -> (list: []ssa.Value_Id, first: in
 	return list[first:], first
 }
 
-@(private = "file")
+@(private)
 Frame :: struct {
 	id:   ssa.Value_Id,
 	next: int, // the input to go to next
