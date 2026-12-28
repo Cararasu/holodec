@@ -141,9 +141,9 @@ sort_assumed :: proc(list: []Assumption, a: ^arch.Architecture) {
 // form already has cases for it. `s` is the store that the form is from; nothing is lifted into it, and the
 // file is what its frontend reads.
 //
-// First no register is assumed. If that fails and Architecture.zero_at_entry could settle an unknown, it is tried
-// again with these registers at 0 when the function is entered and after every call, or at the values that Location_Value
-// facts give, see `assumptions`. Only then are facts read, all through `rs`.
+// First no register is assumed. If Architecture.zero_at_entry could settle an unknown, it is tried again with these
+// registers at 0 when the function is entered and after every call, or at the values that Location_Value facts give, see
+// `assumptions`. Only then are facts read, all through `rs`. If both give a list, `is_better` says which one counts.
 //
 // If a condition also depends on something else (Unknown_Condition), like `x < y`, the same is done once more, and such conditions are left
 // out, see `find_conditions`. The others must limit the table by themselves then. The answer says which are missing, and its source is Heuristic:
@@ -175,12 +175,15 @@ find :: proc(f: ^ssa.Function, s: ^blocks.Store, fs: ^facts.Store, rs: ^facts.Re
 	return
 }
 
-// Without assumptions and, if these could help, with them.
+// Without assumptions and, if these could help, with them, also if there is a list already. gcc writes the upper byte of k = x - 3 as
+// `sbc r25, r1`. If r1 can be anything, k is not known to be next to x, so a check of x names no end of a table over k, and
+// one of only the lower byte lets too many through. The list of the first attempt never gets lost: what the second one does without
+// budget is a refusal.
 @(private = "file")
 both_attempts :: proc(x: ^Search, fs: ^facts.Store, rs: ^facts.Read_Set, scratch: ^virtual.Arena, allocator: runtime.Allocator) -> (r: Result) {
 	x.given = 0
 	r = attempt(x, scratch, allocator)
-	if r.refusal == .None || !x.could_assume do return
+	if !x.could_assume do return
 
 	// The caller's allocator is in the context here, as the read set can grow.
 	zeros := x.f.arch.zero_at_entry
@@ -192,7 +195,33 @@ both_attempts :: proc(x: ^Search, fs: ^facts.Store, rs: ^facts.Read_Set, scratch
 		x.given |= 1 << uint(2 * i)
 		if has_after do x.given |= 1 << uint(2 * i + 1)
 	}
-	return attempt(x, scratch, allocator)
+	assuming := attempt(x, scratch, allocator)
+	if r.refusal != .None do return assuming
+	if is_better(&assuming, &r) do r, assuming = assuming, r
+	result_destroy(&assuming, allocator)
+	return
+}
+
+// Whether the answer of the second attempt counts and not the list `first`, which assumes less and stays if both have the same targets. That is
+// so, too, if only the second one says that the type ends the list. In compiled code there is no case of that known.
+//
+// It does if its list is shorter, whatever the sources are: the entries that it does without need another number in the register. If that shorter
+// list still is a guess, the longer one only looked better because of numbers that the index never is. And it does if only its end is chosen.
+//
+// With the same conditions its list is a part of the first one, as the assumed numbers are among those that the first attempt has tried. It
+// need not be if the first one could use a check that the second one leaves out: in table[l + (h & n)], h is a part of the index only as long
+// as nobody knows that n is 0, and l < h is a check of the index only then. So a list with other targets does not count.
+//
+// Either both lists leave checks out or none does, see `find`. And one that leaves checks out never is a guess.
+@(private = "file")
+is_better :: proc(assuming, first: ^Result) -> bool {
+	if assuming.refusal != .None do return false
+	at := 0
+	for to in assuming.targets { // both are sorted
+		for at < len(first.targets) && first.targets[at] < to do at += 1
+		if at == len(first.targets) || first.targets[at] != to do return false
+	}
+	return len(assuming.targets) < len(first.targets) || (first.only_type && !assuming.only_type)
 }
 
 // What a register of Architecture.zero_at_entry holds at the entry and after a call, by the facts or else by the convention.

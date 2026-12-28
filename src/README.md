@@ -746,6 +746,8 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   neither does `(x & 0xFE) < 10`, though that would be a limit. After a sum, a mask looks at all bits through the carry:
   `((x + 1) & 0x8001) == 1` does not count because it leaves gaps. A check with a division, a remainder or a shift by an
   unknown number never counts, as nobody works out which bits these look at.
+  If gcc makes the upper byte of an int from a sign with a skip (`ldi r25, 0; sbrc r24, 7; dec r25`), that byte is a phi and could
+  be anything. So `switch ((int8_t)x + (int8_t)y)` is refused when it is written like that (`Too_Many_Unknowns`).
 * **The index is not the address.** With entries of 3 bytes and `int x`, `t[x]` can be every address of 16 bits, and those that
   `x < 9` leaves lie apart, but the values of x do not. What the index is made of can have its bits in another order, like the two
   bytes of an int or `y = (x & 3) * 8 + (x >> 2)`. The order shows in the address: what a bit adds to it ends with one zero more
@@ -765,9 +767,19 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
     the check was about what it is made from.
 * The list is refused if a target cannot be lifted, if there are more than 4096, if a load is outside of the file, and
   if a target lies in the bytes that were read as the table: then the walk has gone on into the code behind it.
-* **Assumed zeros:** if it fails, and an unknown comes from a register of `Architecture.zero_at_entry` (avr-gcc: r1 and
+* **Assumed zeros:** first nothing is assumed. If an unknown comes from a register of `Architecture.zero_at_entry` (avr-gcc: r1 and
   EIND), it is tried again with these at 0 when the function is entered and after every call. The result names the
   registers that it needed, and where.
+  * The second answer counts if the first attempt has no list, if its list is shorter, or if somebody has chosen its end and only the type
+    gives that of the first one. Otherwise the first one stays, as it assumes less, also if the second attempt has no list.
+    avr-gcc -O2 needs this: it writes the upper byte of `c - 3` as `sbc r25, r1`. If r1 could be anything, a check of c would name no end of
+    `table[c - 3]`, and for `uint8_t c = (15 - x) >> 1; if (c < 40) goto *table[c ^ 1]` there would be 40 entries instead of 8.
+  * If the shorter list is only a guess, `-no-heuristic` leaves the jump without a list, although the first attempt alone would have given
+    the longer one. That is wanted: the longer one is known to be too long if the convention holds, so it must not come back as the better answer.
+  * Code that uses r1 as data at the entry or after a call, like `table[(x & 3) | (r1 & 4)]`, gets only the targets for r1 = 0. The note names
+    that assumption.
+  * The shorter list must be a part of the longer one. With the same checks it always is. If the first attempt could use a check that the
+    second one leaves out, it need not be, and then the first one stays.
   * It counts what the callee leaves, so it does not matter what the function itself had in the register before the call. After
     any other change the register holds what was computed. `mul` leaves something unknown in r1, and the `clr r1` behind it a 0
     without an assumption. Where ways meet, all of them must give the same number.
@@ -777,8 +789,8 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
     follow the convention: the register is unknown after a call, and a switch that needs it is refused.
   * Nothing is assumed about what an ordered write (`arch.Register.write_orders_memory`) leaves, about memory, or about the
     way back from an unknown jump.
-* **Checks that are left out:** what `x < y` or `x != y` turns away depends on y, which nobody knows. If both attempts end with
-  `Unknown_Condition`, they are made again without such checks. The others must limit the table by themselves, by the same rules. The
+* **Checks that are left out:** what `x < y` or `x != y` turns away depends on y, which nobody knows. If there is no list because of
+  such a check (`Unknown_Condition`), both attempts are made again without them. The others must limit the table by themselves, by the same rules. The
   source of the answer is `Heuristic` then, so `-no-heuristic` takes the list away, and the note names the check by the address of its branch:
   `leaves out the check at 0x0152`, or the first 8 and how many more there are.
   * The compiler's own check of a `switch` is one of the others, so for `if (x < y) switch (x)` the list is right. **It is too
@@ -848,10 +860,17 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   Or only the lower byte is the index: `long k = (int8_t)x + 3; if (2 * k > 11) goto *table[(uint8_t)k]` leaves 6 to 130, but the byte goes on to 131,
   which is k = -125, and the check refuses that one. And a signed byte that is a part of a wider register ends at 127 only if the address has its sign.
   The AVR has no such registers.
+  The same if only one bit of the upper byte is made from the sign of x: with `int k = x; if (x < 0) k += 512;` for a signed byte, k is 0 to 127
+  or 384 to 511. `k > 0 && k < 200` leaves 1 to 127, where x ends, but the check refuses 384, which looks like the next number. That needs code
+  that copies the bit (`bst r24, 7; bld r25, 0`). avr-gcc writes this C with a skip (`sbrc`), so the upper byte is a phi, and the list is 1 to 199.
   Nor is it seen that a list begins at the lowest number of a signed byte y if the check is about an int made from y, and y was calculated, too:
   `int8_t y = 100 - x; int k = y + 41; if (k < 6) goto *table[k + 87]` leaves all from y = -128 on. The checks are asked by the numbers of x and of k, and neither
   begins at its lowest one there. The same if y has holes of different sizes, only one number is left, and the hole at the end of the type is wider than all others:
   `int8_t y = (x | 0x8F) * -7 - 4; if (y < -87) goto *table[y + 128]`.
+
+  The other way round, a list can be a guess although a check names its end. gcc -O2 makes `x >= 0xFFFD` of
+  `int c = -x; if (c < 1 || c > 3) return; goto *table[c - 1];` and jumps with `~x`. By the numbers of x the list ends at the highest
+  one, 0xFFFF, which is the first entry; that the check has chosen the last entry, 0xFFFD, is not seen.
 
   **The order of the checks** can matter: they are added one after the other, the last one before the jump first, until they are a limit
   with a chosen end. `x < 128 && x >= 47 && x < 129` ends at the type, but two of the three already are a limit that ends at 128. If these
@@ -1734,7 +1753,7 @@ Listed at the top of `avr/arch.odin`. The ones a reader is most likely to trip o
 * the core check is off without a known device (no `-device`, no ELF core), so then every
   decodable instruction is lifted;
 * avr-gcc keeps 0 in r1 whenever a function is entered or returns, and its startup code sets EIND to 0. Only jump tables use
-  that, and only if they need it (see "Jump tables"); the result says so. Hand-written code need not follow it, also
+  that, and only if they need it or get a better list with it (see "Jump tables"); the result says so. Hand-written code need not follow it, also
   if only the called function is hand-written, and at the entry of an interrupt handler r1 can be anything: gcc's own
   handlers clear it first, which the calculation sees;
 * `ld r26, X+` and similar cases the manual calls undefined use "loaded value wins";

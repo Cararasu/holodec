@@ -100,8 +100,9 @@ JUMP_8 := []u16{0x2FE8, 0x27FF, 0x0FEE, 0x1FFF, 0x50E0, 0x48F0, 0x9005, 0x91F4, 
 
 // A table with 0x200 + i in the first `n` entries, and what looks like others behind it. `n` = 0: a refusal. `left_out`: so many checks are left
 // out. The entries that the jump uses can begin at `first`. What lies behind the table is `behind` + 0 to 7.
+// `r1_is_0`: whether that has to be assumed, if it is asked.
 @(private = "file")
-expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.None, left_out := 0, first := 0, only_type := false, behind := u16(0x280), loc := #caller_location) {
+expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.None, left_out := 0, first := 0, only_type := false, behind := u16(0x280), r1_is_0: Maybe(bool) = nil, loc := #caller_location) {
 	image := make([]u16, 0x8000, context.temp_allocator)
 	slice.fill(image, RET)
 	copy(image, program)
@@ -111,7 +112,8 @@ expect :: proc(t: ^testing.T, program: []u16, n: int, refusal := tables.Refusal.
 	defer tables.result_destroy(&r)
 	good := r.refusal == refusal && len(r.targets) == n && len(r.left_out) == left_out && r.only_type == only_type && (refusal != .None || (left_out > 0 || only_type) == (r.source == .Heuristic))
 	for to, i in r.targets do if to != 0x400 + 2 * u64(first + i) do good = false
-	testing.expectf(t, good, "%v with %x, %v, only the type: %v, want %v with %d", r.refusal, r.targets, r.source, r.only_type, refusal, n, loc = loc)
+	if assumed, asked := r1_is_0.?; asked && len(r.assumed) != (assumed ? 1 : 0) do good = false
+	testing.expectf(t, good, "%v with %x, %v, %v, only the type: %v, want %v with %d", r.refusal, r.targets, r.source, r.assumed, r.only_type, refusal, n, loc = loc)
 }
 
 // The two switches of an ELF that avr-gcc 7.3 made from the assembler code of `switch (x & 15)` over an int and of a switch over a
@@ -275,6 +277,51 @@ tables_avr_end_of_the_type :: proc(t: ^testing.T) {
 	// x < 10, k = x + r1 and 1 <= k. If r1 can be anything, only the type ends k, and that is too far: some targets are in the table. The second
 	// attempt, with r1 = 0, must not keep the first part of that.
 	expect(t, join(words(enc_rr(MOV, 18, 24), enc_rr(ADD, 24, 1)), at_least(1), words(enc_ri(CPI, 18, 10)), otherwise_return(.Less), JUMP_8), 9, first = 1, behind = TABLE)
+}
+
+// Code of avr-gcc -O2 that uses r1 as 0 in the upper byte of an int. There is a list if r1 can be anything, too, but a worse one.
+@(test)
+tables_avr_zeros_for_a_better_list :: proc(t: ^testing.T) {
+	sign := words(enc_rr(MOV, 0, 24), enc_rr(ADD, 0, 0), enc_rr(SBC, 25, 25))
+	used := words(0x9010, 0x0100) // lds r1, 0x0100: r1 holds data then, and nothing is assumed about it
+	// int c = (int8_t)x; if ((unsigned)(c - 100) < 8) goto *table[c - 3]. The end of c - 3 is chosen only if it is known to be next to c.
+	three_less := join(sign, words(0x019C, enc_ri(SUBI, 18, 3), enc_rr(SBC, 19, 1), enc_ri(SUBI, 24, 100), enc_rr(SBC, 25, 1), 0x9708), otherwise_return(.Below), words(0x01F9), JUMP_16[1:])
+	expect(t, three_less, 8, first = 97, r1_is_0 = true)
+	expect(t, join(used, three_less), 8, first = 97, only_type = true, r1_is_0 = false)
+	// k = (int8_t)(127 - x); 100 <= k && k < 110 && k < 107 in front of table[k - 100]
+	from_127 := join(words(enc_ri(LDI, 18, 127), enc_rr(SUB, 18, 24), enc_rr(MOV, 24, 18)), sign,
+		words(0x01FC, enc_ri(SUBI, 30, 100), enc_rr(SBC, 31, 1), enc_ri(CPI, 30, 10), enc_rr(CPC, 31, 1)), otherwise_return(.Below),
+		words(enc_ri(CPI, 24, 107), enc_rr(CPC, 25, 1)), otherwise_return(.Less), JUMP_16[1:])
+	expect(t, from_127, 7, r1_is_0 = true)
+	// c = (15 - x) >> 1 as a byte, c < 40, table[c ^ 1]: c is 0 to 7 or at least 0x78, unless r1 brings in other bits.
+	half := join(words(enc_ri(LDI, 30, 15), enc_ri(LDI, 31, 0), enc_rr(SUB, 30, 24), enc_rr(SBC, 31, 1), 0x95F5, 0x95E7, enc_ri(CPI, 30, 40)), otherwise_return(.Below),
+		words(enc_ri(LDI, 24, 1), enc_rr(EOR, 30, 24), enc_rr(MOV, 24, 30), enc_ri(LDI, 25, 0)), JUMP_16)
+	expect(t, half, 8, only_type = true, r1_is_0 = true)
+	expect(t, join(used, half), 40, r1_is_0 = false)
+	// Whoever checks that r1 is not 0 does not keep the convention: then the second attempt has no list, and the first one stays.
+	expect(t, join(words(0x2011), otherwise_return(.Not_Equal), half), 40, r1_is_0 = false)
+	// k = -x for a byte, + 32 in the lower one only, 28 <= k && k < 200: that is x = 0.
+	negative := join(words(enc_ri(LDI, 25, 0), 0x9591, 0x9581, enc_rr(SBC, 25, 1), enc_ri(SUBI, 24, 0xE0)), compare_16(28), otherwise_return(.Not_Less), compare_16(200), otherwise_return(.Below), JUMP_16)
+	expect(t, negative, 1, first = 32, only_type = true, r1_is_0 = true)
+	// The same list both ways: nothing is assumed. The second one is k = x + r1; k > 0, a guess both ways.
+	expect(t, join(words(enc_ri(CPI, 24, 5)), otherwise_return(.Below), words(enc_rr(MOV, 25, 1), enc_ri(ANDI, 25, 0)), JUMP_16), 5, r1_is_0 = false)
+	expect(t, join(words(enc_rr(ADD, 24, 1), enc_ri(CPI, 24, 1)), otherwise_return(.Not_Less), JUMP_8), 127, first = 1, only_type = true, r1_is_0 = false)
+}
+
+// Answers that are not the best ones, see "Known limits" and "An end that only the type gives" in the README. They are here so that a change is noticed.
+@(test)
+tables_avr_known_limits :: proc(t: ^testing.T) {
+	// int c = -x; if (c < 1 || c > 3) return; goto *table[c - 1]. gcc checks x >= 0xFFFD and jumps with ~x. The check names the lowest x, but x ends at its
+	// highest number, which is the first entry.
+	expect(t, join(words(0x01FC, 0x95E0, 0x95F0, enc_ri(CPI, 24, 0xFD), enc_ri(SBCI, 25, 0xFF)), otherwise_return(.Same_Up), JUMP_16[1:]), 3, only_type = true)
+	// k = x - 1 for a signed byte, k < 199: k ends where x does. If only bit 8 of k is the sign, k is 0 to 126 or 0x17F to 0x1FE. Then the check
+	// refuses 0x17F, which looks like a number that comes next.
+	below_199 := join(words(enc_ri(SUBI, 24, 1), enc_ri(SBCI, 25, 0)), compare_16(199), otherwise_return(.Below), JUMP_16)
+	expect(t, join(words(enc_rr(MOV, 25, 24), enc_rr(ADD, 25, 25), enc_rr(SBC, 25, 25)), below_199), 127, only_type = true)
+	expect(t, join(words(enc_ri(LDI, 25, 0), 0xFB87, 0xF990), below_199), 127) // bst r24, 7; bld r25, 0
+	// (int8_t)x + (int8_t)y, where the upper bytes are made by sbrc and dec: they are phis, and could be anything.
+	signs := words(enc_ri(LDI, 25, 0), 0xFD87, 0x959A, enc_rr(MOV, 18, 22), enc_ri(LDI, 19, 0), 0xFD27, 0x953A)
+	expect(t, join(signs, words(enc_rr(ADD, 24, 18), enc_rr(ADC, 25, 19)), compare_16(5), otherwise_return(.Below), JUMP_16), 0, .Too_Many_Unknowns)
 }
 
 // An index of 16 bits that is made from r24 and r22 first.

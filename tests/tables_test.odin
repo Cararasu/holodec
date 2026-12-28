@@ -597,9 +597,17 @@ tables_checks_that_are_left_out :: proc(t: ^testing.T) {
 	plus_n := do_ops(op(.Add, tmp(0), reg(J), reg(N)), op(.ULt, reg(C), reg(I), tmp(0)))
 	look(t, table, 0x13, FULL[:8], {0x11}, AT_11, plus_n, branch(0x13), ret(), masked)
 	look(t, table, 0x16, FULL[:4], {0x11}, AT_11, plus_n, branch(0x13), ret(), below(I, 4), branch(0x16), ret(), to)
-	// Nor is n = 0 assumed if it works without, though that would be a shorter list.
+	// If it works without n = 0, too, that is only assumed for a shorter list.
 	either_n := indexed(tmp(3, 16), op(.And, tmp(0), reg(I), k(1)), op(.And, tmp(1), reg(N), k(2)), op(.Or, tmp(2), tmp(0), tmp(1)), op(.ZExt, tmp(3, 16), tmp(2)))
-	look(t, table, 0x13, FULL[:4], {0x11}, AT_11, i_j, branch(0x13), ret(), either_n)
+	look(t, table, 0x13, FULL[:2], {0x11}, AT_ENTRY + AT_11, i_j, branch(0x13), ret(), either_n)
+	look(t, table, 0x13, FULL[2:4], {0x11}, ", n = 2" + AT_11, i_j, branch(0x13), ret(), either_n, given = {{facts.function(START, facts.register_loc(N)), 2, .User}})
+	same_n := indexed(tmp(3, 16), op(.And, tmp(0), reg(I), k(3)), op(.And, tmp(1), reg(N), k(2)), op(.Or, tmp(2), tmp(0), tmp(1)), op(.ZExt, tmp(3, 16), tmp(2)))
+	look(t, table, 0x13, FULL[:4], {0x11}, AT_11, i_j, branch(0x13), ret(), same_n)
+	// (i & 3) + (j & n & 1) * 4: only if n can be anything, j is a part of the index, and (i & 3) < (j & 3) a check that can be used. Of the two lists
+	// that have an entry which the other one does not have, the one counts that assumes nothing and leaves out less.
+	with_j := indexed(tmp(6, 16), op(.And, tmp(0), reg(N), k(1)), op(.And, tmp(1), reg(J), k(1)), op(.And, tmp(5), tmp(0), tmp(1)), op(.Shl, tmp(2), tmp(5), k(2)), op(.And, tmp(3), reg(I), k(3)), op(.Or, tmp(4), tmp(2), tmp(3)), op(.ZExt, tmp(6, 16), tmp(4)))
+	low_of_j := do_ops(op(.And, tmp(0), reg(I), k(3)), op(.And, tmp(1), reg(J), k(3)), op(.ULt, reg(C), tmp(0), tmp(1)))
+	look(t, table, 0x16, {0x60, 0x61, 0x62, 0x64, 0x65, 0x66}, {0x11}, AT_11, compare(.ULt, I, K), branch(0x13), ret(), low_of_j, branch(0x16), ret(), with_j)
 	// What a call leaves in n is not assumed if the function does not follow the convention. Then n is something else like j.
 	look(t, table, 0x14, FULL[:8], {0x12}, ", leaves out the check at 0x0012", call_far(), with_n, branch(0x14), ret(), masked, given = {{facts.function(START, facts.register_loc(N)), 1, .User}})
 	look(t, table, 0x14, FULL[:4], {}, AFTER, call_far(), with_n, branch(0x14), ret(), masked)
