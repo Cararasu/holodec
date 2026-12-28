@@ -27,8 +27,10 @@ L2  facts    sourced facts (entries, no-return, jump targets, ...): conflict
              carries them
 L3  ssa      one function in SSA form: values, places in the program, printer,
              validator, interpreter
-    tables   where a computed jump goes, found on the SSA form, and the loop that
-             makes facts of that for layer 2
+    tables   where a computed jump goes, found on the SSA form (tables.odin), what
+             limits a table (limits.odin), whether somebody has chosen its end
+             (chosen_end.odin), and the loop that makes facts of that for
+             layer 2 (update.odin)
 L3+          simplification, signatures, AST: not written yet
 ```
 
