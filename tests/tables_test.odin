@@ -169,6 +169,8 @@ find_once :: proc(t: ^testing.T, c: ^Case, jump: u64, any_size := false, loc := 
 	if !testing.expectf(t, err.kind == .None, "%v", err, loc = loc) do return {refusal = .No_Jump}
 	defer ssa.destroy(f)
 	invalid := ssa.validate(f)
+	if invalid.kind == .None do invalid = ssa.validate_places(f, &c.s, &fn)
+	if invalid.kind == .None do invalid = ssa.validate_built(f)
 	testing.expectf(t, invalid.kind == .None, "%v", invalid, loc = loc)
 
 	reads: facts.Read_Set
@@ -4201,7 +4203,14 @@ tables_of_the_corpus_in_a_session :: proc(t: ^testing.T) {
 		if !testing.expectf(t, len(jumps) == 1, "%s: jumps at %x", path, jumps) do continue
 		want, ok := listed_targets(t, fmt.tprintf("%s.lst", path), dev == .Attiny85)
 		if !ok do continue
-		key := facts.make_key(.Jump_Targets, facts.code(jumps[0]))
+		// avr-gcc jumps into __tablejump2__, which only `dense` uses here. The list is at that jump, and that code is in
+		// no function.
+		jump := jumps[0]
+		for _, idx in s.code.instrs {
+			way := blocks.way_of(&s.code, u32(idx))
+			if len(way) > 0 && blocks.instr(&s.code, way[len(way) - 1]).addr == jumps[0] do jump = s.code.instrs[idx].addr
+		}
+		key := facts.make_key(.Jump_Targets, facts.code(jump))
 		has_table :: proc(s: ^session.Session, key: facts.Key, want: []u64) -> bool {
 			f, found := facts.peek(&s.fs, key)
 			value, is_list := f.value.(facts.Targets)
@@ -4217,7 +4226,8 @@ tables_of_the_corpus_in_a_session :: proc(t: ^testing.T) {
 			owners := functions.owners(&s.analysis.fns, addr)
 			testing.expectf(t, len(owners) == 1 && s.analysis.fns.list[owners[0].fn].entry == dense, "%s: 0x%x is in %v", path, addr, owners)
 		}
-		owners := functions.owners(&s.analysis.fns, jumps[0])
+		testing.expectf(t, len(functions.owners(&s.analysis.fns, jumps[0])) == int(jump == jumps[0]), "%s: the shared code is in a function", path)
+		owners := functions.owners(&s.analysis.fns, jump)
 		testing.expectf(t, len(owners) == 1 && s.analysis.fns.list[owners[0].fn].entry == dense, "%s: the jump is in %v", path, owners)
 		for f in s.analysis.fns.list do testing.expectf(t, !f.unknown_exit, "%s: 0x%x has an unknown exit", path, f.entry)
 		known := listing(s)
