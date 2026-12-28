@@ -178,6 +178,7 @@ write_block :: proc(sb: ^strings.Builder, s: ^Session, blk: ^blocks.Block, show_
 	}
 
 	strings.write_string(sb, "  -> ")
+	if len(blk.through) > 0 do fmt.sbprintf(sb, "through 0x%04x: ", blocks.instr(&s.code, blk.through[0]).addr)
 	site := blocks.instr(&s.code, blk.instrs[len(blk.instrs) - 1]).addr
 	n := 0
 	for e in blk.edges {
@@ -194,7 +195,8 @@ write_block :: proc(sb: ^strings.Builder, s: ^Session, blk: ^blocks.Block, show_
 		n += 1
 	}
 	if blk.is_return do strings.write_string(sb, "return")
-	if blk.indirect do strings.write_string(sb, " (indirect target unresolved)")
+	else if n == 0 && !blk.indirect && !blk.lift_failed do strings.write_string(sb, "no targets") // a fact says so
+	if blk.indirect do strings.write_string(sb, functions.only_run_through(&s.analysis, blk) ? " (indirect, each jump through here has its own targets)" : " (indirect target unresolved)")
 	if blk.lift_failed do strings.write_string(sb, " (runs into unliftable code)")
 	strings.write_byte(sb, '\n')
 }

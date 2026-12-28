@@ -1,6 +1,7 @@
 package functions
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "../blocks"
 import "../facts"
@@ -47,14 +48,44 @@ MAX_SHARED_BY :: 8
 
 // For the label of the discovery's block at `start`: "    ; shared by 0x0028, 0x0100", with the
 // entries of the functions it belongs to. Nothing if there is only one. After the first
-// MAX_SHARED_BY follows only a count: " and 118 more".
+// MAX_SHARED_BY follows only a count: " and 118 more". For code that is in none: "    ; in no function".
 write_shared_by :: proc(sb: ^strings.Builder, a: ^Analysis, start: u64) {
 	fns := owners(&a.fns, start)
+	if in_no_function(a, start) do strings.write_string(sb, "    ; in no function")
 	if len(fns) < 2 do return
 	strings.write_string(sb, "    ; shared by ")
 	named := min(len(fns), MAX_SHARED_BY)
 	for m, i in fns[:named] do write_address(sb, i, a.fns.list[m.fn].entry)
 	if len(fns) > named do fmt.sbprintf(sb, " and %d more", len(fns) - named)
+}
+
+// Whether the block of the discovery at `start` is in no function. That is so for shared code if every jump into it has
+// targets of its own, see blocks.Block.through. It also goes for what is only reached from there, by the targets that a
+// fact gives for the computed jump in that code.
+in_no_function :: proc(a: ^Analysis, start: u64) -> bool { return len(a.fns.list) > 0 && len(owners(&a.fns, start)) == 0 }
+
+// Whether a block of the discovery is there only because jumps with targets of their own run through it.
+// If it ends in the computed jump, that one goes where each of them says, and nothing about it is
+// unknown.
+only_run_through :: proc(a: ^Analysis, blk: ^blocks.Block) -> bool {
+	if !in_no_function(a, blk.start) do return false
+	// The code up to the end of the block. It is straight, so it is the same for all that come to this end.
+	last := blk.instrs[len(blk.instrs) - 1]
+	way := make(map[u32]bool, context.temp_allocator)
+	for b in a.discovery.blocks {
+		if at, found := slice.linear_search(b.through, last); found do for idx in b.through[:at + 1] do way[idx] = true
+	}
+	if len(way) == 0 do return false
+	// Somebody else who comes there needs the targets. A way can begin in code that belongs to a function: who comes to that
+	// part goes on through a jump in there, and for this one the block says itself where it goes.
+	for b in a.discovery.blocks {
+		if b.instrs[len(b.instrs) - 1] in way do continue
+		for e in b.edges {
+			to := a.discovery.block_at[e.target] or_continue
+			if a.discovery.blocks[to].instrs[0] in way && in_no_function(a, e.target) do return false
+		}
+	}
+	return true
 }
 
 // Whether a jump is a tail call. In shared code it can be both: for the function that starts at the
@@ -97,6 +128,8 @@ write_tail_call_note :: proc(sb: ^strings.Builder, a: ^Analysis, site, target: u
 // - the number of blocks and the byte ranges, end exclusive. The blocks are the function's own.
 //   More can be printed for the same code, as another function may jump into the middle of one.
 // - the targets of calls and of tail calls, each once.
+// - "jumps through": where the shared code begins that jumps with targets of their own go through, see
+//   blocks.Block.through. It is no part of the function.
 // - "may continue in unknown code": the function has an unknown exit (Function.unknown_exit), so
 //   blocks and calls can be missing. Not said again after "could not lift".
 // - "recursive": it calls itself. "recursive (with 0x00a6)": it and these reach each other.
@@ -136,6 +169,13 @@ write_function :: proc(sb: ^strings.Builder, a: ^Analysis, s: ^blocks.Store, fs:
 		if len(targets) == 0 do continue
 		sort_unique(&targets, proc(a, b: u64) -> bool { return a < b })
 		strings.write_string(sb, tail ? "; tail calls " : "; calls ")
+		for target, i in targets do write_address(sb, i, target)
+	}
+	clear(&targets)
+	for b in f.blocks do if len(b.through) > 0 do append(&targets, blocks.instr(s, b.through[0]).addr)
+	if len(targets) > 0 {
+		sort_unique(&targets, proc(a, b: u64) -> bool { return a < b })
+		strings.write_string(sb, "; jumps through ")
 		for target, i in targets do write_address(sb, i, target)
 	}
 	if f.unknown_exit && len(f.blocks) > 0 do strings.write_string(sb, "; may continue in unknown code")

@@ -110,6 +110,30 @@ print_guessed_entry :: proc(t: ^testing.T) {
 `, names)
 }
 
+// Jumps with targets of their own into shared code, which is in no function then.
+//   0x100  brne 0x104; 0x102: rjmp 0x10a; 0x104: rjmp 0x10a
+//   0x106  ret
+//   0x108  ret
+//   0x10a  nop; ijmp
+@(test)
+print_jumps_through_shared_code :: proc(t: ^testing.T) {
+	x: Claim_Prog
+	claim_prog_init(t, &x, {brne(0x100, 0x104), rjmp(0x102, 0x10a), rjmp(0x104, 0x10a), RET, RET, NOP, IJMP}, {0x100})
+	defer claim_prog_destroy(&x)
+	settle(t, &x)
+	testing.expect(t, !functions.in_no_function(&x.a, 0x10a))
+	add_targets(t, &x, 0x102, {0x106})
+	settle(t, &x)
+	expect_shared_by(t, &x, 0x10a, "")
+	expect_functions(t, &x, "; function 0x0100: 5 blocks, 0x0100-0x0108, 0x010a-0x010e; jumps through 0x010a; may continue in unknown code\n")
+	add_targets(t, &x, 0x104, {0x106, 0x108})
+	settle(t, &x)
+	testing.expect(t, functions.in_no_function(&x.a, 0x10a) && !functions.in_no_function(&x.a, 0x106))
+	expect_shared_by(t, &x, 0x10a, "    ; in no function")
+	expect_shared_by(t, &x, 0x106, "")
+	expect_functions(t, &x, "; function 0x0100: 5 blocks, 0x0100-0x010a; jumps through 0x010a\n")
+}
+
 // Two guesses. Without the Heuristic source there are none, and nothing in parentheses.
 //   0x100  nop; rjmp 0x108
 //   0x104  nop; rjmp 0x10a

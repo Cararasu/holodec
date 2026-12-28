@@ -329,6 +329,146 @@ block_000c:
 `)
 }
 
+// Two jumps with targets of their own through the code at 0x08. The block with that code says what its jump means.
+@(test)
+session_print_jumps_through_shared_code :: proc(t: ^testing.T) {
+	words := [?]u16{brne(0x0, 0x4), rjmp(0x2, 0x8), rjmp(0x4, 0x8), 0x9508, 0x0000, 0x9409} // 0x06: ret, 0x0a: ijmp
+	s, err := session.open({binary = make_hex(words[:])})
+	testing.expect_value(t, err.kind, session.Error_Kind.None)
+	if s == nil do return
+	defer session.close(s)
+	add :: proc(t: ^testing.T, s: ^session.Session, jump: u64, targets: facts.Targets) {
+		testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(jump)), targets), facts.Error.None)
+		testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+	}
+	add(t, s, 0x2, {addrs = {0x4, 0x6}, complete = false})
+	text := listing(s)
+	testing.expect(t, strings.contains(text, "\n  0002  rjmp 0x8\n  -> through 0x0008: Jump 0x0004, Jump 0x0006 (indirect target unresolved)\n"), text)
+	testing.expect(t, strings.contains(text, "\nblock_0008:\n  0008  nop\n  000a  ijmp\n  ->  (indirect target unresolved)\n"), text)
+	add(t, s, 0x4, {addrs = {0x6}, complete = true})
+	add(t, s, 0x2, {addrs = {0x4, 0x6}, complete = true})
+	testing.expect_value(t, listing(s), `; 5 blocks, 1 function entries, 6 instructions lifted
+; 1 function, 0 do not return, 0 shared blocks, 0 recursive SCCs
+
+function_0000:    ; entry (Binary_Metadata: reset vector)
+block_0000:
+  0000  brne 0x4
+  -> Branch 0x0004, Not_Taken 0x0002
+
+block_0002:
+  0002  rjmp 0x8
+  -> through 0x0008: Jump 0x0004, Jump 0x0006
+
+block_0004:
+  0004  rjmp 0x8
+  -> through 0x0008: Jump 0x0006
+
+block_0006:
+  0006  ret
+  -> return
+
+block_0008:    ; in no function
+  0008  nop
+  000a  ijmp
+  ->  (indirect, each jump through here has its own targets)
+`)
+}
+
+// Code in no function that is more than a way of others: what it does not say about its jump is unknown.
+@(test)
+session_print_code_in_no_function :: proc(t: ^testing.T) {
+	for back in ([]bool{false, true}) {
+		// 0x08 is the shared code. Only a fact on its jump leads to 0x0c and what follows.
+		words := [?]u16{brne(0x0, 0x4), rjmp(0x2, 0x8), rjmp(0x4, 0x8), 0x9508, 0x0000, 0x9409, brne(0xc, 0x10), 0x9409, back ? rjmp(0x10, 0x8) : 0x9508}
+		s, err := session.open({binary = make_hex(words[:])})
+		testing.expect_value(t, err.kind, session.Error_Kind.None)
+		if s == nil do return
+		defer session.close(s)
+		for jump in ([]u64{0x2, 0x4, 0xa}) {
+			targets := facts.Targets{addrs = {jump == 0xa ? 0xc : 0x6}, complete = jump != 0xa}
+			testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(jump)), targets), facts.Error.None)
+		}
+		testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+		text := listing(s)
+		testing.expect(t, strings.contains(text, "\nblock_000e:    ; in no function\n  000e  ijmp\n  ->  (indirect target unresolved)\n"), text)
+		// The jump at 0x10 has no targets of its own, so it needs those of the shared code.
+		want := back ? "  -> Jump 0x000c (indirect target unresolved)\n" : "  -> Jump 0x000c (indirect, each jump through here has its own targets)\n"
+		testing.expect(t, strings.contains(text, fmt.tprintf("\nblock_0008:    ; in no function\n  0008  nop\n  000a  ijmp\n%s", want)), text)
+	}
+}
+
+// Shared code in several blocks. Each is only run through as long as all who come to it have targets of their own.
+@(test)
+session_print_shared_code_in_two_blocks :: proc(t: ^testing.T) {
+	OWN :: "  ->  (indirect, each jump through here has its own targets)\n"
+	UNKNOWN :: "  ->  (indirect target unresolved)\n"
+	// 0x00: brne 0x4; 0x02: rjmp 0x8; 0x04: rjmp 0xe; 0x06: ret; 0x08: nop, rjmp 0xe; 0x0c: ret; 0x0e: ijmp
+	words := [?]u16{brne(0x0, 0x4), rjmp(0x2, 0x8), rjmp(0x4, 0xe), 0x9508, 0x0000, rjmp(0xa, 0xe), 0x9508, 0x9409}
+	s, err := session.open({binary = make_hex(words[:])})
+	testing.expect_value(t, err.kind, session.Error_Kind.None)
+	if s == nil do return
+	defer session.close(s)
+	add :: proc(t: ^testing.T, s: ^session.Session, jump: u64) {
+		testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(jump)), facts.Targets{addrs = {0x6}, complete = true}), facts.Error.None)
+	}
+	expect :: proc(t: ^testing.T, s: ^session.Session, first, second: bool, end: string, loc := #caller_location) {
+		testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None, loc = loc)
+		for b in s.analysis.discovery.blocks {
+			b := b
+			testing.expect_value(t, functions.only_run_through(&s.analysis, &b), (b.start == 0x8 && first) || (b.start == 0xe && second), loc = loc)
+		}
+		text := listing(s)
+		testing.expect(t, strings.contains(text, fmt.tprintf("  000e  ijmp\n%s", end)), text, loc = loc)
+	}
+	add(t, s, 0x2)
+	expect(t, s, true, false, UNKNOWN) // for the jump at 0x04
+	add(t, s, 0x4)
+	expect(t, s, true, true, OWN)
+	// The second block is a function: for that one its jump is unknown.
+	testing.expect_value(t, session.set_fact(s, facts.make_key(.Function_Entry, facts.code(0xe)), facts.Entry_Info{is_entry = true}), facts.Error.None)
+	expect(t, s, true, false, UNKNOWN)
+	// So is the first one, which leads to the second.
+	testing.expect_value(t, session.set_fact(s, facts.make_key(.Function_Entry, facts.code(0x8)), facts.Entry_Info{is_entry = true}), facts.Error.None)
+	expect(t, s, false, false, UNKNOWN)
+}
+
+// The way of the jump at 0x02 begins in code of the function itself: the branch at 0x04 goes there, too, and then through
+// the jump at 0x0a, which has targets of its own. So nobody needs those of the shared code at 0x0e.
+@(test)
+session_print_way_through_own_code :: proc(t: ^testing.T) {
+	words := [?]u16{brne(0x0, 0x4), rjmp(0x2, 0x8), brne(0x4, 0x8), 0x9508, 0x0000, rjmp(0xa, 0xe), 0x9508, 0x0000, 0x9409}
+	s, err := session.open({binary = make_hex(words[:])})
+	testing.expect_value(t, err.kind, session.Error_Kind.None)
+	if s == nil do return
+	defer session.close(s)
+	for jump in ([]u64{0x2, 0xa}) {
+		testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(jump)), facts.Targets{addrs = {0x6}, complete = true}), facts.Error.None)
+		testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+		text := listing(s)
+		// Until the second one is known, it needs them.
+		want := jump == 0x2 ? "(indirect target unresolved)" : "(indirect, each jump through here has its own targets)"
+		testing.expect(t, strings.contains(text, fmt.tprintf("  0010  ijmp\n  ->  %s\n", want)), text)
+		testing.expect(t, strings.contains(text, "  0002  rjmp 0x8\n  -> through 0x0008: Jump 0x0006\n"), text)
+	}
+}
+
+// A complete list without an entry: nothing is unknown, and there is nowhere to go.
+@(test)
+session_print_no_targets :: proc(t: ^testing.T) {
+	words := [?]u16{brne(0x0, 0x4), rjmp(0x2, 0x6), 0x9409, 0x0000, 0x9409} // 0x04 and 0x08: ijmp
+	s, err := session.open({binary = make_hex(words[:])})
+	testing.expect_value(t, err.kind, session.Error_Kind.None)
+	if s == nil do return
+	defer session.close(s)
+	for jump in ([]u64{0x2, 0x4}) {
+		testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(jump)), facts.Targets{complete = true}), facts.Error.None)
+	}
+	testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+	text := listing(s)
+	testing.expect(t, strings.contains(text, "\n  0002  rjmp 0x6\n  -> through 0x0006: no targets\n"), text)
+	testing.expect(t, strings.contains(text, "\n  0004  ijmp\n  -> no targets\n"), text)
+}
+
 // The lines before the first block that depend on how the session was opened.
 @(test)
 session_print_summary_lines :: proc(t: ^testing.T) {
