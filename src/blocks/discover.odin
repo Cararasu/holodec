@@ -83,7 +83,8 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 	return
 }
 
-// The most instructions of a way. `__prologue_saves__` of avr-libc has 28, `__tablejump2__` 5.
+// The most instructions of a way. `__tablejump2__` has 6, on devices with more than 128 KiB of flash 8, and
+// `__prologue_saves__` of libgcc, the longest one there, 28.
 MAX_WAY :: 32
 
 // The instructions that a constant jump always runs before the next computed jump, from its target up
@@ -95,21 +96,25 @@ MAX_WAY :: 32
 // table, so a Jump_Targets fact on it says where that one goes, and the piece runs as part of it.
 //
 // Says only what the code is, never what a fact says. The result is the Store's and lives as long.
-way_of :: proc(s: ^Store, idx: u32) -> []u32 {
-	target, is_jump := only_jump(flow_of(s, idx))
+way_of :: proc(s: ^Store, idx: u32) -> []u32 { return way_behind(s, flow_of(s, idx)) }
+
+// The same for an instruction with the flow `jump`, as flow_of gives it.
+@(private = "file")
+way_behind :: proc(s: ^Store, jump: Flow) -> []u32 {
+	target, is_jump := only_jump(jump)
 	if !is_jump do return nil
 	if way, known := s.ways[target]; known do return way
 
-	way := make([dynamic]u32, s.allocator)
+	way: [MAX_WAY]u32
 	at := target
-	found := false
-	for len(way) < MAX_WAY {
+	n := 0 // of the way, if it ends as it should
+	for k in 0 ..< MAX_WAY {
 		i, ok := get(s, at)
 		if !ok do break
-		append(&way, i)
+		way[k] = i
 		f := flow_of(s, i)
-		if f.computed == {.Jump} && f.n_edges == 0 && f.call == nil && !f.is_return {
-			found = true
+		if f.computed == {.Jump} && f.n_edges == 0 { // no branch before it
+			n = k + 1
 			break
 		}
 		if !f.terminates {
@@ -118,16 +123,15 @@ way_of :: proc(s: ^Store, idx: u32) -> []u32 {
 			at = only_jump(f) or_break
 		}
 	}
-	if !found do clear(&way)
-	shrink(&way)
-	s.ways[target] = way[:]
-	return way[:]
+	s.ways[target] = n == 0 ? nil : slice.clone(way[:n], s.allocator)
+	return s.ways[target]
 }
 
-// The target of an instruction that does nothing with the control flow but one constant jump.
+// The target of an instruction that does nothing with the control flow but one constant jump. Branches can come
+// before a jump, but there is only one jump, call or return, see ir.validate.
 @(private = "file")
 only_jump :: proc(f: Flow) -> (target: u64, ok: bool) {
-	if f.n_edges != 1 || f.edges[0].kind != .Jump || f.computed != {} || f.call != nil || f.is_return do return
+	if f.n_edges != 1 || f.edges[0].kind != .Jump || f.computed != {} do return
 	return f.edges[0].target, true
 }
 
@@ -286,7 +290,7 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 			leaders[first] = true
 			append(&work, first)
 		}
-		// Only computed jumps get fact targets, and they always end a block.
+		// Only computed jumps, and constant ones that are taken as such, get fact targets. Both end a block.
 		for target in jumps {
 			leaders[target] = true
 			append(&work, target)
@@ -429,7 +433,7 @@ flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32, entr
 			jumps = t.addrs
 			if t.complete do f.unresolved -= {.Jump}
 		}
-	} else if way := way_of(s, idx); len(way) > 0 {
+	} else if way := way_behind(s, f); len(way) > 0 {
 		t: facts.Targets
 		if addr not_in copied {
 			jt, found := facts.read(fs, rs, facts.make_key(.Jump_Targets, facts.code(addr)))
