@@ -201,16 +201,26 @@ functions beyond that is described at the end of "Functions".
 * Control flow (block boundaries, call targets) is read from the lifted IR, not from the decoder.
   `Flow_Hint.Call` is only a hint; "a call returns to the next instruction" is recorded as an
   assumed edge (`Call_Return`). `flow_of` is a pure function of the lifted IR.
-* Discovery is a function of the lifted IR plus facts read through a recorded read set
-  (`Discovery.reads`): `Function_Entry` facts and `User` `No_Return` facts give the seeds, a
-  `No_Return` fact on the callee drops a call's `Call_Return` edge, and `Jump_Targets` /
-  `Call_Target` facts add jump edges and call targets to computed jumps and calls. `flow_in`
-  applies the `No_Return`, `Jump_Targets` and `Call_Target` facts on top of `flow_of` (the
-  seeds are added in `discover_facts`). It can be given assumed `No_Return`
-  answers (`assumed`), for an analysis that derives them: these win over the facts, and nothing
-  is read or recorded for them. Discovery passes none. The `Store` of lifted instructions is
-  never modified, so a changed fact means rerunning discovery over the cached lifted
-  instructions; only newly reached addresses are lifted.
+* Discovery is a function of the lifted IR plus facts read through a recorded read set (`Discovery.reads`):
+  `Function_Entry` facts and `User` `No_Return` facts give the seeds, a `No_Return` fact on the callee drops a call's
+  `Call_Return` edge, and `Jump_Targets` / `Call_Target` facts add jump edges and call targets to computed jumps and
+  calls (and see the next point). `flow_in` applies the `No_Return`, `Jump_Targets` and `Call_Target` facts on top of
+  `flow_of` (the seeds are added in `discover_facts`). It can be given assumed `No_Return` answers (`assumed`), for an
+  analysis that derives them: these win over the facts, and nothing is read or recorded for them. Discovery passes none.
+  The `Store` of lifted instructions is never modified, so a changed fact means rerunning discovery over the cached
+  lifted instructions; only newly reached addresses are lifted.
+* **A jump through shared code.** avr-gcc jumps to `__tablejump2__` for each switch, a few instructions with an `ijmp`
+  at their end. A fact on that `ijmp` holds for everyone who comes there. So a `Jump_Targets` fact can also be on the
+  constant jump that leads there (the **site**). `flow_in` then takes the constant jump as the computed one: its edges
+  are the targets of the fact, the constant target is none, also if it is a known entry, and `Flow.through` and
+  `Block.through` have the instructions that run in between.
+  * `way_of` says which constant jumps can have such a fact. It knows no names and no bytes: from the target on every
+    instruction has exactly one way on, up to a computed jump, in at most `MAX_WAY` (32) instructions. Further constant
+    jumps can be on the way. A branch, a skip, a call or a return ends it, and the jump is an ordinary one. It depends
+    only on the lifted code. On any other instruction such a fact has no effect.
+  * Without a fact nothing changes: the constant jump has its one edge.
+  * The code in between is no part of the block, and no part of a function because of that. Discovery goes there all the
+    same, so it has blocks and is in the listing at its address.
 * A **call to the next instruction** (a constant call whose target is its own address plus its
   size; avr-gcc reserves 2 or 3 bytes of stack with `rcall .+0`) is straight-line code: no
   function, no call, no `Call_Return` edge, no end of a block, and its target's `No_Return` is not
@@ -364,11 +374,12 @@ imports it, and it never changes a lifted instruction.
 * A function is an entry plus everything reachable from it without following a call. `build`
   walks one function; `compose` builds one for every function discovery found, and these are
   also the known entries. Calls and tail calls are listed in `Function.calls`.
-* A jump, constant or from a `Jump_Targets` fact, to another known entry is a **tail call** and
-  is not followed; a jump to the function's own entry is a loop. Everything else is followed,
-  also a branch, skip or fall-through into another entry, so **shared code** belongs to every
-  function that reaches it. `owners` gives the functions of an instruction, `ranges` the byte
-  ranges of a function.
+* A jump, constant or from a `Jump_Targets` fact, to another known entry is a **tail call** and is not followed; a jump
+  to the function's own entry is a loop. A constant jump with a `Jump_Targets` fact goes where the fact says and is no
+  tail call to its constant target (see "Rules for layer 1"). Everything else is followed, also a branch, skip or
+  fall-through into another entry, so **shared code** belongs to every function that reaches it. The code that a jump
+  with targets of its own runs through does not: if there is no other way to it, it is in no function. `owners` gives
+  the functions of an instruction, `ranges` the byte ranges of a function.
 * A constant call to the next instruction is a call, with a row in `calls` and an edge in the call
   graph, only if that instruction is a known entry; else the function goes on there (see "Rules
   for layer 1").
@@ -447,18 +458,17 @@ imports it, and it never changes a lifted instruction.
   claims and guesses that are not switched off and starts from nothing. So the result is still
   that of a new `Analysis` (here the second answer). The price is that the claims get new ids and
   every function that read one is built again.
-* **Guessed entries.** A function that is only reached by tail calls (`jmp is_odd`) is no known
-  entry, so its code looks like a part of the caller. `propose` finds such jumps in one function,
-  and `update` adds a `Heuristic` `Function_Entry` fact for the target of each, note "tail call
-  from 0x00be". Discovery then makes it a function, and the jump is a tail call. A constant
-  unconditional jump counts if it is the only way to its target, the code there never comes back
-  to the rest of the function and lies completely outside it, and the instruction after the jump
-  is not reached from there (a rotated loop). A jump from there to the function's own entry is a
-  tail call, not coming back: `is_even` and `is_odd` jump to each other. The code there must also
-  not release stack it did not push itself, and have no computed jump, with or without known targets: `ijmp` belongs
-  to the switch before it, or libgcc's `__tablejump2__` would be guessed and take all cases with it. Excluded are functions that start with a jump (vector
-  slots, thunks), `brne .+2; rjmp far` and the same with skips, targets of `Jump_Targets` facts,
-  and open functions. The comment on `propose` has the exact rules.
+* **Guessed entries.** A function that is only reached by tail calls (`jmp is_odd`) is no known entry, so its code looks
+  like a part of the caller. `propose` finds such jumps in one function, and `update` adds a `Heuristic`
+  `Function_Entry` fact for the target of each, note "tail call from 0x00be". Discovery then makes it a function, and
+  the jump is a tail call. A constant unconditional jump counts if it is the only way to its target, the code there
+  never comes back to the rest of the function and lies completely outside it, and the instruction after the jump is not
+  reached from there (a rotated loop). A jump from there to the function's own entry is a tail call, not coming back:
+  `is_even` and `is_odd` jump to each other. The code there must also not release stack it did not push itself, and have
+  no computed jump, with or without known targets, also no constant one that is taken as such: `ijmp` belongs to the
+  switch before it, or libgcc's `__tablejump2__` would be guessed and take all cases with it. Excluded are functions
+  that start with a jump (vector slots, thunks), `brne .+2; rjmp far` and the same with skips, targets of `Jump_Targets`
+  facts, and open functions. The comment on `propose` has the exact rules.
 * A function is **open** (`function_open`) if it has an unknown exit or tail-calls an open or
   unknown function; code not found yet could then be another way to the target.
 * A guess is an ordinary fact. A `User` "not an entry" (`-noentry=T`) wins over it, and it stays
@@ -528,18 +538,32 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
   no note there; `-functions` and `-facts` show it.
 * `shared by` lists the entries of the owners, at most 8 and then only how many more there are
   (all unused interrupt vectors can share one handler).
+* `in no function` is on a block that only jumps with targets of their own go through, or that is only reached from such
+  code by a fact on its computed jump. A jump with targets of its own names where the shared code starts, and the shared
+  code says that its own jump has no targets that hold for all (if others come there, too, it has an
+  `(indirect target unresolved)` like any other):
+
+  ```
+  -> through 0x01d6: Jump 0x00c4, Jump 0x00ca
+
+  block_01d6:    ; in no function
+    ...
+    ->  (indirect, each jump through here has its own targets)
+  ```
+* `no targets`: a fact says that the list of the computed jump is complete, and it is empty.
 * `(tail call)` marks a jump that is a tail call for every function the block belongs to. If the
   block also belongs to the function that starts at the target, the jump is a loop there, and the
   note is `(tail call except in 0x....)` with that function.
-* `-functions` prints one line per function after the blocks, sorted by entry, with the symbol's
-  name if there is one: its own blocks and byte ranges (end exclusive), the targets of its calls
-  and tail calls (sorted, each once), `recursive` if it calls itself or `recursive (with 0x....)` with
-  the other members of its SCC, what the winning `No_Return` fact says, and the note of the guess.
-  Lists are not shortened. More blocks can be printed for the same code than the line says, because
-  discovery also splits them where other functions jump in. `may continue in unknown code` marks a
-  function with an `unknown_exit`: an unresolved jump, or code that could not be lifted. Its blocks
-  and calls may be incomplete. A jump through `push; push; ret` counts as a return, so the mark is
-  missing there. A function whose entry cannot be lifted has no blocks, and the line says only that.
+* `-functions` prints one line per function after the blocks, sorted by entry, with the symbol's name if there is one:
+  its own blocks and byte ranges (end exclusive), the targets of its calls and tail calls (sorted, each once),
+  `jumps through` with the starts of the shared code its jumps go through, `recursive` if it calls itself or
+  `recursive (with 0x....)` with the other members of its SCC, what the winning `No_Return` fact says, and the note of
+  the guess. Lists are not shortened. More blocks can be printed for the same code than the line says, because discovery
+  also splits them where other functions jump in. `may continue in unknown code` marks a function with an
+  `unknown_exit`: an unresolved jump, or code that could not be lifted. Its blocks and calls may be incomplete. A user's
+  complete list without a target gives the mark, too, although the listing says `no targets` there. A jump
+  through `push; push; ret` counts as a return, so the mark is missing there. A function whose entry cannot be lifted
+  has no blocks, and the line says only that.
 * `-ssa` prints the functions in SSA form after that and before `-facts`: for each an empty line, its line as
   `-functions` prints it, and its blocks (see "SSA"). `-ssa=all` leaves nothing out; the last one given counts. Like
   `-functions` it only adds to the listing. `-save` and `-json=FILE` write the same with and without it. If a
@@ -564,8 +588,13 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   jumps there: then `b0` only has the values at the entry and goes to that code, `b1` or later. If the
   code at the entry cannot be lifted, `b0` is only a `Not_Lifted` exit. Predecessors count per edge, so a
   block can be there twice, and a phi has one argument per edge. A block of the function is cut where an
-  overlapping chain of instructions joins it, so every instruction is in the form once. An operation
+  overlapping chain of instructions joins it, so every instruction of the function is in the form once. An operation
   after a branch in the same instruction gets a block of its own.
+* **Shared code that a jump runs through** (`blocks.Block.through`) is copied to the end of the block with the jump,
+  once for each such jump, so each copy computes the target from its own index. The end of the block has the address of
+  the constant jump and in `Terminator.through` where the shared code starts. Every value, origin and place has a
+  `site`: the function's own instruction that it runs for. That is the constant jump for the copies, and the same as
+  `addr` for all else. So an instruction is known by (`addr`, `site`), as the same address can be there several times.
 * Loads and stores keep their order and stay, used or not. A **call** takes and gives every register and
   every space; an intrinsic takes and gives every space. A call that does not return ends its block.
 * **Ordered writes.** A write to a register that `arch.Register` marks with `write_orders_memory`, or to anything
@@ -580,10 +609,10 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
 * An **exit** has a kind (`Return`, `Tail_Call`, `Unknown_Jump`, `Not_Lifted`), a target and the value of
   every variable. One side of a branch, or one target of a switch, that has no code here goes to a
   block with only an exit. `unknown_exit` is the same as in `functions.Function`.
-* A computed jump with `Jump_Targets` ends in a switch; if the list is not complete, any other target
-  is an `Unknown_Jump`.
+* A computed jump with `Jump_Targets`, or a constant one that is taken as such, ends in a switch; if the list is not
+  complete, any other target is an `Unknown_Jump`.
 * **Places** say where a value is defined in the program, which is what names and types will be
-  attached to: (instruction, register) for every register write, also of a copy or a constant, (function
+  attached to: (instruction, site, register) for every register write, also of a copy or a constant, (function
   entry, register), (call, register) for what a call leaves, and (block start, register) for a phi. If an
   instruction writes a register twice, the last write counts. A write to a part has a place for the
   part and one for the root. **Origins** are the instructions a value comes from. Memory has no places.
@@ -595,44 +624,50 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   would take the access out of the order. Nothing notices that.
   The caller must make sure that `new` is computed before the users of `old`, and with a piece before
   `old` itself.
-* `validate` checks the rules of the form and returns the first thing that is wrong, with its value, block,
-  argument or place: every value in exactly one block, arguments that are live and have the type, space
-  and width their user needs (the rules of `ir.validate`), computed on every way to their use, one phi
-  argument per edge and no trivial phi, edges the same from both ends, exits and calls with all
-  variables, intrinsics and ordered writes with all spaces, the latter with the right register, `no_addr` exactly
-  where no instruction made the value (an Extract can have it or not), lists of users, origins and places. It needs
-  only the function, so a pass can be followed by it. `validate_places` also needs the store and the `functions.Function`: it
-  compares the table with the code, where every register write and every register after a call must have
-  its place, with a live value or marked with the pass that removed it, and no other place of these two
-  kinds may be there, marked or not. Blocks that cannot be reached are allowed; there
-  the arguments must be live values, but need not come before their use, and a phi can be trivial: in a loop
-  that is cut off, its only other value can be computed from the phi itself. What a call leaves in the registers
-  must be taken before the next call. `build` calls neither.
-  They do not show that a value is the right one. The order of memory versions is not checked: a load can
-  have any memory of its space that is computed before it. A place other than that of a phi can lead to
-  a wrong live value, as only the width and the bits are compared. Wrong values are for the comparison of
-  the interpreters to find, but that does not look at the table of places.
-* `write_function` prints it. A value is named after the register it was first written to, `r24.2`, with
-  `.0` for the value at the entry; others are `tN:width`, without a width for 1 bit. The short text hides
-  flags, memory values and whatever else only the state handed to a call or exit needs, and the
-  computation of a return address; `...` stands for the hidden part of a state. A state lists the
-  registers this function has written, so not those with what they had at the entry or after a call, and
-  at a return not the stack pointer.
-  `.Complete` hides nothing. The numbers are made for the text and differ between the two.
-  An ordered write always has a line in its place, in both: `set if.1 = 0x0` for `cli`, `set if.2 = r0.1[7:1]` for
-  `out SREG, r0`. The write itself starts with `set`, as `if.1 = 0x0` would look like a branch. A line like
-  `if.1 = r0.1[7:1]` can still come before it, where the bit is computed: in the complete text, or if something else uses it, too.
-  The complete text (`-ssa=all`) adds the memory values that it takes, and has a `result` line for each that it gives. Other flags are only in the short text
-  if something shown uses them.
+* `validate` checks the rules of the form and returns the first thing that is wrong, with its value, block, argument or
+  place: every value in exactly one block, arguments that are live and have the type, space and width their user needs
+  (the rules of `ir.validate`), computed on every way to their use, one phi argument per edge and no trivial phi, edges
+  the same from both ends, exits and calls with all variables, intrinsics and ordered writes with all spaces, the latter
+  with the right register, `no_addr` exactly where no instruction made the value (an Extract can have it or not), no
+  `site` for a call or for what no instruction made, lists of users, origins and places. It needs only the function, so
+  a pass can be followed by it. Blocks that cannot be reached are allowed; there the arguments must be live values, but
+  need not come before their use, and a phi can be trivial: in a loop that is cut off, its only other value can be
+  computed from the phi itself. What a call leaves in the registers must be taken before the next call.
+* `validate_places` also needs the store and the `functions.Function`, and compares the form with the code. Every
+  register write, also in the code that a jump runs through, once for each such jump, and every register after a call
+  must have its place, with a live value or marked with the pass that removed it, and no other place of these two kinds
+  may be there, marked or not. Every value and origin must be of an instruction (`addr`, `site`) that there is, a place
+  must lead to a value with this instruction as an origin if that has computed it, and each computed jump must have the
+  `through` that the function has for it. That holds after a pass, too: values can go to other blocks, but they keep
+  their address, and `replace` takes origins and places to the same value.
+* `validate_built` is only for a form that no pass has changed: each value stands in the block with its instruction, a
+  copy of shared code in the block that ends with its jump, and has no other instruction as an origin. A pass may move a
+  value or join two blocks.
+* `build` calls none of the three. They do not show that a value is the right one. The order of memory versions is not
+  checked: a load can have any memory of its space that is computed before it. The place of a register that an
+  instruction only copies can lead to a wrong live value. Wrong values are for the comparison of the interpreters to
+  find, but that does not look at the table of places.
+* `write_function` prints it. A value is named after the register it was first written to, `r24.2`, with `.0` for the
+  value at the entry; others are `tN:width`, without a width for 1 bit. The short text hides flags, memory values and
+  whatever else only the state handed to a call or exit needs, and the computation of a return address; a jump through
+  shared code is `switch t2 through 0x01d6`, and `...` stands for the hidden part of a state. A state lists the
+  registers this function has written, so not those with what they had at the entry or after a call, and at a return not
+  the stack pointer. `.Complete` hides nothing. The numbers are made for the text and differ between the two. An ordered
+  write always has a line in its place, in both: `set if.1 = 0x0` for `cli`, `set if.2 = r0.1[7:1]` for `out SREG, r0`.
+  The write itself starts with `set`, as `if.1 = 0x0` would look like a branch. A line like `if.1 = r0.1[7:1]` can still
+  come before it, where the bit is computed: in the complete text, or if something else uses it, too. The complete text
+  (`-ssa=all`) adds the memory values that it takes, and has a `result` line for each that it gives. Other flags are
+  only in the short text if something shown uses them.
 * `function_text` gives the same text as data, for a reader that must not parse it: blocks (with the indices of
-  `Function.blocks`), lines and pieces, all as offsets into one text. Both procs run the same printer. A piece is
-  plain or names a value or a block. The name of a value (`write_value_name`) has no padding and no width: these
-  are plain text after it. Constants are pieces that name a value, too, although no line defines them. Every other value
-  that is named has a line that defines it, but for those at the entry. A line has the address of its instruction, and 0 is one like
-  any other. These have none: the head of a block, the list of the values at the entry, a phi, the piece of another value that
-  `replace` puts in the place of a phi or a value at the entry (`Value.no_addr`), and the end of a block that is there only for
-  the entry (`Block_Kind.Entry`) or has no terminator. A line also says which value it shows, if only a call without a name, and
-  a piece which argument of that it names.
+  `Function.blocks`), lines and pieces, all as offsets into one text. Both procs run the same printer. A piece is plain
+  or names a value or a block. The name of a value (`write_value_name`) has no padding and no width: these are plain
+  text after it. Constants are pieces that name a value, too, although no line defines them. Every other value that is
+  named has a line that defines it, but for those at the entry. A line has the address of its instruction, and 0 is one
+  like any other. These have none: the head of a block, the list of the values at the entry, a phi, the piece of another
+  value that `replace` puts in the place of a phi or a value at the entry (`Value.no_addr`), and the end of a block that
+  is there only for the entry (`Block_Kind.Entry`) or has no terminator. For a line of shared code `Text_Line.site` is
+  the jump that it runs for. A line also says which value it shows, if only a call without a name, and a piece which
+  argument of that it names.
 
 **Running it.** `run` runs the program from an address until it comes to a `Stop`: an address, and
 the stack pointer there if it matters. With the return address as the stop that is one call of a function.
@@ -727,27 +762,26 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
     `signed char` in an int is below 128 whenever it is not negative, and the sum of two bytes always is below 512. The other
     conditions do not count for that: `lo < 3` and `hi < 4` do not take the meaning from `lo * 4 + hi < 12`.
   * The list has only what all conditions together let through, so those on the parts can make it shorter than the check.
-* **Known limits:** a switch over one byte with more than 127 cases is refused. So is one whose compiler knew the
-  range by other means than a check or a mask, e.g. from `x % 5`, and one with a mask on only one byte of an int
-  (`x&0x1FF`). A register that is known to hold a number has no unknown bits: an index that is a phi of equal constants is no
-  table (`Not_A_Table`), and an int whose upper byte turns out to be always 0 is an index of one byte, so more than 127
-  cases are refused there, too. For `x >> 4`, `swap; andi 15` is a mask, but a shift is none. A
-  switch that pushes the address of the case and returns to it (`push; push; ret`, avr-gcc -O0 on devices without
-  `jmp`) counts as a return and is not looked at. `& 0xFF` on a wider value counts as a mask, although it can be only
-  a cast. A `switch` over a `uint32_t`
-  is an `Unknown_Condition`, as only the check looks at the upper bytes, and nothing else is a limit. So is, as
-  `Unlimited`, one over a `uint32_t` that was computed from less: a cut can have 16 bits that matter, and so can the unknowns and tables that it is made from.
-  Two switches in one function that share a jump (`__tablejump2__`) stay unknown, as the index there is a phi, of which
-  nothing is known. A target that depends on nothing unknown is no table and is refused, too: the jump of
-  `__prologue_saves__` goes back to each caller.
-  A check of a sum before a jump through a table of the programmer, `uint16_t k = a + b; if (k >= 9) return; goto *table[k];`
-  with two bytes, is `Unlimited` as well: gcc knows that k is small and compares with a sign (`brge`), and of 16 bits, which
-  k could have for all that the code says, such a check alone leaves half.
-  Which bits a check looks at is worked out from its calculation: a sum or a comparison looks at all, a mask or a shift only at
-  those that it keeps. So `(x & 0x8001) == 1` over a signed byte (odd and not negative) says nothing about the length, and
-  neither does `(x & 0xFE) < 10`, though that would be a limit. After a sum, a mask looks at all bits through the carry:
-  `((x + 1) & 0x8001) == 1` does not count because it leaves gaps. A check with a division, a remainder or a shift by an
-  unknown number never counts, as nobody works out which bits these look at.
+* **Known limits:** a switch over one byte with more than 127 cases is refused. So is one whose compiler knew the range
+  by other means than a check or a mask, e.g. from `x % 5`, and one with a mask on only one byte of an int (`x&0x1FF`).
+  A register that is known to hold a number has no unknown bits: an index that is a phi of equal constants is no table
+  (`Not_A_Table`), and an int whose upper byte turns out to be always 0 is an index of one byte, so more than 127 cases
+  are refused there, too. For `x >> 4`, `swap; andi 15` is a mask, but a shift is none. A switch that pushes the address
+  of the case and returns to it (`push; push; ret`, avr-gcc -O0 on devices without `jmp`) counts as a return and is not
+  looked at. `& 0xFF` on a wider value counts as a mask, although it can be only a cast. A `switch` over a `uint32_t` is
+  an `Unknown_Condition`, as only the check looks at the upper bytes, and nothing else is a limit. So is, as
+  `Unlimited`, one over a `uint32_t` that was computed from less: a cut can have 16 bits that matter, and so can the
+  unknowns and tables that it is made from. Two switches in one function that share a jump stay unknown if the code
+  before it is not straight, as the index there is a phi, of which nothing is known (for `__tablejump2__` see "Jumps
+  through shared code"). A target that depends on nothing unknown is no table and is refused, too: the jump of
+  `__prologue_saves__` goes back to each caller. A check of a sum before a jump through a table of the programmer,
+  `uint16_t k = a + b; if (k >= 9) return; goto *table[k];` with two bytes, is `Unlimited` as well: gcc knows that k is
+  small and compares with a sign (`brge`), and of 16 bits, which k could have for all that the code says, such a check
+  alone leaves half. Which bits a check looks at is worked out from its calculation: a sum or a comparison looks at all,
+  a mask or a shift only at those that it keeps. So `(x & 0x8001) == 1` over a signed byte (odd and not negative) says
+  nothing about the length, and neither does `(x & 0xFE) < 10`, though that would be a limit. After a sum, a mask looks
+  at all bits through the carry: `((x + 1) & 0x8001) == 1` does not count because it leaves gaps. A check with a
+  division, a remainder or a shift by an unknown number never counts, as nobody works out which bits these look at.
   If gcc makes the upper byte of an int from a sign with a skip (`ldi r25, 0; sbrc r24, 7; dec r25`), that byte is a phi and could
   be anything. So `switch ((int8_t)x + (int8_t)y)` is refused when it is written like that (`Too_Many_Unknowns`).
 * **The index is not the address.** With entries of 3 bytes and `int x`, `t[x]` can be every address of 16 bits, and those that
@@ -792,9 +826,10 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   * Nothing is assumed about what an ordered write (`arch.Register.write_orders_memory`) leaves, about memory, or about the
     way back from an unknown jump.
 * **Checks that are left out:** what `x < y` or `x != y` turns away depends on y, which nobody knows. If there is no list because of
-  such a check (`Unknown_Condition`), both attempts are made again without them. The others must limit the table by themselves, by the same rules. The
-  source of the answer is `Heuristic` then, so `-no-heuristic` takes the list away, and the note names the check by the address of its branch:
-  `leaves out the check at 0x0152`, or the first 8 and how many more there are.
+  such a check (`Unknown_Condition`), both attempts are made again without them. The others must limit the table by themselves, by
+  the same rules. The source of the answer is `Heuristic` then, so `-no-heuristic` takes the list away, and the note names the
+  check by the address of its branch: `leaves out the check at 0x0152`, or the first 8 and how many more there are. That can also
+  be the jump of another switch: which of its cases was taken says something about its index, like a check.
   * The compiler's own check of a `switch` is one of the others, so for `if (x < y) switch (x)` the list is right. **It is too
     long if the check that is left out is the tighter one,** like that of n in `if (x < 100 && x < n) goto *table[x]`. In the random programs of
     `tables_random_checks_left_out` that is so for 434 of 1679 lists (26 %), and 237 of these are at least twice as long as the table. None
@@ -889,8 +924,9 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   combinations. A search for cuts has budgets of its own, so it never costs a list that is found without it. Whoever
   reaches a bound gets `Too_Long`, never an answer without the rest. Only the search for phis that are a number has no
   bound, as its time grows in proportion to the size of the function.
-* The answer is about one function. **The code of a jump can belong to several**, like `__tablejump2__`, and each comes
-  to it with its own table, while a `Jump_Targets` fact is about the address.
+* The answer is about one jump in one function. **The code of a jump can belong to several**, and each comes to it with
+  its own table, while a `Jump_Targets` fact is about the address. For shared code like `__tablejump2__` the jump to ask
+  about is therefore the constant one that leads there, in a form that has a copy of the shared code for it.
 * The code of the cases is not in the form as long as the jump has no targets. It can lead back to before the jump and
   change the index there, so an answer has to be checked again in the form with the cases, which works the same.
 * Accepted: a program that writes to its own flash (`spm`) can change a table; the file's bytes are used all the same.
@@ -900,8 +936,39 @@ calls it, and whatever wants the functions of a session has to do the same. It r
 every computed jump without targets, adds facts, and starts over, until a round changes nothing. The comment on it has the
 reasons for all of this:
 
-* **All functions that have the jump are asked,** each with its own form. The fact is the union of their lists, has the
-  weakest of their sources, and its note names everything that one of them assumed or left out. If one refuses, there is no fact.
+* **Jumps through shared code.** If a constant jump leads through straight code to a computed one (a site, see "Rules
+  for layer 1"), the fact is for the site, and each site has only its own targets. So with 40 switches that jump to
+  `__tablejump2__` there are 40 facts, and the function has the cases of its own switches only. `find` is asked in a
+  function in which all sites without targets are taken as computed jumps (`copied` of `functions.build`), because
+  only there each has its own copy. It does not matter if one function has several of them, if two functions share
+  one, or if the shared code is a known function. The `ijmp` of the shared code gets a fact only in the cases below.
+  **If one of the functions that have this `ijmp` has a site with a list of its own that leads there, the `ijmp` never
+  gets the cases of several switches:** an unknown jump is better than that. In code that is not straight the site itself can
+  be one of several functions. If their lists for it differ, it gets the one that has all targets of the others: they come
+  to the middle of the same switch and know more about its index. If none has them all, these are several switches, and
+  neither the site nor the `ijmp` behind it gets a fact. But all of them must have an answer for the site. If a single one
+  has none, for example because the site never runs there, the site gets no fact, nothing says that these are several
+  switches, and the `ijmp` can get the list for all, as without a site.
+  * Shared code that **is a whole switch**, with the check of its index, has the list itself, and the jumps to it are
+    plain jumps. That is so if every function that keeps the jump in there has the same answer for it. A function
+    keeps it if it still has it with all sites cut off: it runs into the code, a branch leads there, or it begins
+    there. So a tail call to a function with a switch stays one, and in `for (;;) switch (x & 7)` the end of each case
+    goes back to the one switch.
+  * If the way of a site leads over another constant jump, the inner one is asked first. If it is the end of a whole
+    switch, or only one function has it, that one gets the list: the code up to it is not shared then.
+  * A site can have no answer, for example because it never runs: gcc leaves such ways when it copies a check. The other
+    sites keep their lists, but the function still has the jump in the shared code, which stays unknown, and so the
+    function stays open. Value ranges can close it, by cutting off the ways that never run (5.3 in `ROADMAP.md`). If two or
+    more of these ways meet at the jump in the shared code, only the checks that all of them have count there. If these are
+    a limit, the jump gets a list, and the function is closed.
+  * A site with a fact from somewhere else is not looked at, nor one with a jump on its way for which there is one or
+    for which our answer is switched off. So a user's fact at the `ijmp` of the shared code holds for all that jump
+    there, as long as there is none at the site. While a fact at a site is switched off, the jump in the shared code
+    gets none either, or the list would come back there.
+* **All functions that have the jump are asked,** each with its own form. The fact is the union of their lists (but
+  not for a site or a jump behind one, see above: there one list must have all, or they have to be equal),
+  has the weakest of their sources, and its note names everything that one of them assumed or left out. If one
+  refuses, there is no fact.
 * **Every fact is checked again** on the functions that it leads to. The loop ends only when `find` gives exactly the list,
   source and note of every fact, on forms with the cases of all jumps. A list that got longer replaces the old one. A fact
   without an answer is dropped, and its jump stays unknown for the rest of the update. So does one whose source goes to and fro between
@@ -924,25 +991,50 @@ reasons for all of this:
 * **It is bounded** by `MAX_ROUNDS` (64) rounds. A round finds all switches that can be reached, and the last one
   only checks, so switches can lie 63 deep in the cases of others. Beyond it, the error `.Tables_Not_Converged` is a warning like `.Not_Converged`:
   the results are valid, but without any jump table at all, also without those that had nothing to do with it.
-* **Shared jumps are bounded, too.** Each function with such a jump gets the cases of all, so the time grows with the square
-  of their number. For each shared jump the update multiplies the number of functions with the code behind the
-  list, and if the sum is above `MAX_SHARED` (100000 instructions, about 1 s in a debug build), **no shared jump** gets a
-  fact. Jumps of one function do not count and keep theirs, and lists that are switched off do not count either,
-  but if there is too much without them, their facts go like the others.
-  `Updater.too_much_shared` says if that was so. The listing has a line about it, and the
-  JSON the warning `Shared_Jumps`, which the website shows, too.
+* **Shared jumps are bounded, too.** This is about jumps that several functions have, so not about sites with targets of
+  their own. Each function with such a jump gets the cases of all, so the time grows with the square of their number.
+  For each shared jump the update multiplies the number of functions with the code behind the list, and if the sum is
+  above `MAX_SHARED` (100000 instructions, about 1 s in a debug build), **no shared jump** gets a fact. Jumps of one
+  function do not count and keep theirs, and lists that are switched off do not count either, but if there is too much
+  without them, their facts go like the others. The jumps that the fewest functions share are asked first, and as soon as
+  the lists found so far are too much, no other one is asked. `Updater.too_much_shared` says if that was so. The
+  listing has a line about it, and the JSON the warning `Shared_Jumps`, which the website shows, too.
 * All these facts assume something, and the `Proven` `No_Return` claims that rest on them do not show it (see "Functions").
-* **Known limits,** besides those of `find`. Only shared jumps below `MAX_SHARED` give wrong results: functions that are too
+* **Known limits,** besides those of `find`. Only jumps that are shared or have no check give wrong results: functions that are too
   large, and possibly a wrong guessed entry. The others leave jumps unknown, which is reported, or take time.
-  * **libgcc's `__tablejump2__` is shared by all functions that switch through it,** as avr-gcc does on devices with
-    `jmp`. About 20 to 35 such functions of ordinary size reach `MAX_SHARED`, fewer if their cases are long. Then all these
-    switches stay unknown.
+  * **Shared code that is not straight,** or that is reached by a branch, a skip or by running into it, has one list
+    for all that come there. Two switches in one function then stay unknown, and so do two functions with different
+    tables if one of them also has a site with a list to that code, or if they share a site behind a branch in there
+    (`breq J; nop; rjmp J; J: nop; ijmp`): it gets no list either. If all of them only branch there, or their sites
+    have no answer, each function gets the cases of the others. For a site that they share it is enough that one of them
+    has no answer for it. The same for any shared `ijmp` at which one source of our answers is switched off and the answer
+    has the other one, as its sites are plain jumps then. With about 20 to 35 functions of ordinary size `MAX_SHARED` is
+    reached, fewer if their cases are long, and all these switches stay unknown. `__tablejump2__` is straight, and avr-gcc
+    jumps to it, so there each of these jumps has a list of its own or none.
+  * **Several ways that never run, to one shared `ijmp`:** the list that the `ijmp` can get then may be longer than those of
+    the sites. With `x < 100` around all of it and `x < 10` before each jump, the site has its 10 targets and the `ijmp`
+    has 100, as only `x < 100` holds for all ways that meet there. The function then has code that is not its own. Only
+    seen in made-up programs.
+  * **A mega2560 image without its device.** The trampolines of the linker (`jmp` to a case, one for each entry of a
+    table) lie behind the vectors and are taken for more of them. So each case is a function that has the rest of the
+    switches' function in it, and all of them share the jumps. `MAX_SHARED` leaves them unknown if one function has many
+    switches with many cases: what counts grows with the square of the number of all cases. At -Os 10 switches of 10 cases
+    are too much, and 10 of 8 or 6 of 12 are not. With the device given all are found.
+  * **A site that several functions share, with address tables:** if all cases of one table are also cases of another
+    one, it looks like one switch, and one function gets the other cases, too. Not known from a compiler.
+  * **A check that gcc left out.** After `default: __builtin_unreachable()` nothing checks the index of a switch. If a case
+    of another switch goes to it with a higher one, the list has what the code reads behind the table, and no case.
+  * **A check on each way.** gcc -O2 copies the check of an index to the end of a loop, and the ways meet only behind
+    it, right before the jump. Each way limits the index, but no check holds for the phi of both, so `find` says
+    `Unlimited`. These switches stay unknown.
+  * A site needs an SSA form of a copy of its function in every round, and what has no list at the end is asked again and
+    again.
   * **`MAX_SHARED` does not bound the time.** It counts what is known before a run of `functions.update`, so it works one
     round late if that run finds many more functions with the same jump. How long that takes depends on the
     code. In a debug build, with a first switch whose 8 cases call all the other functions: about 9 s for 100 functions and
     1000 instructions in each case, 3 minutes and 2.3 GB for 600 functions and 4000 instructions, and all of it is thrown
     away. Below the limit every round costs a run: 33 switches with 8 cases of 6 instructions, each in a function that a
-    case of the one before calls, take 10 to 15 s. The way out would be targets for each function, not for the jump.
+    case of the one before calls, take 10 to 15 s.
   * If a wrong first list has led to code that takes the answer of another jump away, both are dropped.
   * Below `MAX_SHARED` each function that shares a jump gets the cases of all, as the fact does not know who jumps. So they
     are larger than they are, and share blocks. A case of the other function can then look like a tail call to the code that it
@@ -1140,8 +1232,10 @@ write_err := export.write(&sb, part)                      // a part, or a struct
   large with it. `ssa` has the lines of `-ssa` (or `-ssa=all`) for this function, so that nobody has to parse them:
   * `blocks` with `number`, `kind`, `addr`, `predecessors` and `successors` (numbers, one for each edge, so one can be there twice)
     and `lines`. The first line is the head of the block, the last one says where it goes.
-  * A line has the `addr` of its instruction or null, the `value` it defines or null, and `pieces`, which together are the line. A
-    piece is a string, or `{"text", "value"}` for the name of a value, or `{"text", "block"}` for that of a block.
+  * A line has the `addr` of its instruction or null, the `value` it defines or null, and `pieces`, which together are
+    the line. A piece is a string, or `{"text", "value"}` for the name of a value, or `{"text", "block"}` for that of a
+    block. `site` is there for a line whose `addr` is in shared code: the address of the jump that it runs for. The same
+    address can have lines for several of them.
   * `op` of a line says as data what the line does, e.g. `{"kind":"Sub","args":[0,4]}` for `r24.2 = sub r24.1, 0x1`. It is null for the
     head and for the list of the values at the entry. The operation that computes a value is there only once: in the line
     that defines it. The last line has the one that ends the block. Fields that say nothing for a `kind` are not there,
@@ -1162,7 +1256,8 @@ write_err := export.write(&sb, part)                      // a part, or a struct
     * `space` of a load or store, `reg` that an ordered write writes, `intrinsic` with its name. A `Result` has the `reg` or
       `space` that it is, and `result_of`: block and line of the call, intrinsic or ordered write, which is no value.
     * `cases` of a switch are the addresses for the block's `successors`, in their order; one successor more is for any
-      other address. The successors of a `Branch` are where it goes if its argument is not 0, and else.
+      other address. `through` of a `Switch` or `Unknown_Jump` is where the shared code starts that the jump runs
+      through. The successors of a `Branch` are where it goes if its argument is not 0, and else.
   * `values` has every value that the lines name, in the order of the text; `value` is an index in it. `name`, `kind`, `reg` (the register
     it was first written to), `bits`, or `space` for the contents of a whole space, `instructions` it comes from
     (a value at the entry, a phi and a constant have none of their own, only those of values they have replaced), and
@@ -1175,9 +1270,12 @@ write_err := export.write(&sb, part)                      // a part, or a struct
   * Names and numbers are made for one answer. They must not be saved or compared with those of another one, also not between the
     short and the complete text. Simplifying the form later will change which lines and values there are, not this format.
 * **Two sets of blocks.** `functions[].blocks` are the function's own blocks, the ones `-functions` counts.
-  `listing.blocks` are those of the discovery, which the listing prints: they are also split where other
-  functions jump in, and name all functions they belong to. `vfprintf` in `fibrec.elf` has 2 own blocks
-  and 3 in the listing. `block_count` is the number of own blocks and always there, also where `blocks` is left out.
+  `listing.blocks` are those of the discovery, which the listing prints: they are also split where other functions jump
+  in, and name all functions they belong to. `vfprintf` in `fibrec.elf` has 2 own blocks and 3 in the listing. A block
+  with `through` ends with a jump that goes through the shared code at this address, and its `edges` are where that jump
+  goes from here. In the listing such shared code has blocks of its own. If all who come there have targets of their
+  own, `functions` is `[]` and `run_through` is true: then an `indirect` jump at its end goes where each of them says.
+  `block_count` is the number of own blocks and always there, also where `blocks` is left out.
 * **Instructions are there once,** by address, as code can be shared. A block has its start and the number of
   its instructions; each one starts where the one before it ends. They are taken from the blocks and never from
   `blocks.Store.instrs`, which also has what an earlier state of the facts reached.
@@ -1188,10 +1286,11 @@ write_err := export.write(&sb, part)                      // a part, or a struct
   `session.option_names` and `avr.override_names`. `export_enum_names` lists all of them: a renamed enum
   value changes the format. Key and value of a fact are named as in `decisions.json`.
 * **Missing things:** a list with nothing in it is `[]`. `null` is "there is none" (`name`, `no_return`, `elf`, the
-  `addr` of a warning, `device.from`, `next`). Left out are only `blocks` and `ir` where they were not asked
-  for, `source` and `note` of a reason that is no fact, `functions` of an own block, and the fields that a key or a
-  value does not have. An edge has `tail_call` (true or false) in an own block and `tail_call_in_listing` (`no`,
-  `yes`, `except_target`) in the listing, where one jump can be both.
+  `addr` of a warning, `device.from`, `next`). Left out are only `blocks` and `ir` where they were not asked for,
+  `source` and `note` of a reason that is no fact, `functions` of an own block, `through` and `run_through` of a block,
+  `through` of an `op` and `site` of a line where there is no shared code, and the fields that a key or a value does not
+  have. An edge has `tail_call` (true or false) in an own block and `tail_call_in_listing` (`no`, `yes`,
+  `except_target`) in the listing, where one jump can be both.
 * **Text is raw:** names and notes from the binary or the project are only escaped as JSON, and bytes that are
   not UTF-8 become U+FFFD. Whoever shows them has to escape them.
 * **The same results give the same bytes:** no times, folders or counters. The facts on a key are sorted by
@@ -1342,6 +1441,9 @@ new states; `place.js` has the address and all links, `data.js` what the server 
   * Blocks have their number (`b3`), with links to the blocks before and after them. The names of values are bold, but not those of
     constants. Lines have the address of their instruction; it is shown once if the next lines come from it, too. A line without one,
     like a phi, belongs to the start of its block.
+  * A line of shared code (`site`) has its own address, but it stands for the jump that it runs for: that is the
+    selected instruction, also in the address, as only the jump is in the function. The right side names the shared code
+    and links to it in the listing.
   * "Complete" switches to the text of `-ssa=all`. "IR" means nothing here and is hidden, but stays as it was for the other views.
   * The selected instruction is kept when the view changes. Several lines can come from one: its first one is selected
     (`rowsByInstruction`), and the others are highlighted, too. For one without a line it is the first line of the nearest

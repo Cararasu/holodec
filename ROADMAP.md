@@ -338,6 +338,8 @@ Both variants pass the corpus execution tests.
 - [ ] Each result says what it rests on (proven, or the assumptions it needs) and which check narrowed it. It
       is computed again when needed and never saved. It is part of the JSON export.
 - [ ] Computed jumps that phase 3 does not recognise use it.
+- [ ] A way that never runs is cut off: if the possible values, or a constant from 5.1, decide a branch, the
+      other way out of it is no part of the function any more.
 
 **Exit (5.3):** in the corpus execution tests, no value ever lies outside its computed range; for 8-bit
 values, the ranges agree with trying all inputs.
@@ -497,19 +499,44 @@ Steps 1 to 7 are done.
   to its own code: in `cpi; brcs L; ldi; rjmp D; L: push; push; ret; ...; D: add; ret`, `D`
   becomes a function. None in the corpus. The switch of `dense` at -O0 on attiny85 is of that kind, so its cases
   (342 bytes) are missing from the function, and nothing reports it.
-- **Jump tables that several functions share:** with two switches in different functions, both have the jump in
-  `__tablejump2__`, and its one fact holds the targets of both. So each function gets the cases of the other, too, which
-  makes both too large, and one of these cases can look like a tail call to the code after its own switch, which
-  makes a function of that (tried with made-up code; no corpus build has two such switches). As the time grows with the
-  square of the functions (100 with 8 cases each took 44 s), there is a limit, and beyond it none of these switches
-  is resolved: about 20 to 35 functions that switch through `__tablejump2__`, which larger firmware has. The limit works
-  one round late, as it counts what is known before a run: if the 8 cases of one switch call the functions with the
-  others, 100 of them take about 9 s with 1000 instructions in each case, and 600 with 4000 take 3 minutes and 2.3 GB.
-  It needs targets per function, i.e. a `Jump_Targets` fact with the function in its key, or a copy of such a stub in
-  each caller.
+- **Jump tables behind shared code that is not straight:** a jump to `__tablejump2__` has its own
+  targets, as the code there is straight up to its `ijmp`. If the shared code has a branch, or is
+  reached by one or by running into it, the one fact on its jump holds the targets of all who come
+  there, if none of them has a list for its own jump to that code. A constant jump behind such a
+  branch is also shared by all of them. It gets a fact only if the list of one function has all
+  targets, as for one switch that others enter in the middle, and else all of it stays unknown.
+  With the one list for all each function gets the cases of the others, too, which makes them too large,
+  and one of these cases can look like a tail call to the code after its own switch, which makes a
+  function of that. avr-gcc's own shared code is not like that; hand-written code can be. As the
+  time grows with the square of the functions, there is a limit (`MAX_SHARED`), and beyond it none
+  of these switches is resolved. It works one round late, as it counts what is known before a run,
+  so made-up programs can take minutes and gigabytes before they get there. A `Jump_Targets` fact
+  with the function in its key would be the way out.
+- **A way to a switch that never runs:** gcc copies checks, and one of the copies can lead to
+  `__tablejump2__` although it never runs there. It has no answer, so the function stays open,
+  although its switches have their lists. Value ranges can close it, by cutting off such ways (5.3).
+  If several of these ways meet at the `ijmp`, it can get a list, and the function is closed. That
+  list can be longer than those of the switches. Only seen in made-up programs, see `src/README.md`.
+- **Tables contained in each other:** if several functions share a jump behind a branch in shared
+  code, and all cases of one table are also cases of another one, that looks like one switch that
+  some enter in its middle, and one function gets the cases of the other. The addresses that were
+  read from the table would tell them apart: `find` knows them, but its `Result` does not have them.
+  Not known from a compiler.
+- **A mask after a sum:** `inc r24; andi r24, 3` has four values, but the mask counts as a part of
+  the calculation there, and without a check the jump is refused as `Unlimited`, also behind a
+  branch on `r24 == r22`, which says nothing about the length. Only a jump that stays unknown.
+- **An index that is checked on each way:** for a `switch` in a loop gcc -O2 copies the check to
+  the end of the loop, and the ways meet only behind it, right before the jump. The search for
+  tables wants one check that holds for all ways, so the jump stays unknown. Value ranges would
+  find it: the range of the phi is that of its ways together.
+- **Trampolines taken for vectors:** in a mega2560 ELF file without `-device` the linker's
+  trampolines (`jmp` to a case) follow the vectors and look like more of them. Each case becomes a
+  function, all of them share the rest of the switches, and with 20 or more switches in one
+  function the limit for shared jumps leaves all unknown. The symbol `__trampolines_start` says
+  where they begin.
 - **Jump tables that are not found:** a switch over one byte with more than 127 cases, one whose range the compiler knew
   without a check (`x % 5`), one that is also behind a check of something that is read with its index (`if (ok[x])`), one over a
-  `uint32_t`, and two switches in one function that share the jump of `__tablejump2__`. The jump stays
+  `uint32_t`, and two switches in one function that share a jump behind code that is not straight. The jump stays
   unknown, which is reported. `src/README.md`, "Jump tables", has all limits.
 - **Time for deeply nested jump tables:** every switch that is only reached through a case of another one takes a run of
   the whole analysis more, up to 63 deep. Beyond that the program gets no jump table at all. The time is also quadratic in
