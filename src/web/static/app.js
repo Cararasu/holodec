@@ -233,8 +233,9 @@ function showSwitches() {
 
 // --- the selected instruction -----------------------------------------------------------
 
-// The instruction of a row. A line of an SSA form without one stands at the start of its block.
-const addrOf = row => row.dataset.addr ?? startOf(row);
+// The instruction of a row. A line of an SSA form without one stands at the start of its block, and one of shared code is
+// there for the jump that runs through it, which is part of the function.
+const addrOf = row => row.dataset.site ?? row.dataset.addr ?? startOf(row);
 
 // Without a known address it is the first row. `row`: a certain one of the instruction.
 function select(addr, row = rowOf.get(addr) ?? rows[0] ?? null) {

@@ -29,7 +29,7 @@ export function drawFunction(f, blocks) {
 export function drawListing(blocks) {
 	return blocks.map(block => el("section", "block",
 		data.functionAt.has(block.start) && el("h3", "cut entry", functionLink(block.start)),
-		el("h3", "cut", `block ${short(block.start)}, in `, fewNames(block.functions)),
+		el("h3", "cut", `block ${short(block.start)}, in `, block.functions.length > 0 ? fewNames(block.functions) : "no function"),
 		block.run.map((instr, i) => instructionRow(instr, block, i)),
 		el("p", "next", whatNext(block, to => link(listingHash(to), to))),
 	));
@@ -62,7 +62,7 @@ function withName(text, block) {
 	const operand = text.match(/0x[0-9a-f]+$/)?.[0];
 	if (!operand) return text;
 	const to = address(number(operand));
-	const goes = block.calls.includes(to) || block.edges.some(edge => edge.target === to && (edge.kind === "Jump" || edge.kind === "Branch"));
+	const goes = block.calls.includes(to) || block.through === to || block.edges.some(edge => edge.target === to && (edge.kind === "Jump" || edge.kind === "Branch"));
 	const f = goes && data.functionAt.get(to);
 	const name = f?.name && !isNumber(f.name) && f.label;
 	return name ? [text.slice(0, -operand.length), el("span", nameClass(name), name)] : text;
@@ -82,8 +82,11 @@ const EDGES = {
 // edge is a line in a graph, only what one cannot see there, which can be nothing.
 export function whatNext(block, target, drawn = null) {
 	const says = drawn ? [] : block.calls.map(to => ["calls ", codeLink(to)]);
+	if (block.through) says.push(["runs through the shared code at ", codeLink(block.through)]);
 	const returns = block.edges.some(edge => edge.kind === "Call_Return");
-	if (block.indirect) says.push([returns ? "calls code that is not known" : "goes on at a place that is not known"]);
+	// Code that is only there for the jumps through it: each of them has its own targets.
+	if (block.indirect && block.run_through) says.push(["goes on where the jump to here says"]);
+	else if (block.indirect) says.push([returns ? "calls code that is not known" : "goes on at a place that is not known"]);
 	for (const edge of block.edges) {
 		if (drawn?.(edge)) continue;
 		const verb = EDGES[edge.kind] ?? "goes to ";
@@ -92,10 +95,10 @@ export function whatNext(block, target, drawn = null) {
 		else if (edge.tail_call_in_listing === "except_target") says.push([verb, target(edge.target), " (a tail call, except in ", codeLink(edge.target), ")"]);
 		else says.push([verb, target(edge.target)]);
 	}
+	if (block.edges.length + block.calls.length === 0 && !block.indirect && !block.is_return && !block.lift_failed) says.push(["has no targets"]);
 	if (block.is_return && !drawn) says.push(["returns"]);
 	if (block.lift_failed) says.push([el("span", "warn", "runs into code that could not be read")]);
 	if (block.calls.length > 0 && !returns && !block.lift_failed) says.push(["does not come back from there"]);
-	if (block.calls.length + block.edges.length + says.length === 0 && !block.is_return) says.push(["nothing follows"]);
 	return says.map((part, i) => [i > 0 ? "; " : "", part]);
 }
 

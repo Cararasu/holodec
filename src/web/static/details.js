@@ -18,8 +18,8 @@ export function drawSelected(instr) {
 		...calls.map(to => data.functionAt.has(to)
 			? el("p", "", "Calls ", functionLink(to), data.functionAt.get(to).returns ? ", which returns." : ", which does not return.")
 			: el("p", "", `Calls ${to}.`)),
-		...owners.length <= 6
-			? [el("p", "", "Belongs to ", listed(owners), ".")]
+		...owners.length === 0 ? [el("p", "", "Belongs to no function.", block.run_through && " Others only run through it, each to its own targets.")]
+			: owners.length <= 6 ? [el("p", "", "Belongs to ", listed(owners), ".")]
 			: [el("p", "", `Belongs to ${owners.length} functions:`), ...folded(owners.map(a => el("p", "", a)), 4)],
 	];
 }

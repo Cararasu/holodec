@@ -2,7 +2,7 @@
 // the user has marked. Names and numbers are good for one answer only, so they are never kept and never in the address.
 
 import {el, plural} from "./dom.js";
-import {functionHash, hashOf, link, place, short} from "./place.js";
+import {functionHash, hashOf, link, listingHash, place, short} from "./place.js";
 import {codeRow} from "./code.js";
 
 // The form on the page: f, own (the function's own blocks), blocks and values (from the server), all (the complete text),
@@ -23,6 +23,7 @@ export function drawSsa(f, own, form, all) {
 		const rows = rest.map((line, i) => {
 			const row = codeRow(line.addr, drawPieces(line, block, i + 1));
 			if (line.addr && line.addr === rest[i - 1]?.addr) row.classList.add("again");
+			if (line.site) row.dataset.site = line.site;
 			return row;
 		});
 		const node = el("section", "block", el("h3", "", drawPieces(head, block, 0)), rows);
@@ -120,7 +121,8 @@ export function drawMarked() {
 	if (shown.marked === null) return [];
 	const value = shown.values[shown.marked];
 	const {defined} = value;
-	const from = value.instructions.map(addr => link(hashOf({...place, f: shown.f.entry, l: null, i: addr, view: "listing"}), addr));
+	const isOwn = addr => shown.own.some(block => block.run.some(instr => instr.addr === addr)); // shared code is not
+	const from = value.instructions.map(addr => link(isOwn(addr) ? hashOf({...place, f: shown.f.entry, l: null, i: addr, view: "listing"}) : listingHash(addr), addr));
 	const facts = [
 		["Is", KINDS[value.kind]],
 		["Width", value.bits !== null && plural(value.bits, "bit")],
@@ -140,6 +142,7 @@ export function drawMarked() {
 // What the right side has to say if the selected row is not simply one of the instruction at `addr`.
 export function noteOf(row, addr) {
 	if (row.dataset.addr === addr) return [];
+	if (row.dataset.site === addr) return [el("p", "", "The selected line belongs to ", link(listingHash(row.dataset.addr), row.dataset.addr), ", which runs here for this jump.")];
 	const has = shown.root.querySelector(`.ins[data-addr="${addr}"]`);
 	return [el("p", "", !has && "No line comes from this instruction. ",
 		row.dataset.addr ? "The nearest one is selected." : "The selected line belongs to its block and to no instruction.")];

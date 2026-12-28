@@ -212,7 +212,7 @@ class Site:
             addr, text = rows[-1]
             operand = re.search("0x[0-9a-f]+$", text)
             to = operand and "0x%04x" % int(operand.group(), 16)
-            goes = block["calls"] + [edge["target"] for edge in block["edges"] if edge["kind"] in ("Jump", "Branch")]
+            goes = block["calls"] + [block.get("through")] + [edge["target"] for edge in block["edges"] if edge["kind"] in ("Jump", "Branch")]
             if to in goes and to in self.names and not is_number(self.names[to]) and not re.match(r"sb[ir][cs]\b", text):
                 rows[-1] = (addr, text[:operand.start()] + self.names[to])
         return rows
@@ -226,6 +226,21 @@ def shown_rows(section, where):
         check(parts.get("button") == addr[2:], "%s: the address in the row of %s is %r" % (where, addr, parts.get("button")))
         rows.append((addr, parts.get("span")))
     return rows
+
+
+def check_way(section, block, where):
+    """What the page says of a block that ends with a jump through shared code, and of code that is only there for that."""
+    text = "".join(p.text() for p in section.classed("next"))
+    way = re.findall("runs through the shared code at (0x[0-9a-f]+|[^;]+)", text)
+    check(len(way) == ("through" in block), "%s: a jump through %s says %r" % (where, block.get("through"), text))
+    if way and way[0].startswith("0x"):
+        check(way[0] == block["through"], "%s: it goes through %s, not %s" % (where, way[0], block["through"]))
+    ends = block["edges"] or block["calls"] or block["is_return"] or block["indirect"] or block["lift_failed"]
+    check(("has no targets" in text) == (not ends), "%s: it says %r" % (where, text))
+    if "functions" in block:  # one of the listing
+        nobody = not block["functions"]
+        check(("in no function" in "".join(h3.text() for h3 in section.tagged("h3"))) == nobody, where + ": the functions of the block are wrong")
+        check(("where the jump to here says" in text) == (block["indirect"] and block.get("run_through", False)), "%s: it says %r" % (where, text))
 
 
 def check_equal(where, what, got, want):
@@ -249,7 +264,10 @@ def check_page(site, page, where, blocks, view=""):
 
     if blocks is None:
         return
-    shown = [shown_rows(section, where) for section in page.by_id("code", where).classed("block")]
+    sections = page.by_id("code", where).classed("block")
+    shown = [shown_rows(section, where) for section in sections]
+    for section, block in zip(sections, blocks):
+        check_way(section, block, "%s, block %s" % (where, block["start"]))
     for i, (got, block) in enumerate(zip(shown, blocks)):
         check_equal("%s, block %d (%s)" % (where, i, block["start"]), "instruction", got, site.rows(block))
     check(len(shown) == len(blocks), "%s: %d blocks, not %d" % (where, len(shown), len(blocks)))
@@ -284,6 +302,7 @@ def check_graph(open_page, site, function, moved=None):
         block = next((block for block in function["blocks"] if block["start"] == start), None)
         check(block, "%s: block %s is not one of the function's own" % (where, start))
         check_equal("%s, block %s" % (where, start), "instruction", shown_rows(box, where), site.rows(block))
+        check_way(box, block, "%s, block %s" % (where, start))
     check_equal(where, "block", list(boxes), [block["start"] for block in function["blocks"]])
 
     edges = []
@@ -334,6 +353,7 @@ def check_ssa(open_page, site, function, complete=False):
             addr = row.attrs.get("data-addr")
             check(button.text() == (addr or "")[2:], "%s: the address in the row of %s is %r" % (here, addr, button.text()))
             lines.append((addr, text))
+        check_equal(here, "jump", [row.attrs.get("data-site") for row in section.classed("ins")], [line.get("site") for line in block["lines"][1:]])
         check_equal(here, "line", [(addr, text.text()) for addr, text in lines],
             [(line["addr"], "".join(piece if isinstance(piece, str) else piece["text"] for piece in line["pieces"])) for line in block["lines"]])
         for at, ((_, text), line) in enumerate(zip(lines, block["lines"])):
@@ -348,6 +368,11 @@ def check_ssa(open_page, site, function, complete=False):
             links = [(a.text(), a.attrs.get("data-goal")) for a in text.tagged("a")]
             check_equal(here + ", line %d" % at, "link", links, [(piece["text"], "%d 1" % piece["block"])
                 for piece in line["pieces"][at == 0:] if not isinstance(piece, str) and "block" in piece])  # the head starts with its own name
+    # A jump through shared code has all of that code in its line, and nothing else has.
+    code = {block["addr"]: block for block in form["blocks"] if block["kind"] == "Code"}
+    for block in function["blocks"]:
+        ways = [line["op"]["through"] for line in code[block["start"]]["lines"] if "through" in (line.get("op") or {})]
+        check(ways == ([block["through"]] if "through" in block else []), "%s, block %s: the form goes through %r" % (where, block["start"], ways))
     # `uses` leaves out the definition.
     check(named == sum(value["uses"] + (value["defined"] is not None) for value in form["values"]), "%s: %d names of values" % (where, named))
 
@@ -683,6 +708,36 @@ def use_exits(tab, leaving):
     user.expect("beside()", "", "the right side")
 
 
+def use_shared_code(tab, shared, nowhere):
+    # A line of shared code stands for the jump through it: that one is in the function, in every view.
+    user = User(tab, shared)
+    function = shared.functions[0]
+    lines = [(block["number"], i, line) for block in ssa_form(shared, function)["blocks"] for i, line in enumerate(block["lines"]) if "site" in line]
+    sites = sorted({line["site"] for _, _, line in lines})
+    check(len(sites) == 2, "%s: jumps through shared code: %r" % (shared.name, sites))
+    for number, i, line in lines:
+        user.open(ssa_place(function))
+        tab.click("rowAt(%d, %d).querySelector('button')" % (number, i))
+        tab.run("new Promise(done => setTimeout(done, 300))")
+        user.expect("[chosen(), location.hash]", [[number, i], ssa_place(function, at=line["site"])], "a line of shared code")
+        user.expect("beside().includes('belongs to %s, which runs here for this jump')" % line["addr"], True, "the right side")
+        user.view("listing")
+        user.expect("addrChosen()", line["site"], "the row in the listing")
+    # The value that is made there leads to the shared code, which only the whole program has.
+    user.open(ssa_place(function))
+    number, i, line = next(entry for entry in lines if entry[2]["value"] is not None)
+    tab.click("rowAt(%d, %d).querySelector('.value')" % (number, i))
+    user.expect("[...document.querySelectorAll('#selected .long a')].map(a => a.getAttribute('href')).includes('#l=%s&view=ssa')" % line["addr"], True, "the link to the shared code")
+    # What is in no function says so, and only shared code that others run through says that, too.
+    for site in (shared, nowhere):
+        user = User(tab, site)
+        for block in site.listing:
+            if not block["functions"]:
+                user.open("#l=" + block["start"])
+                user.expect("[addrChosen(), beside().includes('Belongs to no function'), beside().includes('Others only run through it')]",
+                    [block["start"], True, block.get("run_through", False)], "code in no function")
+
+
 def save_project(holodec, file, *flags):
     done = subprocess.run([holodec, file, *flags, "-save"], capture_output=True, timeout=LIMIT)
     check(done.returncode == 0, "holodec -save: %r" % done.stderr)
@@ -807,15 +862,11 @@ def check_listing(open_page, site, first=0, size=None):
     return size
 
 
-def hostile_elf():
-    """An ELF for AVR with eight functions, each calls the next one, with the hostile names. The second one also
-    runs into the third, which is a loop: its jump to its own start is a tail call for the second, and to an own block."""
-    # 0: rcall 0x4, ret; 4: rcall 0x8, breq 0x8; 8: sbrc r24, 0, rjmp 0x8, rcall 0x10, ret; 0x10: rcall 0x14, ret;
-    # 0x14: rcall 0x18, ret; 0x18: rcall 0x1c, ret; 0x1c: rcall 0x20, ret; 0x20: ret
-    code = struct.pack("<17H", 0xD001, 0x9508, 0xD001, 0xF001, 0xFD80, 0xCFFE, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0x9508)
+def make_elf(code, functions):
+    """An ELF for AVR with this code at 0. `functions`: address, size and name of each."""
     names = b"\0"
     symbols = bytes(16)
-    for addr, size, name in zip((0, 4, 8, 0x10, 0x14, 0x18, 0x1C, 0x20), (4, 4, 8, 4, 4, 4, 4, 2), HOSTILE_NAMES):
+    for addr, size, name in functions:
         symbols += struct.pack("<3I2BH", len(names), addr, size, 0x12, 0, 1)  # global function
         names += name.encode() + b"\0"
     at_code = 52 + 32
@@ -831,19 +882,64 @@ def hostile_elf():
     return header + segment + code + symbols + names + sections
 
 
+def make_hex(code):
+    text = ""
+    for at in range(0, len(code), 16):
+        record = bytes([len(code[at:at + 16]), 0, at, 0]) + code[at:at + 16]
+        text += ":%s%02X\n" % (record.hex().upper(), -sum(record) & 0xFF)
+    return (text + ":00000001FF\n").encode()
+
+
+def hostile_elf():
+    """Eight functions, each calls the next one, with the hostile names. The second one also runs into the third, which is
+    a loop: its jump to its own start is a tail call for the second, and to an own block."""
+    # 0: rcall 0x4, ret; 4: rcall 0x8, breq 0x8; 8: sbrc r24, 0, rjmp 0x8, rcall 0x10, ret; 0x10: rcall 0x14, ret;
+    # 0x14: rcall 0x18, ret; 0x18: rcall 0x1c, ret; 0x1c: rcall 0x20, ret; 0x20: ret
+    code = struct.pack("<17H", 0xD001, 0x9508, 0xD001, 0xF001, 0xFD80, 0xCFFE, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0xD001, 0x9508, 0x9508)
+    return make_elf(code, zip((0, 4, 8, 0x10, 0x14, 0x18, 0x1C, 0x20), (4, 4, 8, 4, 4, 4, 4, 2), HOSTILE_NAMES))
+
+
 def leaving_hex():
-    """An Intel HEX with a branch to where no code is, so an SSA form has a block for that with the address of the branch.
-    It also calls a function that cannot be read, whose SSA form has a line without any instruction."""
-    code = struct.pack("<5H", 0xF421, 0xD001, 0x9508, 0xFFFF, 0xFFFF)  # 0: brne 0xa, 2: rcall 0x6, 4: ret
-    record = bytes([len(code), 0, 0, 0]) + code
-    return ":%s%02X\n:00000001FF\n" % (record.hex().upper(), -sum(record) & 0xFF)
+    """A branch to where no code is, so an SSA form has a block for that with the address of the branch. It also calls a
+    function that cannot be read, whose SSA form has a line without any instruction."""
+    return make_hex(struct.pack("<5H", 0xF421, 0xD001, 0x9508, 0xFFFF, 0xFFFF))  # 0: brne 0xa, 2: rcall 0x6, 4: ret
 
 
-def check_sites(open_page, pool, fibrec, media, hostile, project):
+def shared_code():
+    """One function that has two switches, both through the same code at its end."""
+    # 0: cpi r24, 2, brcs 0x6, ret; 6: Z = 8 + r24, rjmp 0x30; 0x10: rjmp 0x14, rjmp 0x16; 0x14: inc r25; 0x16: lds r24, 0x100,
+    # cpi r24, 2, brcs 0x20, ret; 0x20: Z = 0x15 + r24, rjmp 0x30; 0x2a: rjmp 0x2e, rjmp 0x2e; 0x2e: ret; 0x30: nop, ijmp
+    return struct.pack("<26H", 0x3082, 0xF008, 0x9508, 0x2FE8, 0xE0F0, 0x5FE8, 0x4FFF, 0xC010, 0xC001, 0xC001, 0x9593, 0x9180, 0x0100,
+        0x3082, 0xF008, 0x9508, 0x2FE8, 0xE0F0, 0x5EEB, 0x4FFF, 0xC003, 0xC001, 0xC000, 0x9508, 0x0000, 0x9409)
+
+
+# The shared code is a function with a name, which the page has in place of the address.
+def named_elf():
+    return make_elf(shared_code(), [(0, 0x30, "two_switches"), (0x30, 4, "helper")])
+
+
+# Two jumps for which the user says that they go nowhere, one of them through shared code. For the jump in there the user
+# names a target. So that one is in no function either, but nobody runs through it.
+def nowhere_hex():
+    return make_hex(struct.pack("<6H", 0xF409, 0xC001, 0x9409, 0x0000, 0x9409, 0x9508))  # 0: brne 4, 2: rjmp 6, 4: ijmp, 6: nop, ijmp, 10: ret
+
+
+NOWHERE = {"holodec_project": 1, "facts": [{"kind": "Jump_Targets", "subject": "code", "addr": addr, "targets": targets, "complete": True}
+    for addr, targets in (("0x2", []), ("0x4", []), ("0x8", ["0xa"]))]}
+
+
+def check_sites(open_page, pool, fibrec, media, hostile, project, shared, named, nowhere):
     # The two kinds of blocks: another function jumps into the middle of one of vfprintf's own.
     vfprintf = fibrec.function("vfprintf")
     listed = [block for block in fibrec.listing if vfprintf["entry"] in block["functions"]]
     check((len(vfprintf["blocks"]), len(listed)) == (2, 3), "vfprintf has %d own blocks and %d in the listing, not 2 and 3" % (len(vfprintf["blocks"]), len(listed)))
+    ways = [block["through"] for block in shared.functions[0]["blocks"] if "through" in block]
+    check(ways == ["0x0030"] * 2 and [block["start"] for block in shared.listing if block.get("run_through")] == ["0x0030"], "no shared code to check: %r" % ways)
+    check([row[1] for block in named.functions[0]["blocks"] for row in named.rows(block)[-1:] if "through" in block] == ["rjmp helper"] * 2, "no shared code with a name to check")
+    empty = [block["start"] for block in nowhere.functions[0]["blocks"] if not block["edges"]]
+    check(empty == ["0x0002", "0x0004"], "no jumps without targets to check: %r" % empty)
+    alone = [(block["start"], block.get("run_through", False)) for block in nowhere.listing if not block["functions"]]
+    check(alone == [("0x0006", True), ("0x000a", False)], "no code outside of all functions to check: %r" % alone)
     check([f["name"] for f in hostile.functions] == list(HOSTILE_NAMES), "holodec does not find the hostile names")
 
     second = hostile.functions[1]["blocks"]
@@ -855,16 +951,17 @@ def check_sites(open_page, pool, fibrec, media, hostile, project):
     largest = max(media.functions, key=lambda f: sum(block["instructions"] for block in f["blocks"]))
     chosen = {f["entry"]: f for f in [largest, media.functions[-1], *split]}
 
-    sites = (fibrec, media, hostile)
+    small = [(site, site.functions) for site in (hostile, shared, named, nowhere)]
+    sites = (fibrec, media, *(site for site, _ in small))
     first = [pool.submit(check_listing, open_page, site) for site in sites]
     rest = [pool.submit(check_function, open_page, fibrec, fibrec.functions[0], "")]
-    for site, functions in ((fibrec, [vfprintf]), (media, chosen.values()), (hostile, hostile.functions)):
+    for site, functions in ((fibrec, [vfprintf]), (media, chosen.values()), *small):
         rest += [pool.submit(check_function, open_page, site, f) for f in functions]
     most = max(media.functions, key=lambda f: len(f["blocks"]))
-    for site, functions in ((fibrec, [vfprintf, fibrec.function("__ultoa_invert")]), (media, [largest, most]), (hostile, hostile.functions)):
+    for site, functions in ((fibrec, [vfprintf, fibrec.function("__ultoa_invert")]), (media, [largest, most]), *small):
         rest += [pool.submit(check_graph, open_page, site, f) for f in functions]
     entered_again = next(f for f in fibrec.functions if ssa_form(fibrec, f)["blocks"][0]["kind"] == "Entry")
-    for site, functions in ((fibrec, [vfprintf, entered_again]), (media, [largest, most]), (hostile, hostile.functions)):
+    for site, functions in ((fibrec, [vfprintf, entered_again]), (media, [largest, most]), *small):
         rest += [pool.submit(check_ssa, open_page, site, f, complete) for f in functions for complete in (False, True)]
     fibonacci = project.function("fibonacci")
     moved = {"0x0054": (-321, 77), "0x005e": (400, -50)}
@@ -912,26 +1009,28 @@ def main():
     sites = []
     pool = ThreadPoolExecutor(AT_ONCE)
     try:
-        path = os.path.join(folder, "hostile.elf")
-        with open(path, "wb") as file:
-            file.write(hostile_elf())
-        branch = os.path.join(folder, "leaving.hex")
-        with open(branch, "w", encoding="ascii") as file:
-            file.write(leaving_hex())
+        made = []
+        for name, data in (("hostile.elf", hostile_elf()), ("leaving.hex", leaving_hex()), ("shared.hex", make_hex(shared_code())), ("named.elf", named_elf()),
+                ("nowhere.hex", nowhere_hex()), ("nowhere.json", json.dumps(NOWHERE).encode())):
+            made.append(os.path.join(folder, name))
+            with open(made[-1], "wb") as file:
+                file.write(data)
+        path, branch, through, called, empty, decisions = made
+        save_project(holodec, empty, "-import=" + decisions)
         copy, large = os.path.join(folder, "copy.elf"), os.path.join(folder, "large.hex")
         for source, to in (("workingdir/fibrec.elf", copy), ("workingdir/media_unit_fw.hex", large)):
             shutil.copyfile(source, to)
             done = subprocess.run([holodec, to, "-save"], capture_output=True, timeout=LIMIT)  # makes copy.elf.holodec, which is used from now on
             check(done.returncode == 0, "holodec -save: %r" % done.stderr)
-        for binary in ("workingdir/fibrec.elf", "workingdir/media_unit_fw.hex", path, copy, branch, large):
+        for binary in ("workingdir/fibrec.elf", "workingdir/media_unit_fw.hex", path, copy, branch, large, through, called, empty):
             sites.append(Site(program, holodec, binary))
-        fibrec, media, hostile, project, leaving, paged = sites
+        fibrec, media, hostile, project, leaving, paged, shared, named, nowhere = sites
         with running_browser(browser, folder) as port:
-            pages = check_sites(lambda url: browse(port, url), pool, fibrec, media, hostile, project)
+            pages = check_sites(lambda url: browse(port, url), pool, fibrec, media, hostile, project, shared, named, nowhere)
         # Only now, as this changes the project. Each has its own browser, as a tab behind another one is not used like one in front.
         uses = [pool.submit(use_page, browser, folder, *parts) for parts in (
             [(use_views, media), (use_marks, media), (use_pages, paged, holodec)],
-            [(use_switches, media), (use_exits, leaving)],
+            [(use_switches, media), (use_exits, leaving), (use_shared_code, shared, nowhere)],
             [(use_changing_project, project, holodec)])]
         for use in uses:
             use.result()
