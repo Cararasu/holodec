@@ -23,6 +23,11 @@ new_value :: proc(f: ^Function, v: Value, arguments: []Value_Id) -> Value_Id {
 	id := Value_Id(len(f.values))
 	append(&f.values, v)
 	append(&f.meta, Meta{})
+	if f.edit != nil {
+		append(&f.edit.next, NO_VALUE)
+		append(&f.edit.prev, NO_VALUE)
+		append(&f.edit.label, 0)
+	}
 	if len(arguments) > 0 do set_args(f, id, arguments)
 	return id
 }
@@ -102,7 +107,7 @@ Replace_Error :: enum u8 {
 	Cyclic,          // `old` is an argument of `new`, which is no phi. Longer ways are not looked for
 	Carry_Asked_For, // a Carry or Overflow asks about `old`, and `new` is another operation
 	Orders_Memory,   // `old` is a memory that an Ordered_Write gives: accesses could pass the write then
-	No_Pass,         // `old` is a phi, whose place needs a reason to be gone, and `pass` is None
+	No_Pass,         // `old` is a phi, whose place needs a reason to be gone, and `pass` is None or Unused
 	Unknown_Basis,   // Function.bases does not have `basis`; it can be one of another table
 }
 
@@ -124,6 +129,9 @@ Replace_Error :: enum u8 {
 // `new` must be the same operation on the same operands. That the operands are the same can rest on
 // something that equal values do not need, so the bases of the arguments of both are then added here.
 // Phis that use `old` can become trivial; that is for the caller to look at.
+//
+// It works inside and outside of an edit, see `edit_begin`. Outside, it searches the list of the block for `old`, so
+// many replacements in a long block belong into one.
 replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass.None, basis := facts.Basis_Id(0)) -> Replace_Error {
 	if !is_value(f, old) || !is_value(f, new) do return .No_Value
 	if old == new do return .Same_Value
@@ -142,7 +150,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	if n.kind != .Phi && slice.contains(args(f, new), old) do return .Cyclic
 	asked := carry_asked_for(f, old)
 	if asked && !(whole && same_operation(f, old, new)) do return .Carry_Asked_For
-	if o.kind == .Phi && pass == .None do return .No_Pass
+	if o.kind == .Phi && (pass == .None || pass == .Unused) do return .No_Pass
 	if !facts.basis_exists(&f.bases, basis) do return .Unknown_Basis
 	basis := basis
 	if asked do for id in ([2]Value_Id{old, new}) do basis = facts.basis_union(&f.bases, basis, all_args_basis(f, id))
@@ -154,9 +162,13 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 			kind = .Op, code = .Extract, type = .Bits, bits = o.bits, imm = u64(offset),
 			reg = o.reg, addr = o.addr, site = o.site, no_addr = o.no_addr, block = o.block,
 		}, {new})
-		list := &f.blocks[o.block].values
-		at, found := slice.linear_search(list[:], old)
-		inject_at(list, found ? at + 1 : 0, by) // a phi is not in the list, but before it
+		if f.edit != nil {
+			put_after(f, by, o.kind == .Phi ? NO_VALUE : old)
+		} else {
+			list := &f.blocks[o.block].values
+			at, found := slice.linear_search(list[:], old)
+			inject_at(list, found ? at + 1 : 0, by) // a phi is not in the list, but before it
+		}
 	}
 	if whole && n.reg == REG_NONE && n.kind != .Const do f.values[new].reg = o.reg
 
@@ -165,6 +177,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 		set_arg(f, use, by)
 		f.uses[use].basis = facts.basis_union(&f.bases, f.uses[use].basis, basis)
 		link(f, by, use)
+		count_work(f)
 		use = next
 	}
 	f.values[old].users = 0
@@ -181,6 +194,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 			p.next = f.meta[new].places
 			f.meta[new].places = at
 		}
+		count_work(f)
 		at = next
 	}
 	f.meta[old].places = 0
@@ -190,6 +204,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 		origin.offset += offset
 		origin.next = f.meta[new].origins
 		f.meta[new].origins = at
+		count_work(f)
 		at = next
 	}
 	f.meta[old].origins = 0
@@ -212,21 +227,27 @@ set_arg :: proc(f: ^Function, use: u32, to: Value_Id) {
 	else do f.blocks[block].term.args[use - f.blocks[block].term.first_use] = to
 }
 
-// Takes a value without users out of its block.
-@(private = "file")
+// Takes a value without users out of its block. `by` is NO_VALUE if nothing replaces it.
+@(private)
 remove :: proc(f: ^Function, id, by: Value_Id) {
 	first := f.values[id].first_use
 	for arg, i in args(f, id) do unlink(f, arg, first + u32(i))
 	v := &f.values[id]
-	b := &f.blocks[v.block]
-	list := v.kind == .Phi ? &b.phis : &b.values
-	if at, found := slice.linear_search(list[:], id); found do ordered_remove(list, at)
+	count_work(f, 1 + int(v.n_args))
+	if f.edit != nil {
+		take_out(f, id)
+	} else {
+		b := &f.blocks[v.block]
+		list := v.kind == .Phi ? &b.phis : &b.values
+		if at, found := slice.linear_search(list[:], id); found do ordered_remove(list, at)
+	}
 	v^ = Value{kind = .Removed, args = {0 = by}, reg = REG_NONE, block = NO_BLOCK, no_addr = true}
 }
 
 @(private = "file")
 carry_asked_for :: proc(f: ^Function, id: Value_Id) -> bool {
 	for use := f.values[id].users; use != 0; use = f.uses[use].next {
+		count_work(f)
 		user, _ := user_value(f.uses[use].user) or_continue
 		u := &f.values[user]
 		if u.kind == .Op && (u.code == .Carry || u.code == .Overflow) do return true

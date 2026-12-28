@@ -28,7 +28,7 @@ Invalid_Kind :: enum u8 {
 	Bad_Site,
 	Bad_Constant,   // not masked to its width, or not the one that Function.consts has for it
 	Bad_Operation,  // an ir operation that makes no value
-	Bad_Removed,    // replaced, but has users or an address, or does not lead to a live value
+	Bad_Removed,    // it has users or an address, or leads neither to a live value nor to values[0], as what nothing uses does
 	Argument_Count, // for a phi: not one per edge into its block
 	Dead_Argument,  // an argument that is no value or a replaced one
 	Wrong_Type,     // an argument: a memory for bits, bits for a memory, or a Call or the like outside of a Result
@@ -60,18 +60,20 @@ Invalid_Kind :: enum u8 {
 	// Side tables
 	Bad_Users,      // the uses of a value are not exactly the arguments that are this value
 	Bad_Meta,       // not one Meta per value
-	Bad_Basis,      // one that Function.bases does not have, or any for a value that is not Removed or a place that is gone
+	Bad_Basis,      // one that Function.bases does not have, or any for a value that is not replaced or a place that is gone
 	// Bits that the value does not have, an unknown register, not in the list of one live value, or an
 	// instruction that the function does not have, or that is not the one that made the value.
 	Bad_Origin,
 	Place_Order,    // not sorted, or twice
-	// Bits that the value does not have, not the width of its register, gone with a value, or with one that
-	// does not come from the instruction, although that has computed what it writes.
+	// Bits that the value does not have, not the width of its register, gone with a value, Unused without a value that
+	// is, or with one that does not come from the instruction, although that has computed what it writes.
 	Bad_Place,
 	Dead_Place,     // no live value, although no pass has marked it as gone
 	Place_List,     // not in the list of its value, or in another one
 	Missing_Place,  // a definition without one; for a phi, one that leads elsewhere
 	Unexpected_Place, // no such definition
+
+	Open_Edit,      // an edit has changed the order of `block` and not written it back, see `edit_sync`
 }
 
 // What is wrong and where. The first thing found; what depends on it is not looked at.
@@ -105,6 +107,7 @@ Checker :: struct {
 	doms:  Dominators,
 	index: []u32,  // per value, its position in the values of its block from 1 on; 1 for a phi, else 0
 	known: []bool, // per place, whether there is such a definition
+	unused: bool,  // whether a value was removed as nothing uses it
 	// Of `validate_places`: the instructions of the function, and the values that have one as an origin.
 	code:  map[Instruction]bool,
 	made:  map[Made]bool,
@@ -129,6 +132,8 @@ validate :: proc(f: ^Function) -> Invalid {
 	scratch: virtual.Arena
 	defer virtual.arena_destroy(&scratch)
 	context.allocator = virtual.arena_allocator(&scratch)
+
+	if f.edit != nil && len(f.edit.changed) > 0 do return {kind = .Open_Edit, block = f.edit.changed[0]}
 
 	// Each relies on those before it.
 	c := Checker{f = f, index = make([]u32, len(f.values)), known = make([]bool, len(f.places))}
@@ -192,7 +197,7 @@ fail :: proc(c: ^Checker, err: Invalid) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private)
 is_live :: proc(f: ^Function, id: Value_Id) -> bool {
 	return int(id) < len(f.values) && f.values[id].kind != .None && f.values[id].kind != .Removed
 }
@@ -270,8 +275,9 @@ check_values :: proc(c: ^Checker) -> bool {
 		if v.kind == .Removed {
 			at.kind = .Bad_Removed
 			if v.users != 0 || !v.no_addr || v.addr != 0 || v.site != 0 do return fail(c, at)
-			// `resolve` would not come back from a circle. values[0] leads to itself.
-			for to := id; !is_live(f, to); to = f.values[to].args[0] {
+			if v.args[0] == NO_VALUE do c.unused = true
+			// `resolve` would not come back from a circle.
+			for to := id; to != NO_VALUE && !is_live(f, to); to = f.values[to].args[0] {
 				if int(to) >= len(f.values) || followed[to] == i do return fail(c, at)
 				if followed[to] != 0 do break // was fine
 				followed[to] = i
@@ -391,6 +397,20 @@ operand_count :: proc(code: ir.Op_Code) -> int {
 	case .Store:                                              return 3 // with the memory
 	}
 	return 2
+}
+
+// What is wrong with an operation that is not in the function yet, but for its place and what `check_value` knows
+// about addresses and names.
+@(private)
+check_operation :: proc(f: ^Function, v: Value, list: []Value_Id) -> Invalid_Kind {
+	v := v
+	c := Checker{f = f}
+	n := operand_count(v.code)
+	if n < 0 do return .Bad_Operation
+	if len(list) != n && !((v.code == .Add || v.code == .Sub) && len(list) == 3) do return .Argument_Count
+	if v.type == .Bits && (v.bits == 0 || v.bits > 64) do return .Bad_Value
+	_ = check_live(&c, {}, list) && check_op(&c, {}, &v, list)
+	return c.err.kind
 }
 
 // The same rules as in ir.validate. The arguments are as many as they should be, and live.
@@ -750,17 +770,18 @@ check_origins :: proc(c: ^Checker) -> bool {
 	for m, i in f.meta {
 		v := f.values[i]
 		bad := Invalid{kind = .Bad_Origin, value = Value_Id(i), block = v.block}
-		if !facts.basis_exists(&f.bases, m.basis) || (m.basis != 0 && v.kind != .Removed) {
+		if !facts.basis_exists(&f.bases, m.basis) || (m.basis != 0 && (v.kind != .Removed || v.args[0] == NO_VALUE)) {
 			return fail(c, {kind = .Bad_Basis, value = bad.value, block = bad.block})
 		}
-		if m.origins != 0 && !is_live(f, bad.value) do return fail(c, bad)
+		// values[0] has those of the values that nothing uses.
+		if m.origins != 0 && !(i == 0 ? c.unused : is_live(f, bad.value)) do return fail(c, bad)
 		for at := m.origins; at != 0; at = f.origins[at].next {
 			if int(at) >= len(f.origins) || met[at] do return fail(c, bad)
 			met[at] = true
 			n += 1
 			o := f.origins[at]
 			bad.addr, bad.site, bad.reg = o.addr, o.site, o.reg
-			if int(o.offset) + int(o.bits) > int(v.bits) do return fail(c, bad)
+			if int(o.offset) + int(o.bits) > (i == 0 ? 64 : int(v.bits)) do return fail(c, bad)
 			if o.reg != REG_NONE && int(o.reg) >= len(f.arch.registers) do return fail(c, bad)
 		}
 	}
@@ -785,7 +806,7 @@ check_places :: proc(c: ^Checker) -> bool {
 		if p.site != p.addr && p.kind != .Write do return fail(c, about(f, .Bad_Site, p))
 		if !facts.basis_exists(&f.bases, p.basis) || (p.basis != 0 && p.gone != .None) do return fail(c, about(f, .Bad_Basis, p))
 		if p.gone != .None {
-			if p.value != NO_VALUE do return fail(c, about(f, .Bad_Place, p))
+			if p.value != NO_VALUE || (p.gone == .Unused && !c.unused) do return fail(c, about(f, .Bad_Place, p))
 			continue
 		}
 		if !is_live(f, p.value) do return fail(c, about(f, .Dead_Place, p))

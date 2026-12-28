@@ -3032,6 +3032,14 @@ expect_damage :: proc(t: ^testing.T, damages: []Damage, loc := #caller_location)
 	free_all(context.temp_allocator)
 }
 
+// Makes one of the removed values one that nothing used.
+@(private = "file")
+unused :: proc(f: ^ssa.Function) -> ssa.Value_Id {
+	id := find(f, .Removed)
+	f.values[id].args[0] = ssa.NO_VALUE
+	return id
+}
+
 @(test)
 ssa_validate_values :: proc(t: ^testing.T) {
 	expect_damage(t, {
@@ -3096,8 +3104,20 @@ ssa_validate_values :: proc(t: ^testing.T) {
 			return wrong(f, .Bad_Removed, id)
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
-			id := find(f, .Removed)
-			f.values[id].args[0] = ssa.NO_VALUE
+			f.values[find(f, .Removed)].args[0] = ssa.NO_VALUE // as nothing uses it
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // and one that it had replaced
+			f.values[find(f, .Removed)].args[0] = ssa.NO_VALUE
+			f.values[find(f, .Removed, 1)].args[0] = find(f, .Removed)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // it is no value all the same
+			return wrong_arg(f, .Dead_Argument, find_op(f, .Xor), 1, unused(f))
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := unused(f)
+			f.values[id].users = 1
 			return wrong(f, .Bad_Removed, id)
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
@@ -4052,6 +4072,39 @@ ssa_validate_origins :: proc(t: ^testing.T) {
 			f.meta[gone].origins, f.meta[id].origins = f.meta[id].origins, 0
 			return wrong(f, .Bad_Origin, gone)
 		},
+
+		// What nothing uses.
+		proc(f: ^ssa.Function) -> ssa.Invalid { // that is no reason for it to be equal to something
+			id := unused(f)
+			f.meta[id].basis = assume(f, 1)
+			return wrong(f, .Bad_Basis, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // its origins are in the list of values[0]
+			id := unused(f)
+			f.meta[id].origins, f.meta[find_op(f, .Not)].origins = f.meta[find_op(f, .Not)].origins, 0
+			return wrong(f, .Bad_Origin, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			unused(f)
+			f.meta[0].origins, f.meta[find_op(f, .Not)].origins = f.meta[find_op(f, .Not)].origins, 0
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // but only if there is such a value
+			f.meta[0].origins, f.meta[find_op(f, .Not)].origins = f.meta[find_op(f, .Not)].origins, 0
+			return {kind = .Bad_Origin, block = ssa.NO_BLOCK}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			unused(f)
+			f.meta[0].origins, f.meta[find_op(f, .Not)].origins = f.meta[find_op(f, .Not)].origins, 0
+			o := &f.origins[f.meta[0].origins]
+			o.offset = 64
+			return {kind = .Bad_Origin, block = ssa.NO_BLOCK, addr = o.addr, site = o.site, reg = o.reg}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			unused(f)
+			f.meta[0].origins = f.meta[find_op(f, .Not)].origins // in two lists
+			return wrong(f, .Bad_Origin, find_op(f, .Not))
+		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			id := find_op(f, .Not)
 			f.meta[id].origins = 100000
@@ -4150,6 +4203,25 @@ ssa_validate_table :: proc(t: ^testing.T) {
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			f.places[find_place_index(f, .Write, AH)].basis = assume(f, 1)
 			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // unused, but there is no such value
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value, p.gone = ssa.NO_VALUE, .Unused
+			relink_places(f)
+			return wrong_place(f, .Bad_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			unused(f)
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value, p.gone = ssa.NO_VALUE, .Unused
+			relink_places(f)
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // not marked
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value = unused(f)
+			relink_places(f)
+			return wrong_place(f, .Dead_Place, p^)
 		},
 
 		// The lists.

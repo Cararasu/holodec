@@ -633,6 +633,22 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
   would take the access out of the order. Nothing notices that.
   The caller must make sure that `new` is computed before the users of `old`, and with a piece before
   `old` itself.
+* **Edits.** A pass adds and removes values between `edit_begin` and `edit_end` (`src/ssa/insert.odin`). In between, the
+  order of each block is a linked list beside the function, in memory of the caller's allocator, so a step does not take
+  longer in a longer block. `Block.phis` and `Block.values` are out of date then, until `edit_sync` or `edit_end` writes
+  the order back; `validate` says `Open_Edit` before that. After every step the function is a right form, apart from
+  phis that `replace` has made trivial: `remove_trivial_phis` removes them, also inside of an edit.
+  * `insert` puts a pure operation before a value, with the address and the site of that, `insert_at_end` at the end of
+    a block, with the address of the terminator for both. They refuse what `validate` would say of it alone. Whether its
+    arguments are computed before it is for the caller to know (`is_computed_before`). They look for no equal value, and
+    the new one has no origins until `replace` moves some to it.
+  * `replace` takes as long as `old` has users, places and origins. To replace a value by one that is replaced itself
+    later, and so on, is quadratic in the length of that chain.
+  * `remove_unused` removes what no effect, exit, branch or result needs, also phis that only use each other. A division
+    stays unless its divisor is a constant other than 0, as a run ends at a division by 0. Constants stay, too.
+* **What nothing uses is gone, but not forgotten.** Such a value is `Removed`, and `resolve` gives `NO_VALUE` for it and
+  for all that it had replaced, without a basis. Its places are gone with `Unused` as the reason, and its origins are in
+  the list of `values[0]`, which says which instructions left nothing.
 * **What a replacement rests on** (`basis`, see "Facts") is kept per use and per place (`Use.basis`, `Place.basis`), not
   per value: that a register after a call is still `x` can need an assumption, `x` itself does not. `replace` adds the
   given basis to every use and place that it moves; the caller has to put in that of each argument it has looked at
@@ -644,10 +660,11 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
   the same from both ends, exits and calls with all variables, intrinsics and ordered writes with all spaces, the latter
   with the right register, `no_addr` exactly where no instruction made the value (an Extract can have it or not), no
   `site` for a call or for what no instruction made, lists of users, origins and places, and bases that the function's
-  table has. It needs only the function, so a pass can be followed by it. Blocks that cannot be reached are allowed;
-  there the arguments must be live values, but need not come before their use, and a phi can be trivial: in a loop that
-  is cut off, its only other value can be computed from the phi itself. What a call leaves in the registers must be
-  taken before the next call.
+  table has. A removed value leads to a live one or, without a basis, to `values[0]`; only if there is one of the latter
+  can `values[0]` have origins and a place be gone as `Unused`. It needs only the function, so a pass can be followed by
+  it. Blocks that cannot be reached are allowed; there the arguments must be live values, but need not come before their
+  use, and a phi can be trivial: in a loop that is cut off, its only other value can be computed from the phi itself.
+  What a call leaves in the registers must be taken before the next call.
 * `validate_places` also needs the store and the `functions.Function`, and compares the form with the code. Every
   register write, also in the code that a jump runs through, once for each such jump, and every register after a call
   must have its place, with a live value or marked with the pass that removed it, and no other place of these two kinds
@@ -1644,6 +1661,10 @@ Package `session` decides which file that is.
   dominance is compared with plain reachability on random graphs.
 * `ssa_text_*` (`tests/ssa_text_test.odin`): the text as data. For real and made-up functions, short and complete: the pieces
   put together are the lines that `write_function` writes, and what they name exists and is defined.
+* `ssa_edit_*` (`tests/ssa_edit_test.odin`): inserting and removing values. Random edits of every function of
+  `workingdir/media_unit_fw.hex` are compared with plain lists and with the same steps outside of an edit, and the
+  edited form must run like the plain one. What `remove_unused` removes is compared with its definition, applied the
+  slow way. The time is checked by the counted work (`Edit.work`) in a block with 4000 and 16000 instructions.
 * `export_ssa_*`, `web_ssa` (`tests/export_ssa_test.odin`): the SSA form in the JSON. Its pieces put together are what `-ssa`
   prints, for every function of some programs, short and complete, and its numbers fit each other. The operations are
   compared with those of the `ssa.Function`, and their arguments also with the values that the line names.

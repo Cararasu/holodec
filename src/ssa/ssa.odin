@@ -22,7 +22,7 @@ REG_NONE :: arch.REG_NONE
 
 Kind :: enum u8 {
 	None,      // only values[0]
-	Removed,   // replaced; args[0] says by what, see `resolve`
+	Removed,   // args[0] says what has replaced it, see `resolve`, or is NO_VALUE if nothing uses it any more
 	Const,     // imm; one per (value, width) in a function, in no block
 	Entry,     // what variable `imm` holds when the function is entered; in the first block
 	Phi,       // of variable `imm`, one argument per edge into the block
@@ -169,6 +169,7 @@ Place_Kind :: enum u8 {
 Pass :: enum u8 {
 	None,
 	Trivial_Phis,
+	Unused, // nothing needs the value, see `remove_unused`
 }
 
 // A definition in the program, and the value it is now. The register had bits [offset, offset + bits)
@@ -189,9 +190,9 @@ Place :: struct {
 
 // The side tables of one value.
 Meta :: struct {
-	origins: u32, // first in Function.origins
+	origins: u32, // first in Function.origins. Those of values[0] are of the instructions whose values were `Unused`
 	places:  u32, // first in Function.places
-	basis:   facts.Basis_Id, // of a Removed value: what it rests on that it is args[0]; else 0
+	basis:   facts.Basis_Id, // of a Removed value with an args[0]: what it rests on that it is that; else 0
 }
 
 @(private)
@@ -216,6 +217,7 @@ Function :: struct {
 	places:       [dynamic]Place,  // [0] is not used, the others sorted by (addr, site, kind, reg)
 	consts:       map[Const_Key]Value_Id,
 	bases:        facts.Basis_Table, // for the uses, the places and what is Removed
+	edit:         ^Edit, // nil if none is open, see `edit_begin`
 }
 
 // How many functions this thread has built and not destroyed. Only counted in test builds: the memory
@@ -226,6 +228,7 @@ live_functions: int
 destroy :: proc(f: ^Function) {
 	if f == nil do return
 	when ODIN_TEST do live_functions -= 1
+	edit_free(f)
 	arena := f.arena // `f` is in it
 	virtual.arena_destroy(&arena)
 }
@@ -265,7 +268,8 @@ all_args_basis :: proc(f: ^Function, id: Value_Id) -> (basis: facts.Basis_Id) {
 	return
 }
 
-// The value that `id` was replaced by, or `id` itself. Who goes on with it in the place of `id` must take
+// The value that `id` was replaced by, or `id` itself. NO_VALUE if that is gone, as nothing uses it.
+// Who goes on with it in the place of `id` must take
 // what that rests on along, see `resolve_with_basis`, unless nothing has been replaced with a basis yet.
 resolve :: proc(f: ^Function, id: Value_Id) -> Value_Id {
 	last, _ := resolve_with_basis(f, id)
@@ -273,6 +277,7 @@ resolve :: proc(f: ^Function, id: Value_Id) -> Value_Id {
 }
 
 // The same, and what it rests on that the one can stand for the other: the bases of all replacements on the way.
+// With NO_VALUE there is no such basis: that nothing uses a value says nothing about what it is.
 resolve_with_basis :: proc(f: ^Function, id: Value_Id) -> (last: Value_Id, basis: facts.Basis_Id) {
 	// On the way there each value gets the one before it as `args[0]`, and on the way back the last one, to
 	// shorten the way for the next time.
@@ -284,7 +289,7 @@ resolve_with_basis :: proc(f: ^Function, id: Value_Id) -> (last: Value_Id, basis
 	}
 	for at := before; at != NO_VALUE; {
 		before = f.values[at].args[0]
-		basis = facts.basis_union(&f.bases, basis, f.meta[at].basis)
+		if last != NO_VALUE do basis = facts.basis_union(&f.bases, basis, f.meta[at].basis)
 		f.values[at].args[0], f.meta[at].basis = last, basis
 		at = before
 	}
@@ -298,7 +303,8 @@ user_value :: proc(u: User) -> (id: Value_Id, block: Block_Id, ok: bool) {
 }
 
 // A value without an effect can go when nothing uses it. A load has one: it may read I/O. An
-// ordered write has one, too: its place among the memory accesses.
+// ordered write has one, too: its place among the memory accesses. `remove_unused` also keeps a division that
+// can be one by 0.
 is_pure :: proc(v: ^Value) -> bool {
 	return v.kind == .Phi || (v.kind == .Op && v.code != .Load && v.code != .Store)
 }
