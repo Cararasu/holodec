@@ -8,11 +8,12 @@ import "../functions"
 import "../ir"
 
 // The rules that every function in SSA form keeps, for tests and to run after a pass. `validate` needs
-// only the function and is what a pass can call after each change. `validate_places` compares the table
-// of places with the code that the function was built from.
+// only the function and is what a pass can call after each change. `validate_places` compares the function
+// with the code that it was built from, above all the table of places. `validate_built` is only for a
+// function that no pass has changed yet: where a value stands in the code, which a pass may change.
 //
-// Neither relies on anything being right in the lists and tables: a wrong index is found and not
-// followed. Only Function.arch, vars and var_of are taken as they are. Neither recurses, nor changes
+// None relies on anything being right in the lists and tables: a wrong index is found and not
+// followed. Only Function.arch, vars and var_of are taken as they are. None recurses, or changes
 // anything.
 
 Invalid_Kind :: enum u8 {
@@ -20,6 +21,10 @@ Invalid_Kind :: enum u8 {
 
 	// Values
 	Bad_Value,      // a type, width, space, variable, register or `no_addr` that its kind or operation cannot have, or a values[0]
+	// `site` is another address than `addr`, but it is a call, or `site` is set for what no instruction made. For a
+	// place: one that is no register write. Or the function has no instruction at `addr` that runs for `site`, or
+	// not in this block.
+	Bad_Site,
 	Bad_Constant,   // not masked to its width, or not the one that Function.consts has for it
 	Bad_Operation,  // an ir operation that makes no value
 	Bad_Removed,    // replaced, but has users or an address, or does not lead to a live value
@@ -43,7 +48,8 @@ Invalid_Kind :: enum u8 {
 	Bad_Result,
 	No_Terminator,
 	// A number of successors, arguments or cases that its kind cannot have, No_Return without a call, two
-	// equal cases, or a successor for any other target that is not an Unknown_Jump.
+	// equal cases, a successor for any other target that is not an Unknown_Jump, or `through` without a
+	// computed jump, or not as the function has it for the jump at this address.
 	Bad_Terminator,
 	Bad_Edge,       // the predecessors are not exactly the successors seen from the other end
 	Bad_Exit,       // an exit without a kind, another terminator with one, or a computed target for a known one
@@ -53,9 +59,13 @@ Invalid_Kind :: enum u8 {
 	// Side tables
 	Bad_Users,      // the uses of a value are not exactly the arguments that are this value
 	Bad_Meta,       // not one Meta per value
-	Bad_Origin,     // bits that the value does not have, an unknown register, or not in the list of one live value
+	// Bits that the value does not have, an unknown register, not in the list of one live value, or an
+	// instruction that the function does not have, or that is not the one that made the value.
+	Bad_Origin,
 	Place_Order,    // not sorted, or twice
-	Bad_Place,      // bits that the value does not have, not the width of its register, or gone with a value
+	// Bits that the value does not have, not the width of its register, gone with a value, or with one that
+	// does not come from the instruction, although that has computed what it writes.
+	Bad_Place,
 	Dead_Place,     // no live value, although no pass has marked it as gone
 	Place_List,     // not in the list of its value, or in another one
 	Missing_Place,  // a definition without one; for a phi, one that leads elsewhere
@@ -71,7 +81,20 @@ Invalid :: struct {
 	// For the last ones, the definition.
 	place: Place_Kind,
 	addr:  u64,
+	site:  u64,
 	reg:   arch.Reg_Id,
+}
+
+// See Value.site.
+@(private = "file")
+Instruction :: struct {
+	addr, site: u64,
+}
+
+@(private = "file")
+Made :: struct {
+	value: Value_Id,
+	by:    Instruction,
 }
 
 @(private = "file")
@@ -80,6 +103,9 @@ Checker :: struct {
 	doms:  Dominators,
 	index: []u32,  // per value, its position in the values of its block from 1 on; 1 for a phi, else 0
 	known: []bool, // per place, whether there is such a definition
+	// Of `validate_places`: the instructions of the function, and the values that have one as an origin.
+	code:  map[Instruction]bool,
+	made:  map[Made]bool,
 	err:   Invalid,
 }
 
@@ -92,8 +118,9 @@ Checker :: struct {
 //
 // Not checked: whether a value is the right one, and with it whether a load, store, call or exit has the
 // latest memory. Any memory of the space that is computed before it will do. Also not the addresses of
-// values, terminators and blocks, except where a place needs them or there must be none, the id of an
-// Intrinsic, which case belongs to which successor, and whether a value has origins at all.
+// values, terminators and blocks, except where a place needs them, there must be none, or there are two;
+// see the other two procedures. Nor the id of an Intrinsic, which case belongs to which successor, and
+// whether a value has origins at all.
 //
 // Memory that cannot be had is not reported, as in `build`.
 validate :: proc(f: ^Function) -> Invalid {
@@ -115,20 +142,45 @@ validate :: proc(f: ^Function) -> Invalid {
 	return c.err
 }
 
-// Checks that the places for register writes and calls are exactly those of the code: there is one for
-// every register that an instruction of `fn` writes, for its root register, and for every register after
-// a call. `f` must be valid, and `s` and `fn` be what it was built from.
+// Compares the function with its code. `f` must be valid, and `s` and `fn` be what it was built from.
 //
-// A pass cannot add or remove places other than by marking them, so after a pass this only finds an
-// error in the pass's own handling of the table. A marked place needs its definition, too; it is there
-// also if the pass has removed the code or made it unreachable, as `s` and `fn` stay as they were.
+// - The places for register writes and calls are exactly those of the code: there is one for every
+//   register that an instruction of `fn` writes, for its root register, and for every register after a
+//   call, and the same for the instructions that a jump runs through, once for each such jump.
+// - Where an instruction computes what it writes, the value of the place has that instruction as an origin.
+// - Every value that an instruction made, and every origin, has an instruction of the code.
+// - A computed jump has the `through` that `fn` has for it.
 //
-// This does not show that a place leads to the right value. `validate` knows that only for phis. For the
-// others it looks at the width and the bits, so one that leads to another live value is not found.
+// All that goes for each function that the passes leave behind, too. They cannot add or remove places
+// other than by marking them. A marked place needs its definition as well; it is there also if the pass
+// has removed the code or made it unreachable, as `s` and `fn` stay as they were. `replace` takes the
+// origins of a value and its places to the same other value. A value can go to another block, and a block
+// can get the terminator of the next one, but the addresses go with them. If a pass decides a Switch,
+// the block has no computed jump any more, and no `through`. If it then joins the block with the one for
+// any other target, it must give that jump the `through` of the switch.
+//
+// This does not show that a place leads to the right value. `validate` knows that only for phis, and
+// here nothing is known of what is merely copied, like a constant or another register.
 validate_places :: proc(f: ^Function, s: ^blocks.Store, fn: ^functions.Function) -> Invalid {
-	c := Checker{f = f, known = make([]bool, len(f.places))}
-	defer delete(c.known)
+	scratch: virtual.Arena
+	defer virtual.arena_destroy(&scratch)
+	context.allocator = virtual.arena_allocator(&scratch)
+
+	c := Checker{f = f, known = make([]bool, len(f.places)), code = make(map[Instruction]bool), made = make(map[Made]bool)}
 	_ = check_code(&c, s, fn)
+	return c.err
+}
+
+// Checks where the values stand in a valid function that is as `build` has made it. That is no rule for
+// later ones: a pass can move a value, join a block with the next one, so that another jump ends it, or
+// give a value the origins of another.
+//
+// - A value stands in the block with its instruction. If that is shared code, the block ends with the
+//   jump that it runs for.
+// - Its origins are this instruction and no others.
+validate_built :: proc(f: ^Function) -> Invalid {
+	c := Checker{f = f}
+	_ = check_built(&c)
 	return c.err
 }
 
@@ -215,7 +267,7 @@ check_values :: proc(c: ^Checker) -> bool {
 		at := Invalid{value = id, block = v.block}
 		if v.kind == .Removed {
 			at.kind = .Bad_Removed
-			if v.users != 0 || !v.no_addr || v.addr != 0 do return fail(c, at)
+			if v.users != 0 || !v.no_addr || v.addr != 0 || v.site != 0 do return fail(c, at)
 			// `resolve` would not come back from a circle. values[0] leads to itself.
 			for to := id; !is_live(f, to); to = f.values[to].args[0] {
 				if int(to) >= len(f.values) || followed[to] == i do return fail(c, at)
@@ -258,6 +310,10 @@ check_value :: proc(c: ^Checker, at: Invalid, v: ^Value) -> bool {
 	case .Op:                  may = v.code == .Extract
 	}
 	if (v.no_addr && (!may || v.addr != 0)) || (must && !v.no_addr) do return fail(c, bad)
+	if v.site != v.addr && (v.no_addr || v.kind == .Call) {
+		bad.kind = .Bad_Site
+		return fail(c, bad)
+	}
 
 	list := args(f, at.value)
 	n := 0
@@ -506,6 +562,7 @@ check_terminators :: proc(c: ^Checker) -> bool {
 		}
 		if len(t.succs) != succs || len(t.args) != n_args || len(t.cases) != cases do at.kind = .Bad_Terminator
 		if (t.kind == .Exit) != (t.exit != .None) do at.kind = .Bad_Exit
+		if t.through != nil && t.kind != .Switch && t.exit != .Unknown_Jump do at.kind = .Bad_Terminator
 		if len(t.cases) > 0 do clear(&cases_met) // which takes as long as the largest switch
 		for target in t.cases {
 			if target in cases_met do at.kind = .Bad_Terminator
@@ -691,7 +748,7 @@ check_origins :: proc(c: ^Checker) -> bool {
 			met[at] = true
 			n += 1
 			o := f.origins[at]
-			bad.addr, bad.reg = o.addr, o.reg
+			bad.addr, bad.site, bad.reg = o.addr, o.site, o.reg
 			if int(o.offset) + int(o.bits) > int(v.bits) do return fail(c, bad)
 			if o.reg != REG_NONE && int(o.reg) >= len(f.arch.registers) do return fail(c, bad)
 		}
@@ -703,7 +760,7 @@ check_origins :: proc(c: ^Checker) -> bool {
 @(private = "file")
 about :: proc(f: ^Function, kind: Invalid_Kind, p: Place) -> Invalid {
 	block := int(p.value) < len(f.values) ? f.values[p.value].block : NO_BLOCK
-	return {kind = kind, value = p.value, block = block, place = p.kind, addr = p.addr, reg = p.reg}
+	return {kind = kind, value = p.value, block = block, place = p.kind, addr = p.addr, site = p.site, reg = p.reg}
 }
 
 // Every place by itself, and the lists of places.
@@ -714,6 +771,7 @@ check_places :: proc(c: ^Checker) -> bool {
 		p := f.places[i]
 		if i > 1 && !place_less(f.places[i - 1], p) do return fail(c, about(f, .Place_Order, p))
 		if int(p.reg) >= len(f.arch.registers) do return fail(c, about(f, .Bad_Place, p))
+		if p.site != p.addr && p.kind != .Write do return fail(c, about(f, .Bad_Site, p))
 		if p.gone != .None {
 			if p.value != NO_VALUE do return fail(c, about(f, .Bad_Place, p))
 			continue
@@ -737,13 +795,14 @@ check_places :: proc(c: ^Checker) -> bool {
 	return true
 }
 
-// Looks up the place of a definition that there is.
+// Looks up the place of a definition that there is. `computed`: its value has the instruction as an origin.
 @(private = "file")
-expect_place :: proc(c: ^Checker, kind: Place_Kind, addr: u64, reg: arch.Reg_Id, phi := NO_VALUE) -> bool {
-	p, found := find_place(c.f, kind, addr, reg)
+expect_place :: proc(c: ^Checker, kind: Place_Kind, addr, site: u64, reg: arch.Reg_Id, phi := NO_VALUE, computed := false) -> bool {
+	p, found := find_place(c.f, kind, addr, reg, site)
 	if !found || (phi != NO_VALUE && p.value != phi) {
-		return fail(c, {kind = .Missing_Place, value = phi, block = phi == NO_VALUE ? NO_BLOCK : c.f.values[phi].block, place = kind, addr = addr, reg = reg})
+		return fail(c, {kind = .Missing_Place, value = phi, block = phi == NO_VALUE ? NO_BLOCK : c.f.values[phi].block, place = kind, addr = addr, site = site, reg = reg})
 	}
+	if computed && p.gone == .None && (Made{p.value, {addr, site}}) not_in c.made do return fail(c, about(c.f, .Bad_Place, p^))
 	c.known[mem.ptr_sub(p, &c.f.places[0])] = true
 	return true
 }
@@ -763,37 +822,131 @@ expect_no_other_place :: proc(c: ^Checker, kinds: bit_set[Place_Kind], unless_go
 check_definitions :: proc(c: ^Checker) -> bool {
 	f := c.f
 	registers := f.vars[:space_var(f, 0)]
-	for r in registers do expect_place(c, .Entry, f.entry, r.reg) or_return
+	for r in registers do expect_place(c, .Entry, f.entry, f.entry, r.reg) or_return
 	for v, i in f.values {
 		#partial switch v.kind {
 		case .Phi:
-			if v.type == .Bits do expect_place(c, .Phi, f.blocks[v.block].addr, f.vars[v.imm].reg, Value_Id(i)) or_return
+			start := f.blocks[v.block].addr
+			if v.type == .Bits do expect_place(c, .Phi, start, start, f.vars[v.imm].reg, Value_Id(i)) or_return
 		case .Call:
-			for r in registers do expect_place(c, .Call_Result, v.addr, r.reg) or_return
+			for r in registers do expect_place(c, .Call_Result, v.addr, v.addr, r.reg) or_return
 		}
 	}
 	return expect_no_other_place(c, {.Entry, .Phi, .Call_Result}, unless_gone = {.Phi, .Call_Result})
 }
 
+// Which registers one instruction writes, their roots with them, and whether it has computed what they hold
+// after it. Then `build` gives that value the instruction as an origin. A mere copy gets none.
+@(private = "file")
+writes_of :: proc(f: ^Function, ops: []ir.Op) -> map[arch.Reg_Id]bool {
+	regs := make(map[arch.Reg_Id]bool)
+	temps := make(map[u16]bool)
+	is_part :: proc(f: ^Function, reg: arch.Reg_Id) -> bool {
+		return f.arch.registers[reg].bits != f.arch.registers[arch.root_of(f.arch, reg)].bits
+	}
+	for op in ops {
+		computed := op.code != .Copy
+		#partial switch op.a.kind {
+		case .Temp: computed ||= temps[op.a.index]
+		case .Reg:  computed ||= is_part(f, op.a.reg) || regs[arch.root_of(f.arch, op.a.reg)] // a part is taken out of the root
+		}
+		if op.dst.kind == .Temp do temps[op.dst.index] = computed
+		if op.dst.kind != .Reg do continue
+		reg := op.dst.reg
+		root := arch.root_of(f.arch, reg)
+		// Such a write is a value of its own, which the register then holds.
+		for r, i in f.arch.registers do if r.write_orders_memory && arch.write_changes(f.arch, reg, arch.Reg_Id(i)) do computed = true
+		// A part is put together with the rest of the root. What was written to another part before it is a piece of that
+		// now.
+		whole := computed || is_part(f, reg)
+		for other in regs do if arch.root_of(f.arch, other) == root do regs[other] = whole
+		regs[root] = whole
+		regs[reg] = computed
+	}
+	return regs
+}
+
 @(private = "file")
 check_code :: proc(c: ^Checker, s: ^blocks.Store, fn: ^functions.Function) -> bool {
 	f := c.f
-	for idx in fn.instrs {
-		addr := s.instrs[idx].addr
-		for op in blocks.instr_ops(s, idx) {
-			if op.dst.kind != .Reg do continue
-			expect_place(c, .Write, addr, op.dst.reg) or_return
-			expect_place(c, .Write, addr, arch.root_of(f.arch, op.dst.reg)) or_return
+	through := make(map[u64]u64) // by the address of the jump
+	for idx in fn.instrs do c.code[{s.instrs[idx].addr, s.instrs[idx].addr}] = true
+	for blk in fn.blocks {
+		if len(blk.through) == 0 do continue
+		site := s.instrs[blk.instrs[len(blk.instrs) - 1]].addr
+		for idx in blk.through do c.code[{s.instrs[idx].addr, site}] = true
+		through[site] = s.instrs[blk.through[0]].addr
+	}
+
+	for v, i in f.values {
+		at := Invalid{value = Value_Id(i), block = v.block, addr = v.addr, site = v.site}
+		if !v.no_addr && v.kind != .None && (Instruction{v.addr, v.site}) not_in c.code {
+			at.kind = .Bad_Site
+			return fail(c, at)
+		}
+		for k := f.meta[i].origins; k != 0; k = f.origins[k].next {
+			o := f.origins[k]
+			by := Instruction{o.addr, o.site}
+			c.made[{at.value, by}] = true
+			if by in c.code || by == (Instruction{f.entry, f.entry}) do continue // the entry values are from there, also if it cannot be lifted
+			at.kind, at.addr, at.site, at.reg = .Bad_Origin, o.addr, o.site, o.reg
+			return fail(c, at)
 		}
 	}
+
+	expect_writes :: proc(c: ^Checker, s: ^blocks.Store, idx: u32, site: u64) -> bool {
+		ops := blocks.instr_ops(s, idx)
+		writes := writes_of(c.f, ops)
+		for op in ops {
+			if op.dst.kind != .Reg do continue
+			for reg in ([2]arch.Reg_Id{op.dst.reg, arch.root_of(c.f.arch, op.dst.reg)}) {
+				expect_place(c, .Write, s.instrs[idx].addr, site, reg, computed = writes[reg]) or_return
+			}
+		}
+		return true
+	}
+	for idx in fn.instrs do expect_writes(c, s, idx, s.instrs[idx].addr) or_return
 	for blk in fn.blocks {
 		last := blk.instrs[len(blk.instrs) - 1]
+		site := s.instrs[last].addr
+		for idx in blk.through do expect_writes(c, s, idx, site) or_return
 		ops := blocks.instr_ops(s, last)
 		if len(ops) == 0 do continue
 		op := ops[len(ops) - 1]
 		if op.code != .Jump || op.hint != .Call do continue
 		if ir.is_const(op.a) && blk.call == nil do continue // only reserves stack, see blocks.flow_in
-		for r in f.vars[:space_var(f, 0)] do expect_place(c, .Call_Result, s.instrs[last].addr, r.reg) or_return
+		for r in f.vars[:space_var(f, 0)] do expect_place(c, .Call_Result, site, site, r.reg) or_return
+	}
+	for b, i in f.blocks {
+		// The block for any other target of a switch comes after the shared code.
+		is_computed := b.term.kind == .Switch || b.term.exit == .Unknown_Jump
+		want: Maybe(u64)
+		if first, ok := through[b.term.addr]; ok && is_computed && b.kind != .Exit do want = first
+		if b.term.through != want do return fail(c, {kind = .Bad_Terminator, block = Block_Id(i), addr = b.term.addr})
 	}
 	return expect_no_other_place(c, {.Write, .Call_Result})
+}
+
+@(private = "file")
+check_built :: proc(c: ^Checker) -> bool {
+	f := c.f
+	for v, i in f.values {
+		if v.kind == .None || v.kind == .Removed do continue
+		at := Invalid{value = Value_Id(i), block = v.block, addr = v.addr, site = v.site}
+		if !v.no_addr {
+			b := &f.blocks[v.block]
+			if v.site != v.addr ? v.site != b.term.addr : v.addr < b.addr || v.addr > b.term.addr {
+				at.kind = .Bad_Site
+				return fail(c, at)
+			}
+		}
+		from := v.kind == .Entry ? Instruction{f.entry, f.entry} : {v.addr, v.site}
+		for k := f.meta[i].origins; k != 0; k = f.origins[k].next {
+			o := f.origins[k]
+			if (Instruction{o.addr, o.site}) == from && (!v.no_addr || v.kind == .Entry) do continue
+			at.kind, at.addr, at.site, at.reg = .Bad_Origin, o.addr, o.site, o.reg
+			return fail(c, at)
+		}
+	}
+	return true
 }

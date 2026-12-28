@@ -56,7 +56,9 @@ Run_End :: enum u8 {
 	Lift_Failed,     // no instruction at `pc`
 	Exec_Error,      // `error`, in the instruction at `pc`
 	Bad_Form,        // a value at `pc` that `validate` would refuse
-	Unlisted_Target, // the jump at `pc` went to `target`, which is not one of those that the facts say are all
+	// The jump at `pc` went to `target`, which is not one of those that the facts say are all. It can be a constant
+	// jump, for the computed one that it leads to, see Terminator.through.
+	Unlisted_Target,
 	Too_Deep,        // calling `pc` needs more than max_values, or there is no memory for that or the phis at `pc`
 }
 

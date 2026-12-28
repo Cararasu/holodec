@@ -47,6 +47,10 @@ Type :: enum u8 {
 Value :: struct {
 	imm:       u64,
 	addr:      u64,         // of the instruction that made it; 0 is one like any other, see `no_addr`
+	// The function's own instruction for which that one runs. The same address, except for the shared
+	// code that a jump runs through, see Terminator.through: it has a copy for each such jump, and this is
+	// the jump. So (addr, site) is one instruction of the form, and `addr` alone is not.
+	site:      u64,
 	list:      []Value_Id,  // the arguments if there are more than fit in `args`
 	args:      [3]Value_Id, // use the proc `args`
 	n_args:    u32,
@@ -59,7 +63,7 @@ Value :: struct {
 	type:      Type,
 	bits:      u8,          // 0 unless type == .Bits
 	space:     arch.Space_Id, // type == .Memory, and for a Load
-	// No instruction made it, and `addr` is 0: a constant, an entry value, a phi, the Extract that `replace`
+	// No instruction made it, and `addr` and `site` are 0: a constant, an entry value, a phi, the Extract that `replace`
 	// puts in the place of one of the last two or of such an Extract, and what is Removed. The origins do
 	// not tell: they move with `replace`.
 	no_addr:   bool,
@@ -126,6 +130,11 @@ Terminator :: struct {
 	kind:      Terminator_Kind,
 	exit:      Exit_Kind,
 	addr:      u64, // of the last instruction
+	// Switch, or Exit with an Unknown_Jump: `addr` is a constant jump into code that ends in the computed
+	// jump, see blocks.way_of, and this is where that code starts. It runs at the end of this block, as a
+	// copy only for this jump. The function has blocks of its own for that code only if it also comes there
+	// in another way. The Exit for any other target of such a Switch has none: the code has run before it.
+	through:   Maybe(u64),
 	args:      []Value_Id,
 	first_use: u32,
 	succs:     [dynamic]Block_Id,
@@ -136,6 +145,7 @@ Terminator :: struct {
 // on. `reg` is where it wrote them, or REG_NONE for an intermediate result.
 Origin :: struct {
 	addr:   u64,
+	site:   u64, // see Value.site
 	reg:    arch.Reg_Id,
 	offset: u8,
 	bits:   u8,
@@ -147,7 +157,7 @@ Origin :: struct {
 Place_Kind :: enum u8 {
 	Entry,       // (function entry, register): the value it comes in with
 	Phi,         // (block start, register): there is a phi for it
-	Write,       // (instruction, register)
+	Write,       // (instruction, register), the only one whose site can be another address
 	Call_Result, // (call instruction, register): the value after the call
 }
 
@@ -162,6 +172,7 @@ Pass :: enum u8 {
 // too, or a pass has joined values.
 Place :: struct {
 	addr:   u64,
+	site:   u64, // see Value.site
 	value:  Value_Id, // NO_VALUE if it is gone
 	next:   u32,      // the next place of the same value, 0 ends the list
 	reg:    arch.Reg_Id,
@@ -196,7 +207,7 @@ Function :: struct {
 	meta:         [dynamic]Meta, // per value
 	uses:         [dynamic]Use,    // [0] is not used
 	origins:      [dynamic]Origin, // [0] is not used
-	places:       [dynamic]Place,  // [0] is not used, the others sorted by (addr, kind, reg)
+	places:       [dynamic]Place,  // [0] is not used, the others sorted by (addr, site, kind, reg)
 	consts:       map[Const_Key]Value_Id,
 }
 
@@ -258,8 +269,9 @@ is_pure :: proc(v: ^Value) -> bool {
 	return v.kind == .Phi || (v.kind == .Op && v.code != .Load && v.code != .Store)
 }
 
-find_place :: proc(f: ^Function, kind: Place_Kind, addr: u64, reg: arch.Reg_Id) -> (^Place, bool) {
-	want := Place{addr = addr, kind = kind, reg = reg}
+// `site` as in Value.site, needed only for shared code that a jump of the function runs through.
+find_place :: proc(f: ^Function, kind: Place_Kind, addr: u64, reg: arch.Reg_Id, site: Maybe(u64) = nil) -> (^Place, bool) {
+	want := Place{addr = addr, site = site.? or_else addr, kind = kind, reg = reg}
 	lo, hi := 1, len(f.places)
 	for lo < hi {
 		mid := lo + (hi - lo) / 2
@@ -268,12 +280,13 @@ find_place :: proc(f: ^Function, kind: Place_Kind, addr: u64, reg: arch.Reg_Id) 
 	}
 	if lo >= len(f.places) do return nil, false
 	p := &f.places[lo]
-	return p, p.addr == addr && p.kind == kind && p.reg == reg
+	return p, p.addr == addr && p.site == want.site && p.kind == kind && p.reg == reg
 }
 
 @(private)
 place_less :: proc(a, b: Place) -> bool {
 	if a.addr != b.addr do return a.addr < b.addr
+	if a.site != b.site do return a.site < b.site
 	if a.kind != b.kind do return a.kind < b.kind
 	return a.reg < b.reg
 }

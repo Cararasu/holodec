@@ -96,6 +96,10 @@ run_both :: proc(t: ^testing.T, s: ^blocks.Store, lookup: ssa.Lookup, user: rawp
 	pc, from := entry, u64(0)
 	error := ir.Exec_Error.None
 	reached := ssa.Run_End.None
+	// The jump of an Unlisted_Target can be a constant one that runs through shared code to the computed one.
+	site, left := entry, 0 // whether the flat run is on its way from r.pc through that, and how far it is to the end
+	through := 0
+	if idx, ok := blocks.get(s, r.pc); ok && r.end == .Unlisted_Target do through = len(blocks.way_of(s, idx))
 	for _ in 0 ..< r.steps * 20 + 100 {
 		stop_sp, any_sp := stop.sp.?
 		if pc == stop.addr && (!any_sp || stop_sp == ir.read_reg(&y.m, m.arch.stack_pointer)) {
@@ -103,8 +107,10 @@ run_both :: proc(t: ^testing.T, s: ^blocks.Store, lookup: ssa.Lookup, user: rawp
 			break
 		}
 		// The same jump may have gone there before in the flat IR, which does not know the facts.
-		if r.end == .Unlisted_Target && from == r.pc && pc == r.target && len(y.accesses) == len(x.accesses) && x.m.intrinsics == y.m.intrinsics {
-			pc = from
+		if from == r.pc do site, left = from, through
+		else do left -= 1
+		if r.end == .Unlisted_Target && site == r.pc && left == 0 && pc == r.target && len(y.accesses) == len(x.accesses) && x.m.intrinsics == y.m.intrinsics {
+			pc = r.pc
 			reached = .Unlisted_Target
 			break
 		}
@@ -302,6 +308,8 @@ add_functions :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = ni
 		if !testing.expectf(t, err.kind == .None, "0x%x: %v", e, err, loc = loc) do return false
 		w.fns.built[e] = f
 		invalid := ssa.validate(f)
+		if invalid.kind == .None do invalid = ssa.validate_places(f, &w.s, &fn)
+		if invalid.kind == .None do invalid = ssa.validate_built(f)
 		if !testing.expectf(t, invalid.kind == .None, "0x%x: %v", e, invalid, loc = loc) do return false
 	}
 	return true
@@ -1211,6 +1219,44 @@ ssa_run_jump_targets :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.target, 0x14)
 }
 
+// Two jumps run through the same code, with targets of their own. The registers that it changes are there
+// afterwards, and are those of the jump that was taken.
+@(test)
+ssa_run_jumps_through_shared_code :: proc(t: ^testing.T) {
+	code := []Instr{
+		ins(op(.ULt, reg(Z), reg(B), k(4)), branch(0x12)),
+		ins(op(.Sub, reg(B), reg(B), k(4)), jump(0x13)), // targets 0x16, 0x17
+		ins(set(C, k(100)), jump(0x13)),                 // targets 0x15, 0x16
+		ins(op(.Add, reg(C), reg(C), k(1)), op(.Add, tmp(0), reg(B), reg(B))),
+		ins(op(.Concat, tmp(0, 16), reg(B), k(0)), op(.Add, tmp(1, 16), tmp(0, 16), k(0x15, 16)), {code = .Jump, a = tmp(1, 16)}),
+		inc(C, 10),
+		inc(C, 10),
+		ret(),
+	}
+	for b in u64(0) ..< 8 {
+		w: World
+		world_init(&w, code)
+		defer world_destroy(&w)
+		ir.write_reg(&w.m, B, b)
+		for site, i in ([]u64{0x11, 0x12}) {
+			targets := []u64{0x16 - u64(i), 0x17 - u64(i)}
+			_, err := facts.set_user(&w.fs, facts.make_key(.Jump_Targets, facts.code(site)), facts.Targets{addrs = targets, complete = true})
+			testing.expect_value(t, err, facts.Error.None)
+		}
+		r, x := run_world(t, &w, {0x10})
+		index := b % 4
+		first := b < 4 ? u64(0) : 1
+		if index < first || index > first + 1 {
+			expect_end(t, r, .Unlisted_Target, b < 4 ? 0x12 : 0x11, 0)
+			testing.expect_value(t, r.target, 0x15 + index)
+			continue
+		}
+		expect_end(t, r, .Reached_Stop, DONE, 0)
+		expect_reg(t, x, C, (b < 4 ? 101 : 1) + 10 * (2 - index))
+	}
+	free_all(context.temp_allocator)
+}
+
 @(test)
 ssa_run_operations_after_a_branch :: proc(t: ^testing.T) {
 	code := []Instr{
@@ -1337,9 +1383,14 @@ gen_target :: proc(g: ^Gen, first, mask: u64) -> ir.Operand {
 }
 
 // Makes a program of `n` instructions in the temporary allocator, and facts for some of its jumps.
+// Returns how many constant jumps have facts of their own.
 @(private = "file")
-gen_program :: proc(t: ^testing.T, w: ^World, code: []Instr) {
+gen_program :: proc(t: ^testing.T, w: ^World, code: []Instr) -> (own: int) {
 	n := len(code)
+	Range :: struct {
+		first, mask: u64,
+	}
+	ranges := make(map[u64]Range, context.temp_allocator) // where the computed jumps can go
 	// Mostly further on, or hardly any program would come to its end.
 	somewhere :: proc(n, at: int) -> u64 {
 		if rnd(3) > 0 && at + 1 < n do return START + u64(at + 1 + rnd(n - at - 1))
@@ -1381,6 +1432,7 @@ gen_program :: proc(t: ^testing.T, w: ^World, code: []Instr) {
 		case 5:
 			first, mask := START + u64(rnd(n)), pick([]u64{1, 3, 7})
 			gen_put(&g, {code = .Jump, a = gen_target(&g, first, mask)})
+			ranges[here] = {first, mask}
 			// All targets, only some, or, most often, some that are said to be all.
 			kind := rnd(12)
 			if kind == 0 do break
@@ -1392,6 +1444,41 @@ gen_program :: proc(t: ^testing.T, w: ^World, code: []Instr) {
 		}
 		i.ops = g.ops[:]
 	}
+
+	// More jumps to the computed ones or to just before them.
+	if len(ranges) == 0 do return
+	for &i, at in code[:n - 1] {
+		if rnd(2) > 0 || START + u64(at) in ranges || len(i.ops) == 0 do continue
+		#partial switch i.ops[len(i.ops) - 1].code {
+		case .Jump, .Branch: continue
+		}
+		to := START + u64(rnd(n))
+		for (to not_in ranges) || rnd(3) == 0 do to = START + u64(rnd(n))
+		ops := make([dynamic]ir.Op, context.temp_allocator)
+		append(&ops, ..i.ops)
+		branches := false
+		for o in ops do branches ||= o.code == .Branch
+		if branches do continue
+		append(&ops, jump(max(to - u64(rnd(2)), START)))
+		i.ops = ops[:]
+	}
+	// Each such jump that runs straight into a computed one has targets of its own, or none.
+	for at in 0 ..< n {
+		here := START + u64(at)
+		idx := blocks.get(&w.s, here) or_continue
+		way := blocks.way_of(&w.s, idx)
+		if len(way) == 0 do continue
+		range := ranges[w.s.instrs[way[len(way) - 1]].addr] or_continue
+		kind := rnd(8)
+		if kind == 0 do continue
+		targets := make([dynamic]u64, context.temp_allocator)
+		for to in range.first ..= range.first + range.mask do if kind <= 5 || rnd(3) > 0 do append(&targets, to)
+		if len(targets) == 0 do continue
+		_, err := facts.set_user(&w.fs, facts.make_key(.Jump_Targets, facts.code(here)), facts.Targets{addrs = targets[:], complete = kind != 5})
+		testing.expect_value(t, err, facts.Error.None)
+		own += 1
+	}
+	return
 }
 
 @(test)
@@ -1401,6 +1488,7 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 600 * time.Second)
 	ends: [ssa.Run_End]int
 	all_ssa, mixed, called := 0, 0, 0
+	own, unlisted_own := 0, 0 // jumps through shared code
 	for seed in FIRST ..< FIRST + SEEDS {
 		defer free_all(context.temp_allocator)
 		state := rand.create(u64(seed))
@@ -1409,7 +1497,7 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 		code := make([]Instr, 4 + rnd(13), context.temp_allocator)
 		world_init(&w, code)
 		defer world_destroy(&w)
-		gen_program(t, &w, code)
+		own += gen_program(t, &w, code)
 		// Some registers are written in steps of their own, which must change nothing.
 		if seed % 2 == 0 do w.arch.registers = ordered_registers()
 
@@ -1449,6 +1537,9 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 				return
 			}
 			ends[r.end] += 1
+			if r.end == .Unlisted_Target {
+				if idx, ok := blocks.get(&w.s, r.pc); ok && len(blocks.way_of(&w.s, idx)) > 0 do unlisted_own += 1
+			}
 			if r.end != .Reached_Stop do continue
 			if r.flat_steps == 0 do all_ssa += 1
 			else do mixed += 1
@@ -1458,9 +1549,10 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	log.infof("%v, %d returned without the flat IR and %d with it, %d after calls", ends, all_ssa, mixed, called)
+	log.infof("%v, %d returned without the flat IR and %d with it, %d after calls, %d jumps with targets of their own, %d of them went elsewhere", ends, all_ssa, mixed, called, own, unlisted_own)
 	// It is no use if the programs do not get far.
 	when SEEDS >= 500 {
+		testing.expect(t, own > SEEDS / 5 && unlisted_own > 5)
 		testing.expect(t, ends[.Reached_Stop] > SEEDS && mixed > SEEDS / 5 && called > SEEDS / 3)
 		for end in ([]ssa.Run_End{.Step_Limit, .Lift_Failed, .Exec_Error, .Unlisted_Target}) do testing.expectf(t, ends[end] > 5, "%v", end)
 	}

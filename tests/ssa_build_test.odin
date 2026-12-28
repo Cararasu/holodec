@@ -157,6 +157,7 @@ build :: proc(t: ^testing.T, s: ^blocks.Store, fs: ^facts.Store, entry: u64, oth
 	f, err := ssa.build(s, &fn)
 	if !testing.expectf(t, err.kind == .None, "0x%x: %v", entry, err, loc = loc) do return nil
 	expect_sound(t, s, &fn, f, loc)
+	testing.expect_value(t, ssa.validate_built(f), ssa.Invalid{}, loc = loc)
 	return f
 }
 
@@ -204,20 +205,30 @@ expect_sound :: proc(t: ^testing.T, s: ^blocks.Store, fn: ^functions.Function, f
 
 	// Every register write that orders memory is a step of its own, and nothing else is.
 	Write :: struct {
-		addr: u64,
-		var:  u32,
+		addr, site: u64,
+		var:        u32,
 	}
 	missing := make(map[Write]int)
 	defer delete(missing)
-	for idx in fn.instrs do for op in blocks.instr_ops(s, idx) {
-		if op.dst.kind != .Reg do continue
-		for marked, i in f.arch.registers {
-			if !marked.write_orders_memory || !arch.write_changes(f.arch, op.dst.reg, arch.Reg_Id(i)) do continue
-			missing[{s.instrs[idx].addr, f.var_of[op.dst.reg]}] += 1
-			break
+	count :: proc(missing: ^map[Write]int, s: ^blocks.Store, f: ^ssa.Function, idx: u32, site: u64) {
+		for op in blocks.instr_ops(s, idx) {
+			if op.dst.kind != .Reg do continue
+			for marked, i in f.arch.registers {
+				if !marked.write_orders_memory || !arch.write_changes(f.arch, op.dst.reg, arch.Reg_Id(i)) do continue
+				missing[{s.instrs[idx].addr, site, f.var_of[op.dst.reg]}] += 1
+				break
+			}
 		}
 	}
-	for v in f.values do if v.kind == .Ordered_Write do missing[{v.addr, u32(v.imm)}] -= 1
+	for idx in fn.instrs do count(&missing, s, f, idx, s.instrs[idx].addr)
+	jumps := make(map[u64]bool, context.temp_allocator) // blocks that overlap can end with the same one
+	for b in fn.blocks {
+		site := s.instrs[b.instrs[len(b.instrs) - 1]].addr
+		if site in jumps do continue
+		jumps[site] = true
+		for idx in b.through do count(&missing, s, f, idx, site)
+	}
+	for v in f.values do if v.kind == .Ordered_Write do missing[{v.addr, v.site, u32(v.imm)}] -= 1
 	wrong := 0
 	for _, n in missing do if n != 0 do wrong += 1
 	testing.expectf(t, wrong == 0, "0x%x: %d writes that order memory without their step", f.entry, wrong, loc = loc)
@@ -798,6 +809,377 @@ b3:  0x0010  from b0
   unknown jump t1  ...
 `)
 	testing.expect(t, f.unknown_exit)
+}
+
+// Shared code that ends in a computed jump, and two jumps through it with targets of their own.
+// In the temporary allocator.
+@(private = "file")
+code_through :: proc() -> []Instr {
+	code := []Instr{
+		{ops = {branch(0x12)}},
+		{ops = {set(B, k(1)), jump(0x13)}},
+		{ops = {jump(0x13)}},
+		{ops = {op(.Add, r(B), r(B), r(C))}}, // the shared code
+		{ops = {jump(0x17)}},
+		{ops = {set(C, k(2))}},
+		{ops = {ret()}},
+		{ops = {op(.Add, tmp(0), r(B), k(1)), op(.Concat, tmp(1, 16), tmp(0), k(0)), set(AH, k(5)), jump_to(tmp(1, 16))}},
+	}
+	for &i in code do i.ops = slice.clone(i.ops, context.temp_allocator)
+	return slice.clone(code, context.temp_allocator)
+}
+
+@(private = "file")
+through_init :: proc(t: ^testing.T, c: ^Case) -> (fn: functions.Function, f: ^ssa.Function) {
+	case_init(c, code_through())
+	_, err := facts.set_user(&c.fs, facts.make_key(.Jump_Targets, facts.code(0x11)), facts.Targets{addrs = {0x16, 0x15}, complete = true})
+	testing.expect_value(t, err, facts.Error.None)
+	_, err = facts.set_user(&c.fs, facts.make_key(.Jump_Targets, facts.code(0x12)), facts.Targets{addrs = {0x16}, complete = false})
+	testing.expect_value(t, err, facts.Error.None)
+	fn = function_at(&c.s, &c.fs, START, {})
+	build_err: ssa.Build_Error
+	f, build_err = ssa.build(&c.s, &fn)
+	testing.expectf(t, build_err.kind == .None, "%v", build_err)
+	return
+}
+
+// Instructions with a branch before their jump. A way is only one that control always goes, so none of them can be on
+// it.
+@(test)
+ssa_way_with_branches :: proc(t: ^testing.T) {
+	maybe := branch(0x14)
+	somewhere := maybe // a branch to a computed target
+	somewhere.b = r(AW)
+	set_c := set(C, k(2))
+	Row :: struct {
+		site, middle, end: []ir.Op, // 0x10: jumps to 0x11, that to 0x12, and that to a computed target
+		is_way:            bool,
+	}
+	first, second, last := jump(0x11), jump(0x12), jump_to(r(AW))
+	rows := [?]Row{
+		{{first}, {second}, {last}, true},
+		{{set_c, first}, {set_c, second}, {set_c, last}, true},
+		{{maybe, first}, {second}, {last}, false},
+		{{somewhere, first}, {second}, {last}, false},
+		{{maybe, ret()}, {second}, {last}, false},
+		{{maybe, last}, {second}, {last}, false},
+		{{last}, {second}, {last}, false},
+		{{maybe}, {second}, {last}, false}, // goes on at 0x11 if not
+		{{first}, {maybe, second}, {last}, false},
+		{{first}, {somewhere, second}, {last}, false},
+		{{first}, {maybe}, {last}, false},
+		{{first}, {somewhere}, {last}, false},
+		{{first}, {second}, {maybe, last}, false},
+		{{first}, {second}, {somewhere, last}, false},
+		{{first}, {second}, {maybe, ret()}, false},
+		{{first}, {second}, {ret()}, false},
+	}
+	for row, i in rows {
+		c: Case
+		case_init(&c, {{ops = row.site}, {ops = row.middle}, {ops = row.end}, NOP, {ops = {ret()}}})
+		defer case_destroy(&c)
+		idx, ok := blocks.get(&c.s, START)
+		if !testing.expectf(t, ok, "row %d", i) do continue
+		way := blocks.way_of(&c.s, idx)
+		testing.expectf(t, len(way) == (row.is_way ? 2 : 0), "row %d: a way of %d", i, len(way))
+	}
+}
+
+@(test)
+ssa_jumps_through_shared_code :: proc(t: ^testing.T) {
+	c: Case
+	fn, f := through_init(t, &c)
+	defer case_destroy(&c)
+	defer functions.function_destroy(&fn)
+	defer ssa.destroy(f)
+	if f == nil do return
+	expect_sound(t, &c.s, &fn, f)
+	expect_text(t, f, `
+b0:  0x0010
+  if z.0 goto b2 else b1
+b1:  0x0011  from b0
+  b.1   = add 0x1, c.0
+  t1:8  = add b.1, 0x1
+  t2:16 = concat t1, 0x0
+  t3:8  = a.0[0:8]
+  t4:16 = concat t3, 0x5
+  t5:16 = a.0[16:16]
+  a.1   = concat t4, t5
+  switch t2 through 0x0013  0x0016: b4, 0x0015: b3
+b2:  0x0012  from b0
+  b.2    = add b.0, c.0
+  t6:8   = add b.2, 0x1
+  t7:16  = concat t6, 0x0
+  t8:8   = a.0[0:8]
+  t9:16  = concat t8, 0x5
+  t10:16 = a.0[16:16]
+  a.2    = concat t9, t10
+  switch t7 through 0x0013  0x0016: b4, else b5
+b3:  0x0015  from b1
+  goto b4
+b4:  0x0016  from b1, b2, b3
+  a.3 = phi  b1: a.1, b2: a.2, b3: a.1
+  b.3 = phi  b1: b.1, b2: b.2, b3: b.1
+  c.1 = phi  b1: c.0, b2: c.0, b3: 0x2
+  return  a = a.3, b = b.3, c = c.1, ...
+b5:  0x0012  from b2
+  unknown jump t7  a = a.2, b = b.2, ...
+`)
+
+	// The shared code is there once for each jump, with a definition of its own.
+	x, x_found := ssa.find_place(f, .Write, 0x13, B, site = 0x11)
+	y, y_found := ssa.find_place(f, .Write, 0x13, B, site = 0x12)
+	if testing.expect(t, x_found && y_found) {
+		testing.expect(t, x.value != y.value)
+		for p, i in ([2]^ssa.Place{x, y}) {
+			v := f.values[p.value]
+			site := u64(0x11 + i)
+			testing.expect(t, v.code == .Add && v.addr == 0x13 && v.site == site && f.origins[f.meta[p.value].origins].site == site)
+		}
+	}
+	// Sites without a copy, after and before those with one.
+	for site in ([]u64{0x13, 0x10}) {
+		_, found := ssa.find_place(f, .Write, 0x13, B, site)
+		testing.expectf(t, !found, "a definition of the shared code for 0x%x", site)
+	}
+	_, found := ssa.find_place(f, .Write, 0x13, B)
+	testing.expect(t, !found, "a definition of the shared code that is no copy")
+	// A write to a part of a register, in the last instruction.
+	_, found = ssa.find_place(f, .Write, 0x17, A, site = 0x12)
+	testing.expect(t, found)
+
+	// Without targets both are jumps to somewhere unknown.
+	for addr in ([]u64{0x11, 0x12}) {
+		_, err := facts.set_user(&c.fs, facts.make_key(.Jump_Targets, facts.code(addr)), facts.Targets{complete = true})
+		testing.expect_value(t, err, facts.Error.None)
+	}
+	g := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(g)
+	if g != nil do expect_text(t, g, `
+b0:  0x0010
+  if z.0 goto b2 else b1
+b1:  0x0011  from b0
+  b.1   = add 0x1, c.0
+  t1:8  = add b.1, 0x1
+  t2:16 = concat t1, 0x0
+  t3:8  = a.0[0:8]
+  t4:16 = concat t3, 0x5
+  t5:16 = a.0[16:16]
+  a.1   = concat t4, t5
+  unknown jump t2 through 0x0013  a = a.1, b = b.1, ...
+b2:  0x0012  from b0
+  b.2    = add b.0, c.0
+  t6:8   = add b.2, 0x1
+  t7:16  = concat t6, 0x0
+  t8:8   = a.0[0:8]
+  t9:16  = concat t8, 0x5
+  t10:16 = a.0[16:16]
+  a.2    = concat t9, t10
+  unknown jump t7 through 0x0013  a = a.2, b = b.2, ...
+`)
+	free_all(context.temp_allocator)
+}
+
+// Everything that an instruction of shared code makes is there for each jump, and says for which.
+@(test)
+ssa_memory_in_shared_code :: proc(t: ^testing.T) {
+	c: Case
+	case_init(&c, {
+		{ops = {branch(0x12)}},
+		{ops = {jump(0x13)}},
+		{ops = {jump(0x13)}},
+		{ops = {{code = .Load, space = DATA, dst = r(B), a = r(SP)}, set(Z, k(1, 1)), {code = .Store, space = DATA, a = r(SP), b = r(C)}}},
+		{ops = {{code = .Intrinsic, a = k(0, 16)}, op(.Concat, tmp(0, 16), r(B), k(0)), jump_to(tmp(0, 16))}},
+	})
+	defer case_destroy(&c)
+	registers := fake_registers
+	registers[Z].write_orders_memory = true
+	c.arch.registers = registers[:]
+	for site in ([]u64{0x11, 0x12}) {
+		_, err := facts.set_user(&c.fs, facts.make_key(.Jump_Targets, facts.code(site)), facts.Targets{addrs = {START}, complete = true})
+		testing.expect_value(t, err, facts.Error.None)
+	}
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	Made :: struct {
+		addr, site: u64,
+		kind:       ssa.Kind,
+	}
+	count := make(map[Made]int, context.temp_allocator)
+	for v, i in f.values {
+		if v.no_addr || v.kind == .None do continue
+		count[{v.addr, v.site, v.kind}] += 1
+		for at := f.meta[i].origins; at != 0; at = f.origins[at].next do testing.expect_value(t, f.origins[at].site, v.site)
+	}
+	for site in ([]u64{0x11, 0x12}) {
+		testing.expect_value(t, count[{0x13, site, .Op}], 2)
+		testing.expect_value(t, count[{0x13, site, .Ordered_Write}], 1)
+		testing.expect_value(t, count[{0x13, site, .Result}], 3) // z and both spaces
+		testing.expect_value(t, count[{0x14, site, .Intrinsic}], 1)
+		testing.expect_value(t, count[{0x14, site, .Result}], 2)
+		testing.expect_value(t, count[{0x14, site, .Op}], 1)
+	}
+	testing.expect_value(t, len(count), 12)
+	free_all(context.temp_allocator)
+}
+
+// The first procedure that has to find it: `validate` looks only at the function, `validate_places` at its
+// code, too, and `validate_built` finds what a pass may do.
+@(private = "file")
+Found_By :: enum {
+	Validate,
+	Places,
+	Built,
+}
+
+@(test)
+ssa_validate_shared_code :: proc(t: ^testing.T) {
+	first :: proc(f: ^ssa.Function, addr, site: u64) -> ^ssa.Value {
+		for &v in f.values do if v.addr == addr && v.site == site && !v.no_addr do return &v
+		return nil
+	}
+	origin :: proc(f: ^ssa.Function, addr, site: u64) -> ^ssa.Origin {
+		for &o in f.origins[1:] do if o.addr == addr && o.site == site do return &o
+		return nil
+	}
+	for wrong, i in ([]struct {
+		by:     Found_By,
+		kind:   ssa.Invalid_Kind,
+		damage: proc(f: ^ssa.Function),
+	}{
+		{.Built, .None, proc(f: ^ssa.Function) {}},
+		// A copy for the other jump, for one that has none, and one that says it is none.
+		{.Built, .Bad_Site, proc(f: ^ssa.Function) { first(f, 0x13, 0x11).site = 0x12 }},
+		{.Places, .Bad_Site, proc(f: ^ssa.Function) { first(f, 0x13, 0x11).site = 0x10 }},
+		{.Places, .Bad_Site, proc(f: ^ssa.Function) { first(f, 0x13, 0x11).site = 0x13 }},
+		{.Places, .Bad_Site, proc(f: ^ssa.Function) { for &v in f.values do if v.addr != v.site do v.site = v.addr }},
+		// It is no instruction of the shared code.
+		{.Places, .Bad_Site, proc(f: ^ssa.Function) { first(f, 0x13, 0x11).addr = 0x12 }},
+		{.Validate, .Bad_Site, proc(f: ^ssa.Function) {
+			for &v in f.values do if v.kind == .Entry {
+				v.site = 0x10
+				break
+			}
+		}},
+		// The same for what a value comes from. One that is in another copy is missing in its own.
+		{.Places, .Bad_Origin, proc(f: ^ssa.Function) { origin(f, 0x13, 0x11).site = 0x13 }},
+		{.Places, .Bad_Origin, proc(f: ^ssa.Function) { origin(f, 0x13, 0x11).addr = 0x12 }},
+		{.Places, .Bad_Place, proc(f: ^ssa.Function) { origin(f, 0x13, 0x11).site = 0x12 }},
+		// An intermediate result has no place.
+		{.Built, .Bad_Origin, proc(f: ^ssa.Function) {
+			for &o in f.origins[1:] do if o.addr == 0x17 && o.site == 0x11 && o.reg == arch.REG_NONE do o.site = 0x12
+		}},
+		// Only register writes can be of a copy.
+		{.Validate, .Bad_Site, proc(f: ^ssa.Function) { for &p in f.places do if p.kind == .Entry do p.site = 0x11 }},
+		// The places are those of the shared code, for each of the jumps, and lead to the values of that copy.
+		{.Places, .Missing_Place, proc(f: ^ssa.Function) { for &p in f.places do if p.addr == 0x17 && p.site == 0x12 do p.site = 0x18 }},
+		{.Places, .Bad_Place, proc(f: ^ssa.Function) {
+			x, _ := ssa.find_place(f, .Write, 0x13, B, site = 0x11)
+			y, _ := ssa.find_place(f, .Write, 0x13, B, site = 0x12)
+			x.value, y.value = y.value, x.value
+			relink_places(f)
+		}},
+		// A jump through shared code is a computed jump, leads where the function says, and none is missing.
+		{.Validate, .Bad_Terminator, proc(f: ^ssa.Function) { f.blocks[0].term.through = 0x13 }},
+		{.Places, .Bad_Terminator, proc(f: ^ssa.Function) { f.blocks[1].term.through = 0x14 }},
+		{.Places, .Bad_Terminator, proc(f: ^ssa.Function) { f.blocks[1].term.through = nil }},
+		{.Places, .Bad_Terminator, proc(f: ^ssa.Function) { for &b in f.blocks do b.term.through = nil }},
+		{.Places, .Bad_Terminator, proc(f: ^ssa.Function) { f.blocks[5].term.through = 0x13 }}, // for any other target
+		// It stands in another block than its instruction, before or after it.
+		{.Built, .Bad_Site, proc(f: ^ssa.Function) { v := first(f, 0x13, 0x11); v.addr, v.site = 0x10, 0x10 }},
+		{.Built, .Bad_Site, proc(f: ^ssa.Function) { v := first(f, 0x13, 0x11); v.addr, v.site = 0x15, 0x15 }},
+		// What a pass may do. It has decided a switch, which is no computed jump any more.
+		{.Built, .None, proc(f: ^ssa.Function) {
+			cut_edge(f, 1, 1)
+			f.blocks[1].term = {kind = .Goto, addr = 0x11, succs = f.blocks[1].term.succs}
+			relink_users(f)
+		}},
+		// It has joined the block with the next one, so that it ends with another jump.
+		{.Built, .Bad_Site, proc(f: ^ssa.Function) {
+			f.blocks[1].term.addr = 0x15
+			f.blocks[1].term.through = nil
+		}},
+		// It has found that the other copy has the same value. That has the origins and places of both then.
+		{.Built, .Bad_Origin, proc(f: ^ssa.Function) {
+			x, _ := ssa.find_place(f, .Write, 0x13, B, site = 0x11)
+			ssa.replace(f, x.value, entry_of(f, 0), {8, 8})
+		}},
+	}) {
+		c: Case
+		fn, f := through_init(t, &c)
+		defer case_destroy(&c)
+		defer functions.function_destroy(&fn)
+		defer ssa.destroy(f)
+		if f == nil do return
+		wrong.damage(f)
+		by := Found_By.Validate
+		got := ssa.validate(f)
+		if got.kind == .None do by, got = .Places, ssa.validate_places(f, &c.s, &fn)
+		if got.kind == .None do by, got = .Built, ssa.validate_built(f)
+		testing.expectf(t, by == wrong.by && got.kind == wrong.kind, "number %d: %v got %v, want %v by %v", i, by, got, wrong.kind, wrong.by)
+	}
+	free_all(context.temp_allocator)
+}
+
+// Which writes compute what the register holds then, so that its value must come from the instruction.
+@(test)
+ssa_validate_origin_of_a_write :: proc(t: ^testing.T) {
+	registers := fake_registers
+	registers[C].write_orders_memory = true
+	for row, i in ([]struct {
+		ops:      []ir.Op,
+		reg:      arch.Reg_Id,
+		computed: bool,
+	}{
+		{{set(B, r(C))}, B, false},
+		{{set(B, k(3))}, B, false},
+		{{op(.Add, r(B), r(B), k(1))}, B, true},
+		{{op(.Add, tmp(0), r(B), k(1)), op(.Copy, tmp(1), tmp(0)), set(B, tmp(1))}, B, true},
+		{{op(.Copy, tmp(0), k(3)), set(B, tmp(0))}, B, false},
+		{{set(B, r(AL))}, B, true}, // taken out of the root
+		{{op(.Add, r(C), r(B), k(1)), set(B, r(C))}, B, true},
+		{{set(C, k(3))}, C, true}, // orders the memory
+		// A part is put together with the rest, and what was written to the other part before is taken out of that.
+		{{set(AL, k(3))}, A, true},
+		{{set(AL, k(3))}, AL, false},
+		{{set(AL, k(3)), set(AH, k(4))}, AL, true},
+	}) {
+		c: Case
+		case_init(&c, {NOP, {ops = row.ops}, {ops = {ret()}}})
+		defer case_destroy(&c)
+		c.arch.registers = registers[:]
+		fn := function_at(&c.s, &c.fs, START, {})
+		defer functions.function_destroy(&fn)
+		f, err := ssa.build(&c.s, &fn)
+		if !testing.expectf(t, err.kind == .None, "row %d: %v", i, err) do continue
+		defer ssa.destroy(f)
+		testing.expectf(t, ssa.validate_places(f, &c.s, &fn) == {}, "row %d", i)
+		p, found := ssa.find_place(f, .Write, START + 1, row.reg)
+		if !testing.expectf(t, found, "row %d: no place", i) do continue
+		p.value = entry_of(f, 0) // that is from 0x10
+		got := ssa.validate_places(f, &c.s, &fn)
+		testing.expectf(t, got.kind == (row.computed ? .Bad_Place : .None), "row %d: %v", i, got)
+	}
+}
+
+@(test)
+ssa_replace_in_shared_code :: proc(t: ^testing.T) {
+	// The Extract that users get instead of a piece is of the same copy.
+	c: Case
+	fn, f := through_init(t, &c)
+	defer case_destroy(&c)
+	defer functions.function_destroy(&fn)
+	defer ssa.destroy(f)
+	if f == nil do return
+	p, found := ssa.find_place(f, .Write, 0x13, B, site = 0x11)
+	if !testing.expect(t, found) do return
+	old := p.value
+	testing.expect_value(t, ssa.replace(f, old, entry_of(f, 0), {8, 8}), ssa.Replace_Error.None)
+	piece := f.values[ssa.resolve(f, old)]
+	testing.expect(t, piece.code == .Extract && piece.addr == 0x13 && piece.site == 0x11)
+	expect_sound(t, &c.s, &fn, f)
+	free_all(context.temp_allocator)
 }
 
 @(test)
@@ -2220,7 +2602,7 @@ wrong_term_arg :: proc(f: ^ssa.Function, kind: ssa.Invalid_Kind, block: ssa.Bloc
 @(private = "file")
 wrong_place :: proc(f: ^ssa.Function, kind: ssa.Invalid_Kind, p: ssa.Place) -> ssa.Invalid {
 	block := int(p.value) < len(f.values) ? f.values[p.value].block : ssa.NO_BLOCK
-	return {kind = kind, value = p.value, block = block, place = p.kind, addr = p.addr, reg = p.reg}
+	return {kind = kind, value = p.value, block = block, place = p.kind, addr = p.addr, site = p.site, reg = p.reg}
 }
 
 // Makes the lists of users what the arguments say.
@@ -2294,7 +2676,7 @@ has_address :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> ssa.Invalid {
 
 @(private = "file")
 has_no_address :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> ssa.Invalid {
-	f.values[id].addr, f.values[id].no_addr = 0, true
+	f.values[id].addr, f.values[id].site, f.values[id].no_addr = 0, 0, true
 	return wrong(f, .Bad_Value, id)
 }
 
@@ -2370,6 +2752,11 @@ ssa_validate_values :: proc(t: ^testing.T) {
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			id := find(f, .Removed)
 			f.values[id].addr = 2
+			return wrong(f, .Bad_Removed, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Removed)
+			f.values[id].site = 2
 			return wrong(f, .Bad_Removed, id)
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
@@ -2479,6 +2866,11 @@ ssa_validate_values :: proc(t: ^testing.T) {
 		// Whether an instruction made it.
 		proc(f: ^ssa.Function) -> ssa.Invalid { return has_address(f, ssa.constant(f, 1, 8)) },
 		proc(f: ^ssa.Function) -> ssa.Invalid { return has_address(f, find(f, .Entry)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // no call is in code that a jump runs through
+			id := find(f, .Call)
+			f.values[id].site = 0x1B
+			return wrong(f, .Bad_Site, id)
+		},
 		proc(f: ^ssa.Function) -> ssa.Invalid { return has_address(f, find(f, .Phi)) },
 		proc(f: ^ssa.Function) -> ssa.Invalid { return has_no_address(f, find(f, .Call)) },
 		proc(f: ^ssa.Function) -> ssa.Invalid { return has_no_address(f, find(f, .Intrinsic)) },
@@ -3311,7 +3703,7 @@ ssa_validate_origins :: proc(t: ^testing.T) {
 			o := &f.origins[f.meta[id].origins]
 			o.offset = 1
 			want := wrong(f, .Bad_Origin, id)
-			want.addr, want.reg = o.addr, o.reg
+			want.addr, want.site, want.reg = o.addr, o.site, o.reg
 			return want
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
@@ -3319,7 +3711,7 @@ ssa_validate_origins :: proc(t: ^testing.T) {
 			o := &f.origins[f.meta[id].origins]
 			o.reg = 99
 			want := wrong(f, .Bad_Origin, id)
-			want.addr, want.reg = o.addr, 99
+			want.addr, want.site, want.reg = o.addr, o.site, 99
 			return want
 		},
 	})
@@ -3358,7 +3750,7 @@ ssa_validate_table :: proc(t: ^testing.T) {
 			p := &f.places[find_place_index(f, .Write, AH)]
 			p.value = ssa.NO_VALUE
 			relink_places(f)
-			return {kind = .Dead_Place, block = ssa.NO_BLOCK, place = .Write, addr = p.addr, reg = AH}
+			return {kind = .Dead_Place, block = ssa.NO_BLOCK, place = .Write, addr = p.addr, site = p.site, reg = AH}
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			p := &f.places[find_place_index(f, .Write, AH)]
@@ -3421,7 +3813,7 @@ ssa_validate_table :: proc(t: ^testing.T) {
 			phi := f.places[at].value
 			f.places[at].value = find_op(f, .Neg)
 			relink_places(f)
-			return {kind = .Missing_Place, value = phi, block = LOOP, place = .Phi, addr = 0x17, reg = B}
+			return {kind = .Missing_Place, value = phi, block = LOOP, place = .Phi, addr = 0x17, site = 0x17, reg = B}
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid { // one of a register write can be gone
 			p := &f.places[find_place_index(f, .Write, AH)]
@@ -3455,13 +3847,13 @@ drop_place :: proc(f: ^ssa.Function, at: int) -> ssa.Invalid {
 	p := f.places[at]
 	ordered_remove(&f.places, at)
 	relink_places(f)
-	return {kind = .Missing_Place, block = ssa.NO_BLOCK, place = p.kind, addr = p.addr, reg = p.reg}
+	return {kind = .Missing_Place, block = ssa.NO_BLOCK, place = p.kind, addr = p.addr, site = p.site, reg = p.reg}
 }
 
 // For b at the end of the table, where nothing is.
 @(private = "file")
 add_place :: proc(f: ^ssa.Function, kind: ssa.Place_Kind) -> ssa.Invalid {
-	p := ssa.Place{addr = 0xFFFF, kind = kind, reg = B, value = entry_of(f, 2), bits = 8}
+	p := ssa.Place{addr = 0xFFFF, site = 0xFFFF, kind = kind, reg = B, value = entry_of(f, 2), bits = 8}
 	append(&f.places, p)
 	relink_places(f)
 	return wrong_place(f, .Unexpected_Place, p)

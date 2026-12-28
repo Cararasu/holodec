@@ -45,6 +45,10 @@ Text_Line :: struct {
 	// Value.no_addr, and the terminator of an Entry block or of kind None. 0 is an address like any other.
 	// A goto has that of the last instruction before it, also if that only runs into the next block.
 	addr:       Maybe(u64),
+	// The jump that `addr` runs for, if that is in the copy of shared code for this jump, see Value.site;
+	// else nil. The same line is there once for each such jump, and once more without a site if the
+	// function also comes to that code in another way.
+	site:       Maybe(u64),
 	// The value that the line defines, and names first, or NO_VALUE. For "set if.1 = 0x0" the
 	// register's new value. Values at the entry have no such line, only the complete text lists them.
 	value:      Value_Id,
@@ -204,21 +208,21 @@ write_block_name :: proc(p: ^Printer, block: Block_Id) {
 }
 
 @(private = "file")
-end_line :: proc(p: ^Printer, addr: Maybe(u64) = nil, value := NO_VALUE, of := NO_VALUE) {
+end_line :: proc(p: ^Printer, addr: Maybe(u64) = nil, value := NO_VALUE, of := NO_VALUE, site: Maybe(u64) = nil) {
 	add_piece(p, p.plain, .Plain, 0)
 	first := len(p.lines) > 0 ? p.lines[len(p.lines) - 1].end : 0
 	in_line := of != NO_VALUE && p.f.values[of].kind == .Ordered_Write && in_place(p, args(p.f, of)[0])
-	append(&p.lines, Text_Line{addr = addr, value = value, of = of, first = first, end = u32(len(p.pieces)), in_place = in_line})
+	append(&p.lines, Text_Line{addr = addr, site = site == addr ? nil : site, value = value, of = of, first = first, end = u32(len(p.pieces)), in_place = in_line})
 	strings.write_byte(p.sb, '\n')
 	p.plain = strings.builder_len(p.sb^)
 }
 
-// The instruction that made a value with a line.
+// The instruction that made a value with a line, and the one it runs for.
 @(private = "file")
-made_at :: proc(f: ^Function, id: Value_Id) -> Maybe(u64) {
+made_at :: proc(f: ^Function, id: Value_Id) -> (addr, site: Maybe(u64)) {
 	v := &f.values[id]
-	if v.no_addr do return nil
-	return v.addr
+	if v.no_addr do return nil, nil
+	return v.addr, v.site
 }
 
 // --- what is shown ------------------------------------------------------------------------------
@@ -478,7 +482,8 @@ write_block :: proc(p: ^Printer, block: Block_Id) {
 			defines = set_result(f, id)
 		}
 		write_value(p, id)
-		end_line(p, made_at(f, id), defines, id)
+		addr, site := made_at(f, id)
+		end_line(p, addr, defines, id, site)
 	}
 	strings.write_string(sb, "  ")
 	write_terminator(p, &b.term)
@@ -581,6 +586,11 @@ write_op :: proc(p: ^Printer, v: ^Value, a: []Value_Id) {
 }
 
 @(private = "file")
+write_through :: proc(p: ^Printer, t: ^Terminator) {
+	if first, ok := t.through.?; ok do fmt.sbprintf(p.sb, " through 0x%04x", first)
+}
+
+@(private = "file")
 write_terminator :: proc(p: ^Printer, t: ^Terminator) {
 	sb := p.sb
 	switch t.kind {
@@ -599,6 +609,7 @@ write_terminator :: proc(p: ^Printer, t: ^Terminator) {
 	case .Switch:
 		strings.write_string(sb, "switch ")
 		write_name(p, t.args[0], 1, code_address = true)
+		write_through(p, t)
 		for to, i in t.succs {
 			strings.write_string(sb, i == 0 ? "  " : ", ")
 			if i < len(t.cases) do fmt.sbprintf(sb, "0x%04x: ", t.cases[i])
@@ -616,6 +627,7 @@ write_terminator :: proc(p: ^Printer, t: ^Terminator) {
 		}
 		if p.detail == .Complete && is_return do strings.write_byte(sb, ' ')
 		if p.detail == .Complete || !is_return do write_name(p, t.args[0], 1, code_address = true)
+		write_through(p, t)
 		write_state(p, t.args[1:], is_return)
 	case .No_Return:
 		strings.write_string(sb, "no return")

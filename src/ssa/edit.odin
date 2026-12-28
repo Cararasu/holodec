@@ -141,7 +141,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	if !whole && (removed || o.users != 0) {
 		by = new_value(f, Value{
 			kind = .Op, code = .Extract, type = .Bits, bits = o.bits, imm = u64(offset),
-			reg = o.reg, addr = o.addr, no_addr = o.no_addr, block = o.block,
+			reg = o.reg, addr = o.addr, site = o.site, no_addr = o.no_addr, block = o.block,
 		}, {new})
 		list := &f.blocks[o.block].values
 		at, found := slice.linear_search(list[:], old)

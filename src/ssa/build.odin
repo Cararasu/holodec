@@ -38,8 +38,9 @@ Build_Error :: struct {
 }
 
 // Part of a block of the function. A block is cut where another one joins it without a jump, which
-// happens with overlapping instructions. So every instruction is in the SSA form once, and a place
-// has one value.
+// happens with overlapping instructions. So every instruction of the function is in the SSA form once, and
+// a place has one value. Shared code that jumps of the function run through is in no chunk; the block that
+// ends with such a jump has a copy.
 @(private = "file")
 Chunk :: struct {
 	start:  u64,
@@ -88,6 +89,7 @@ Builder :: struct {
 	n_temps:   int, // those from here on are not defined
 	current:   Block_Id,
 	addr:      u64, // of the current instruction
+	site:      u64, // the function's own instruction for which it runs, see Value.site
 	err:       Build_Error,
 }
 
@@ -367,7 +369,10 @@ make_edges :: proc(b: ^Builder, block: Block_Id) {
 				f.blocks[at].term.kind = .No_Return
 				for e in blk.edges do if e.kind == .Call_Return do go_to(b, at, e.target)
 			case .None:
-				if ir.is_const(op.a) {
+				if len(blk.through) > 0 && c.last {
+					make_switch(b, at, blk, addr)
+					f.blocks[at].term.through = b.s.instrs[blk.through[0]].addr
+				} else if ir.is_const(op.a) {
 					if is_tail_call(b, addr, op.a.value) do set_exit(b, at, .Tail_Call, addr, op.a.value)
 					else do go_to(b, at, op.a.value)
 				} else {
@@ -405,14 +410,14 @@ fill_blocks :: proc(b: ^Builder) {
 	f := b.f
 	b.defs = make([]Value_Id, len(f.blocks) * len(f.vars))
 	b.state[0].sealed = true
-	b.addr = f.entry
+	b.addr, b.site = f.entry, f.entry
 	for v, i in f.vars {
 		id := NO_VALUE
 		if v.reg != REG_NONE {
 			bits := f.arch.registers[v.reg].bits
 			id = add_value(f, Value{kind = .Entry, type = .Bits, bits = bits, reg = v.reg, imm = u64(i), block = 0, no_addr = true}, nil)
-			add_origin(f, id, Origin{addr = f.entry, reg = v.reg, bits = bits})
-			append(&f.places, Place{addr = f.entry, kind = .Entry, reg = v.reg, value = id, bits = bits})
+			add_origin(f, id, Origin{addr = f.entry, site = f.entry, reg = v.reg, bits = bits})
+			append(&f.places, Place{addr = f.entry, site = f.entry, kind = .Entry, reg = v.reg, value = id, bits = bits})
 		} else {
 			id = add_value(f, Value{kind = .Entry, type = .Memory, space = v.space, reg = REG_NONE, imm = u64(i), block = 0, no_addr = true}, nil)
 		}
@@ -560,10 +565,8 @@ fill_chunk :: proc(b: ^Builder, block: Block_Id) {
 	c := b.chunks[b.state[block].chunk]
 	b.current = block
 	for idx, k in c.instrs {
-		b.addr = b.s.instrs[idx].addr
-		clear(&b.written)
-		slice.zero(b.temps[:b.n_temps])
-		b.n_temps = 0
+		begin_instr(b, idx)
+		b.site = b.addr
 		last := k == len(c.instrs) - 1
 		ops := blocks.instr_ops(b.s, idx)
 		for op, i in ops {
@@ -587,7 +590,8 @@ fill_chunk :: proc(b: ^Builder, block: Block_Id) {
 					return
 				}
 				record_places(b)
-				fill_jump(b, op)
+				if through := b.fn.blocks[c.block].through; len(through) > 0 do fill_through(b, through)
+				else do fill_jump(b, op)
 				return
 			case:
 				fill_op(b, op)
@@ -599,6 +603,39 @@ fill_chunk :: proc(b: ^Builder, block: Block_Id) {
 	// Runs into the next block.
 	if b.f.blocks[b.current].term.kind == .Exit do fill_exit(b, b.current)
 	else do filled(b, b.current)
+}
+
+@(private = "file")
+begin_instr :: proc(b: ^Builder, idx: u32) {
+	b.addr = b.s.instrs[idx].addr
+	clear(&b.written)
+	slice.zero(b.temps[:b.n_temps])
+	b.n_temps = 0
+}
+
+// The code that the constant jump at b.site runs through, up to its computed jump, which ends the current
+// block. Each instruction there has one way on, see blocks.way_of, so its jumps but the last say nothing new.
+@(private = "file")
+fill_through :: proc(b: ^Builder, through: []u32) {
+	for idx, k in through {
+		begin_instr(b, idx)
+		for op in blocks.instr_ops(b.s, idx) {
+			#partial switch op.code {
+			case .Branch:
+				fail(b, .Bad_Function, b.addr)
+			case .Jump:
+				if k < len(through) - 1 do continue
+				record_places(b)
+				fill_jump(b, op)
+				return
+			case:
+				fill_op(b, op)
+			}
+			if b.err.kind != .None do return
+		}
+		record_places(b)
+	}
+	fail(b, .Bad_Function, b.site)
 }
 
 @(private = "file")
@@ -640,11 +677,11 @@ fill_jump :: proc(b: ^Builder, op: ir.Op) {
 @(private = "file")
 fill_call :: proc(b: ^Builder, target: Value_Id) {
 	list_state(b, target)
-	call := add_value(b.f, Value{kind = .Call, addr = b.addr, reg = REG_NONE, block = b.current}, b.list[:])
+	call := add_value(b.f, Value{kind = .Call, addr = b.addr, site = b.site, reg = REG_NONE, block = b.current}, b.list[:])
 	for v, i in b.f.vars {
 		id := add_result(b, call, i)
 		if v.reg == REG_NONE do continue
-		append(&b.f.places, Place{addr = b.addr, kind = .Call_Result, reg = v.reg, value = id, bits = b.f.values[id].bits})
+		append(&b.f.places, Place{addr = b.addr, site = b.site, kind = .Call_Result, reg = v.reg, value = id, bits = b.f.values[id].bits})
 	}
 }
 
@@ -660,7 +697,7 @@ add_barrier :: proc(b: ^Builder, v: Value, first := NO_VALUE) {
 	if first != NO_VALUE do append(&b.list, resolve(f, first))
 	for i in spaces ..< len(f.vars) do append(&b.list, resolve(f, def(b, b.current, i)^))
 	v := v
-	v.addr, v.reg, v.block = b.addr, REG_NONE, b.current
+	v.addr, v.site, v.reg, v.block = b.addr, b.site, REG_NONE, b.current
 	id := add_value(f, v, b.list[:])
 	if v.kind == .Ordered_Write do add_result(b, id, int(v.imm))
 	for i in spaces ..< len(f.vars) do add_result(b, id, i)
@@ -669,13 +706,13 @@ add_barrier :: proc(b: ^Builder, v: Value, first := NO_VALUE) {
 @(private = "file")
 add_result :: proc(b: ^Builder, of: Value_Id, var: int) -> Value_Id {
 	f, v := b.f, b.f.vars[var]
-	r := Value{kind = .Result, type = .Memory, space = v.space, reg = v.reg, imm = u64(var), addr = b.addr, block = b.current}
+	r := Value{kind = .Result, type = .Memory, space = v.space, reg = v.reg, imm = u64(var), addr = b.addr, site = b.site, block = b.current}
 	if v.reg != REG_NONE {
 		r.type = .Bits
 		r.bits = f.arch.registers[v.reg].bits
 	}
 	id := add_value(f, r, {of})
-	if v.reg != REG_NONE do add_origin(f, id, Origin{addr = b.addr, reg = v.reg, bits = r.bits})
+	if v.reg != REG_NONE do add_origin(f, id, Origin{addr = b.addr, site = b.site, reg = v.reg, bits = r.bits})
 	write_var(b, var, id)
 	return id
 }
@@ -698,9 +735,9 @@ operand :: proc(b: ^Builder, o: ir.Operand) -> Value_Id {
 make_op :: proc(b: ^Builder, code: ir.Op_Code, bits: u8, arguments: []Value_Id, imm: u64 = 0, space := arch.Space_Id(0)) -> Value_Id {
 	id := add_value(b.f, Value{
 		kind = .Op, code = code, type = .Bits, bits = bits, imm = imm, space = space,
-		reg = REG_NONE, addr = b.addr, block = b.current,
+		reg = REG_NONE, addr = b.addr, site = b.site, block = b.current,
 	}, arguments)
-	add_origin(b.f, id, Origin{addr = b.addr, reg = REG_NONE, bits = bits})
+	add_origin(b.f, id, Origin{addr = b.addr, site = b.site, reg = REG_NONE, bits = bits})
 	return id
 }
 
@@ -728,9 +765,9 @@ fill_op :: proc(b: ^Builder, op: ir.Op) {
 		value := operand(b, op.b)
 		memory := resolve(f, def(b, b.current, var)^)
 		id := add_value(f, Value{
-			kind = .Op, code = .Store, type = .Memory, space = op.space, reg = REG_NONE, addr = b.addr, block = b.current,
+			kind = .Op, code = .Store, type = .Memory, space = op.space, reg = REG_NONE, addr = b.addr, site = b.site, block = b.current,
 		}, {memory, addr, value})
-		add_origin(f, id, Origin{addr = b.addr, reg = REG_NONE})
+		add_origin(f, id, Origin{addr = b.addr, site = b.site, reg = REG_NONE})
 		write_var(b, var, id)
 		return
 	case .Intrinsic:
@@ -819,7 +856,7 @@ record_places :: proc(b: ^Builder) {
 	f := b.f
 	add :: proc(b: ^Builder, p: Place) {
 		p := p
-		p.addr, p.kind = b.addr, .Write
+		p.addr, p.site, p.kind = b.addr, b.site, .Write
 		append(&b.f.places, p)
 	}
 	for w, i in b.written {
@@ -855,7 +892,7 @@ finish :: proc(b: ^Builder) {
 		}, f)
 		for phi in block.phis {
 			v := f.values[phi]
-			if v.type == .Bits do append(&f.places, Place{addr = block.addr, kind = .Phi, reg = v.reg, value = phi, bits = v.bits})
+			if v.type == .Bits do append(&f.places, Place{addr = block.addr, site = block.addr, kind = .Phi, reg = v.reg, value = phi, bits = v.bits})
 		}
 	}
 	for &p in f.places[1:] do p.value = resolve(f, p.value)

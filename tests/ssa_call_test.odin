@@ -101,6 +101,7 @@ ssa_calls_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
 	}
 	invalid := ssa.validate(f)
 	if invalid.kind == .None do invalid = ssa.validate_places(f, &c.b.x.store, fn)
+	if invalid.kind == .None do invalid = ssa.validate_built(f)
 	if !testing.expectf(c.t, invalid.kind == .None, "%s, 0x%x: %v", c.b.elf_path, entry, invalid) do c.bad = true
 	return f
 }
