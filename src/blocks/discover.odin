@@ -36,6 +36,9 @@ Flow :: struct {
 	is_return:  bool,
 	calls_next: bool,              // a constant call to the instruction after it, see flow_in
 	terminates: bool,              // ends a basic block
+	// Only from flow_in, for a constant jump that is taken as the computed jump it leads to: the
+	// instructions between them, the computed jump last. See way_of. The memory is the Store's.
+	through:    []u32,
 }
 
 flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
@@ -80,6 +83,54 @@ flow_of :: proc(s: ^Store, idx: u32) -> (f: Flow) {
 	return
 }
 
+// The most instructions of a way. `__prologue_saves__` of avr-libc has 28, `__tablejump2__` 5.
+MAX_WAY :: 32
+
+// The instructions that a constant jump always runs before the next computed jump, from its target up
+// to and with that jump. Empty if the instruction is no such jump, or if the way does not end like
+// that: each instruction must have one way on, so a branch, a skip, a call, a return, code that cannot
+// be lifted and more than MAX_WAY instructions end it. Further constant jumps are part of it.
+//
+// avr-gcc jumps into `__tablejump2__` for a switch. Each jump into such a shared piece has its own
+// table, so a Jump_Targets fact on it says where that one goes, and the piece runs as part of it.
+//
+// Says only what the code is, never what a fact says. The result is the Store's and lives as long.
+way_of :: proc(s: ^Store, idx: u32) -> []u32 {
+	target, is_jump := only_jump(flow_of(s, idx))
+	if !is_jump do return nil
+	if way, known := s.ways[target]; known do return way
+
+	way := make([dynamic]u32, s.allocator)
+	at := target
+	found := false
+	for len(way) < MAX_WAY {
+		i, ok := get(s, at)
+		if !ok do break
+		append(&way, i)
+		f := flow_of(s, i)
+		if f.computed == {.Jump} && f.n_edges == 0 && f.call == nil && !f.is_return {
+			found = true
+			break
+		}
+		if !f.terminates {
+			at = f.edges[0].target
+		} else {
+			at = only_jump(f) or_break
+		}
+	}
+	if !found do clear(&way)
+	shrink(&way)
+	s.ways[target] = way[:]
+	return way[:]
+}
+
+// The target of an instruction that does nothing with the control flow but one constant jump.
+@(private = "file")
+only_jump :: proc(f: Flow) -> (target: u64, ok: bool) {
+	if f.n_edges != 1 || f.edges[0].kind != .Jump || f.computed != {} || f.call != nil || f.is_return do return
+	return f.edges[0].target, true
+}
+
 Block :: struct {
 	start:        u64,
 	instrs:       [dynamic]u32,
@@ -90,6 +141,9 @@ Block :: struct {
 	unresolved:   bit_set[Computed], // which ones; indirect is unresolved != {}
 	is_return:    bool,
 	lift_failed:  bool,          // runs into an address that could not be lifted and is no leader
+	// The last instruction is a constant jump that counts as the computed jump at the end of these
+	// instructions, which run after it and are no part of the block. See Flow.through.
+	through:      []u32,
 }
 
 block_destroy :: proc(b: ^Block) {
@@ -226,6 +280,12 @@ discover_facts :: proc(s: ^Store, fs: ^facts.Store, allocator := context.allocat
 			if f.terminates do leaders[e.target] = true
 			append(&work, e.target)
 		}
+		// The code that such a jump runs through is code, even if no function has it as its own.
+		if len(f.through) > 0 {
+			first := s.instrs[f.through[0]].addr
+			leaders[first] = true
+			append(&work, first)
+		}
 		// Only computed jumps get fact targets, and they always end a block.
 		for target in jumps {
 			leaders[target] = true
@@ -282,8 +342,8 @@ add_call_target :: proc(d: ^Discovery, function_at: ^map[u64]int, target: u64) {
 // lifted. ok == false, with nothing allocated, if `start` itself cannot be lifted.
 // The caller decides what a leader is: discovery uses one set for the whole program. The set
 // must hold the targets of every control-flow edge the caller followed, or blocks overlap.
-// Facts are read through flow_in, with `entries` and `assumed`, and recorded in `rs`.
-form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64, leaders: ^map[u64]bool, entries: map[u64]bool, assumed: map[u64]bool = nil, allocator := context.allocator) -> (blk: Block, ok: bool) {
+// Facts are read through flow_in, with `entries`, `assumed` and `copied`, and recorded in `rs`.
+form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64, leaders: ^map[u64]bool, entries: map[u64]bool, assumed: map[u64]bool = nil, copied: map[u64]bool = nil, allocator := context.allocator) -> (blk: Block, ok: bool) {
 	idx := get(s, start) or_return
 	blk = Block{
 		start        = start,
@@ -293,7 +353,7 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 	}
 	for {
 		append(&blk.instrs, idx)
-		f, jumps, calls := flow_in(s, fs, rs, idx, entries, assumed)
+		f, jumps, calls := flow_in(s, fs, rs, idx, entries, assumed, copied)
 		if f.terminates {
 			for e in f.edges[:f.n_edges] do append(&blk.edges, e)
 			// A fact may list a target twice; the block gets it once.
@@ -308,6 +368,7 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 			blk.indirect = f.unresolved != {}
 			blk.unresolved = f.unresolved
 			blk.is_return = f.is_return
+			blk.through = f.through
 			return blk, true
 		}
 		next := f.edges[0].target
@@ -329,6 +390,10 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 // none, so adding one later makes the reader stale.
 // - A computed jump with a winning Jump_Targets fact on Code(addr) gets a Jump edge to each
 //   target (returned in `jumps`).
+// - A constant jump that always runs into a computed one (see way_of) and has a winning
+//   Jump_Targets fact itself is taken as that computed jump: it has no edge to its constant target,
+//   the fact's targets are its own, and `through` has what it runs before. Another jump into the same
+//   code has another fact, so each has only its own targets. Without a fact it is the constant jump.
 // - A computed call with a winning Call_Target fact on Call_Site(addr) calls each target
 //   (returned in `calls`).
 // - `complete == false` means "there may be more targets": the listed ones are followed
@@ -343,11 +408,13 @@ form_block :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, start: u64,
 //   Fallthrough edge, no end of a block, and no No_Return read. avr-gcc reserves stack with
 //   `rcall .+0`, where the pushed return address is never used. Such a call must not be a reason
 //   for its target to be in `entries`.
-// Facts on instructions without a computed jump or call are not read, as they cannot
+// Facts on other instructions are not read, as they cannot
 // change the result. Computed conditional branches take no targets (AVR has none).
 // `assumed` answers No_Return for the entries in it, see callee_no_return.
+// `copied` has constant jumps that lead to a computed one and are taken as if a fact gave them unknown
+// targets, whatever one says. Nothing is read for them. An analysis that looks for their targets needs that.
 // The returned slices belong to the fact store and live until store_destroy.
-flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32, entries: map[u64]bool, assumed: map[u64]bool = nil) -> (f: Flow, jumps: []u64, calls: []u64) {
+flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32, entries: map[u64]bool, assumed: map[u64]bool = nil, copied: map[u64]bool = nil) -> (f: Flow, jumps: []u64, calls: []u64) {
 	f = flow_of(s, idx)
 	if f.calls_next && f.edges[0].target not_in entries {
 		f.call = nil
@@ -362,6 +429,18 @@ flow_in :: proc(s: ^Store, fs: ^facts.Store, rs: ^facts.Read_Set, idx: u32, entr
 			jumps = t.addrs
 			if t.complete do f.unresolved -= {.Jump}
 		}
+	} else if way := way_of(s, idx); len(way) > 0 {
+		t: facts.Targets
+		if addr not_in copied {
+			jt, found := facts.read(fs, rs, facts.make_key(.Jump_Targets, facts.code(addr)))
+			if !found do return
+			t = jt.value.(facts.Targets)
+		}
+		f.n_edges = 0
+		f.computed = {.Jump}
+		if !t.complete do f.unresolved = {.Jump}
+		f.through = way
+		return f, t.addrs, nil
 	}
 	no_return := false
 	if target, has := f.call.?; has do no_return = callee_no_return(fs, rs, target, assumed)

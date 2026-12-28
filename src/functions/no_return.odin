@@ -157,7 +157,7 @@ fixed_answer :: proc(fs: ^facts.Store, entry: u64) -> Maybe(bool) {
 can_return :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, sol: ^Solution, assumed: map[u64]bool, member := 0, callers: ^map[u64][dynamic]int = nil) -> bool {
 	defer free_all(context.temp_allocator)
 	sol.walks += 1
-	f, _ := walk(s, fs, entry, entries, &sol.reads, assumed, context.temp_allocator)
+	f, _ := walk(s, fs, entry, entries, &sol.reads, assumed, allocator = context.temp_allocator)
 	for target in f.jumps do append(&sol.jumps, Jump_Target{addr = target, is_entry = target in entries})
 	if f.returns || f.unknown_exit do return true
 	for c in f.calls {

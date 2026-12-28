@@ -52,24 +52,28 @@ function_destroy :: proc(f: ^Function) {
 }
 
 // The function at `entry`. The keys of `entries` are the known function entries. The result
-// depends only on the lifted instructions, on the facts recorded in `rs`, on `assumed`, and
-// on which of f.jumps are in `entries`.
+// depends only on the lifted instructions, on the facts recorded in `rs`, on `assumed` and
+// `copied`, and on which of f.jumps are in `entries`.
 // - Calls are recorded in f.calls and not followed. A constant call to the next instruction is
 //   one only if that is a known entry, also if it is `entry`; else it is straight-line code (see
 //   blocks.flow_in).
 // - A jump to a known entry other than `entry` is a tail call: recorded, not followed. A jump
 //   to `entry` itself is a loop.
 // - Everything else is followed, also a branch, skip or fall-through into another entry.
+// - A constant jump into shared code that ends in a computed jump goes where its own Jump_Targets
+//   fact says, if it has one (see blocks.flow_in). It is no tail call to that code then, and the
+//   code is no member because of it: Block.through has it.
 // - `assumed` answers No_Return for the entries in it, for calls and tail calls: no fact is
 //   read for them, so their No_Return keys do not get into `rs` (see blocks.callee_no_return).
+// - `copied` has jumps to take like that with unknown targets, whatever a fact says, see blocks.flow_in.
 //
 // An `entry` that cannot be lifted gives a function without blocks and with unknown_exit.
 // f.reads stays empty: the caller owns `rs` and stores it there if it keeps the function.
 // Facts are only read by key, never enumerated, so a change elsewhere does not dirty `rs`.
 // Scratch goes to context.temp_allocator and is not freed here: the caller frees it.
-build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, allocator := context.allocator) -> (f: Function) {
+build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, copied: map[u64]bool = nil, allocator := context.allocator) -> (f: Function) {
 	leaders: map[u64]bool
-	f, leaders = walk(s, fs, entry, entries, rs, assumed, allocator = allocator)
+	f, leaders = walk(s, fs, entry, entries, rs, assumed, copied, allocator)
 	f.blocks = make([dynamic]blocks.Block, allocator)
 	f.block_at = make(map[u64]int, allocator)
 
@@ -85,7 +89,7 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 	for addr in leaders do append(&starts, addr)
 	slice.sort(starts[:])
 	for start in starts {
-		b, ok := blocks.form_block(s, fs, rs, start, &leaders, entries, assumed, allocator)
+		b, ok := blocks.form_block(s, fs, rs, start, &leaders, entries, assumed, copied, allocator)
 		if !ok do continue
 		f.block_at[start] = len(f.blocks)
 		append(&f.blocks, b)
@@ -97,7 +101,7 @@ build :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]b
 // calls and jumps in no useful order. `leaders` is what blocks.form_block needs and lives in
 // context.temp_allocator, like all scratch.
 @(private)
-walk :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, allocator := context.allocator) -> (f: Function, leaders: map[u64]bool) {
+walk :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bool, rs: ^facts.Read_Set, assumed: map[u64]bool = nil, copied: map[u64]bool = nil, allocator := context.allocator) -> (f: Function, leaders: map[u64]bool) {
 	f = Function{
 		entry  = entry,
 		instrs = make([dynamic]u32, allocator),
@@ -122,7 +126,7 @@ walk :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64]bo
 			continue
 		}
 		append(&f.instrs, idx)
-		flow, jumps, calls := blocks.flow_in(s, fs, rs, idx, entries, assumed)
+		flow, jumps, calls := blocks.flow_in(s, fs, rs, idx, entries, assumed, copied)
 		if flow.calls_next do append(&f.jumps, addr + u64(s.instrs[idx].size))
 		if flow.is_return do f.returns = true
 		if flow.unresolved & {.Jump, .Branch} != {} do f.unknown_exit = true

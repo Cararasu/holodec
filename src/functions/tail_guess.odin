@@ -41,8 +41,9 @@ Guess :: struct {
 //    T is an epilogue that restores the registers this function saved.
 // 9. R has no computed jump, even one whose targets the facts give. `ijmp` belongs to a switch, and
 //    the check of its index and the default code to the function that jumps there: libgcc's
-//    __tablejump2__ would take the cases away from it. This reads no fact: R is part of W, whose
-//    walk is in `rs`, and whether a jump is computed is a matter of its lifted code.
+//    __tablejump2__ would take the cases away from it. A constant jump into such code counts as computed
+//    if a Jump_Targets fact gives it targets of its own, see blocks.flow_in. That reads no new fact: R is
+//    part of W, whose walk has read it and is in `rs`.
 //
 // The result changes only with
 // - the facts recorded in `rs`: those the walk of W reads, as all other code looked at is part
@@ -101,8 +102,9 @@ propose :: proc(s: ^blocks.Store, fs: ^facts.Store, entry: u64, entries: map[u64
 	left_out := make([]bool, len(c.instrs), context.temp_allocator)
 	for idx, node in c.instrs {
 		if not_taken[node] do continue // rule 4
-		// flow_of, not flow_in: a target from a Jump_Targets fact is a computed jump, mostly a
-		// switch case.
+		// A target from a Jump_Targets fact is a computed jump, mostly a switch case. Also if the fact
+		// is on a constant jump (see blocks.flow_in): flow_of still has a target that is not in W.
+		if c.computed[node] do continue
 		flow := blocks.flow_of(s, idx)
 		for e in flow.edges[:flow.n_edges] {
 			if e.kind != .Jump || e.target == entry || e.target in entries do continue // rule 1
@@ -213,7 +215,7 @@ is_tail_call :: proc(c: ^Code, site, target: u32, known: [2]u64, reached, rest: 
 // Rule 9.
 @(private = "file")
 has_computed_jump :: proc(c: ^Code, reached: ^Part) -> bool {
-	for node in reached.nodes do if .Jump in blocks.flow_of(c.s, c.instrs[node]).computed do return true
+	for node in reached.nodes do if c.computed[node] do return true
 	return false
 }
 
@@ -324,11 +326,13 @@ grow_common :: proc(common: ^Part, left_out, jumped_to: []bool) {
 // Searching it needs no fact reads and no maps.
 @(private = "file")
 Code :: struct {
-	s:      ^blocks.Store,
-	instrs: []u32,          // store indices, in the order of the walk
-	at:     map[u64]u32,    // address -> node
-	next:   [dynamic]Next,
-	first:  []int,          // those of node i are next[first[i]:first[i + 1]]
+	s:        ^blocks.Store,
+	instrs:   []u32,          // store indices, in the order of the walk
+	at:       map[u64]u32,    // address -> node
+	next:     [dynamic]Next,
+	first:    []int,          // those of node i are next[first[i]:first[i + 1]]
+	// Which nodes are computed jumps, or constant ones that blocks.flow_in takes as such.
+	computed: []bool,
 }
 
 @(private = "file")
@@ -345,10 +349,12 @@ code_make :: proc(s: ^blocks.Store, fs: ^facts.Store, instrs: []u32, entries: ma
 	c.at = make(map[u64]u32, context.temp_allocator)
 	c.next = make([dynamic]Next, context.temp_allocator)
 	c.first = make([]int, len(instrs) + 1, context.temp_allocator)
+	c.computed = make([]bool, len(instrs), context.temp_allocator)
 	for idx, node in instrs do c.at[s.instrs[idx].addr] = u32(node)
 	entry := s.instrs[instrs[0]].addr
 	for idx, node in instrs {
 		flow, jumps, _ := blocks.flow_in(s, fs, rs, idx, entries)
+		c.computed[node] = .Jump in flow.computed
 		for e in flow.edges[:flow.n_edges] {
 			if e.kind == .Jump && e.target != entry && e.target in entries do continue // a tail call
 			append(&c.next, Next{to = c.at[e.target], kind = e.kind})

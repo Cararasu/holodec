@@ -19,6 +19,7 @@ expect_same_block :: proc(t: ^testing.T, got, want: ^blocks.Block, loc := #calle
 	testing.expect_value(t, got.unresolved, want.unresolved, loc = loc)
 	testing.expect_value(t, got.is_return, want.is_return, loc = loc)
 	testing.expect_value(t, got.lift_failed, want.lift_failed, loc = loc)
+	testing.expectf(t, slice.equal(got.through, want.through), "block 0x%x: through %v, want %v", want.start, got.through, want.through, loc = loc)
 }
 
 // Forms every block of `d` again and expects the same blocks and the same recorded reads.
@@ -30,6 +31,7 @@ expect_blocks_form_again :: proc(t: ^testing.T, s: ^blocks.Store, fs: ^facts.Sto
 	for f in d.functions do leaders[f.addr] = true
 	for b in d.blocks {
 		for e in b.edges do leaders[e.target] = true
+		if len(b.through) > 0 do leaders[blocks.instr(s, b.through[0]).addr] = true
 	}
 
 	// Sorted, so that failures are reported in the same order on every run.
@@ -280,4 +282,183 @@ flow_in_assumed_no_return_wins_without_reading :: proc(t: ^testing.T) {
 		testing.expectf(t, slice.equal(b.edges[:], edges), "%s: form_block edges %v, want %v", c.name, b.edges, edges)
 		expect_read_keys(t, &block_rs, want[:], c.name)
 	}
+}
+
+// --- constant jumps into shared code that ends in a computed jump ---------------------------------
+
+@(private = "file")
+RJMP_ON :: 0xC000 // over nothing, + the words to go over
+
+@(private = "file")
+way_from :: proc(t: ^testing.T, s: ^blocks.Store, addr: u64, loc := #caller_location) -> []u64 {
+	idx, ok := blocks.get(s, addr)
+	testing.expectf(t, ok, "could not lift 0x%x", addr, loc = loc)
+	way := make([dynamic]u64, context.temp_allocator)
+	for i in blocks.way_of(s, idx) do append(&way, blocks.instr(s, i).addr)
+	again := make([dynamic]u64, context.temp_allocator)
+	for i in blocks.way_of(s, idx) do append(&again, blocks.instr(s, i).addr)
+	testing.expect(t, slice.equal(way[:], again[:]), "another answer the second time", loc = loc)
+	return way[:]
+}
+
+// Only straight code between the two jumps counts: with a second way on, or an end that is not a
+// computed jump, a list at the first jump would say something about code that may never run.
+@(test)
+way_of_a_constant_jump :: proc(t: ^testing.T) {
+	Case :: struct {
+		name:  string,
+		words: []u16,
+		way:   []u64,
+	}
+	cases := [?]Case{
+		{"straight code", {0xC001, 0x9508, 0x0FEE, 0x1FFF, 0x9409}, {0x104, 0x106, 0x108}},
+		{"the computed jump itself", {0xC000, 0x9409}, {0x102}},
+		{"jmp and eijmp", {0x940C, 0x0083, 0x9508, 0x0000, 0x9419}, {0x106, 0x108}},
+		{"through a second constant jump", {0xC001, 0x9508, 0x0000, 0xC001, 0x9508, 0x0000, 0x9409}, {0x104, 0x106, 0x10a, 0x10c}},
+		{"backwards", {0x9409}, {}},
+		{"a computed jump is no constant one", {0x9409, 0x9409}, {}},
+		{"no jump", {0x0000, 0x9409}, {}},
+		{"a branch in the way", {0xC000, 0xF001, 0x9409}, {}},
+		{"a skip in the way", {0xC000, 0x1000, 0x0000, 0x9409}, {}},
+		{"a call in the way", {0xC000, 0xD001, 0x9409, 0x9508}, {}},
+		{"a call to the next instruction in the way", {0xC000, 0xD000, 0x9409}, {}},
+		{"a computed call in the way", {0xC000, 0x9509, 0x9409}, {}},
+		{"a return", {0xC000, 0x9508, 0x9409}, {}},
+		{"code that cannot be lifted", {0xC000, 0xFFFF, 0x9409}, {}},
+		{"the end of the memory", {0xC000, 0x0000}, {}},
+		{"a jump to itself", {0xCFFF, 0x9409}, {}},
+		{"a loop behind the jump", {0xC000, 0x0000, 0xCFFE, 0x9409}, {}},
+		{"a branch into the code", {0xF001, 0x9409}, {}},
+		{"a call of the code", {0xD001, 0x9508, 0x9409}, {}},
+	}
+	for c in cases {
+		f: Fixture
+		fixture_init(&f, c.words)
+		defer fixture_destroy(&f)
+		way := way_from(t, &f.store, BASE)
+		testing.expectf(t, slice.equal(way, c.way), "%s: way %x, want %x", c.name, way, c.way)
+	}
+}
+
+@(test)
+way_of_has_a_bound :: proc(t: ^testing.T) {
+	for extra in 0 ..= 1 {
+		words := make([dynamic]u16, context.temp_allocator)
+		append(&words, RJMP_ON)
+		for _ in 0 ..< blocks.MAX_WAY - 1 + extra do append(&words, 0x0000)
+		append(&words, 0x9409)
+		f: Fixture
+		fixture_init(&f, words[:])
+		defer fixture_destroy(&f)
+		testing.expect_value(t, len(way_from(t, &f.store, BASE)), extra == 0 ? blocks.MAX_WAY : 0)
+	}
+}
+
+// 0x100  rjmp 0x104    S
+// 0x102  ret
+// 0x104  nop           shared
+// 0x106  ijmp          J
+// 0x108  rjmp 0x102    leads nowhere special
+// 0x10a  rjmp 0x104    another jump there
+@(private = "file")
+SHARED := [?]u16{0xC001, 0x9508, 0x0000, 0x9409, 0xCFFC, 0xCFFC}
+
+@(test)
+flow_in_constant_jump_with_targets :: proc(t: ^testing.T) {
+	List :: enum { None, Incomplete, Complete, Empty, Copied, Copied_And_Fact }
+	S := facts.make_key(.Jump_Targets, facts.code(BASE))
+	J := facts.make_key(.Jump_Targets, facts.code(0x106))
+	for list in List {
+		f: Fixture
+		fixture_init(&f, SHARED[:])
+		defer fixture_destroy(&f)
+		fs: facts.Store
+		facts.store_init(&fs)
+		defer facts.store_destroy(&fs)
+		want := []u64{0x102, 0x108}
+		#partial switch list {
+		case .Incomplete, .Complete, .Copied_And_Fact:
+			_, err := facts.set_user(&fs, S, facts.Targets{addrs = want, complete = list != .Incomplete})
+			testing.expect_value(t, err, facts.Error.None)
+		case .Empty:
+			_, err := facts.set_user(&fs, S, facts.Targets{complete = true})
+			testing.expect_value(t, err, facts.Error.None)
+		}
+		if list != .Incomplete && list != .Complete do want = nil
+		// The inner jump's fact is about the inner jump.
+		_, err := facts.set_user(&fs, J, facts.Targets{addrs = {0x10a}, complete = true})
+		testing.expect_value(t, err, facts.Error.None)
+		copied := make(map[u64]bool, context.temp_allocator)
+		if list == .Copied || list == .Copied_And_Fact do copied[BASE] = true
+
+		rs: facts.Read_Set
+		defer facts.read_set_destroy(&rs)
+		idx, _ := blocks.get(&f.store, BASE)
+		flow, jumps, calls := blocks.flow_in(&f.store, &fs, &rs, idx, nil, nil, copied)
+		testing.expect_value(t, len(calls), 0)
+		testing.expect(t, flow.terminates)
+		if list == .None {
+			testing.expectf(t, slice.equal(flow.edges[:flow.n_edges], []blocks.Edge{{.Jump, 0x104}}), "edges %v", flow.edges[:flow.n_edges])
+			testing.expect_value(t, flow.computed, bit_set[blocks.Computed]{})
+			testing.expect_value(t, len(flow.through), 0)
+		} else {
+			testing.expect_value(t, flow.n_edges, 0)
+			testing.expect_value(t, flow.computed, bit_set[blocks.Computed]{.Jump})
+			testing.expect_value(t, len(flow.through), 2)
+		}
+		testing.expectf(t, slice.equal(jumps, want), "%v: jumps %x", list, jumps)
+		open := list == .Incomplete || list == .Copied || list == .Copied_And_Fact
+		testing.expectf(t, flow.unresolved == (open ? {.Jump} : {}), "%v: unresolved %v", list, flow.unresolved)
+		if len(copied) > 0 do expect_read_keys(t, &rs, {}, "copied")
+		else do expect_read_keys(t, &rs, {S}, "a jump into shared code")
+
+		leaders: map[u64]bool
+		b, ok := blocks.form_block(&f.store, &fs, &rs, BASE, &leaders, nil, nil, copied)
+		defer blocks.block_destroy(&b)
+		testing.expect(t, ok, "no block")
+		testing.expect_value(t, len(b.through), len(flow.through))
+		testing.expect_value(t, b.unresolved, flow.unresolved)
+		testing.expect_value(t, len(b.instrs), 1)
+
+		// An ordinary constant jump cannot have targets, so its facts are not read.
+		other: facts.Read_Set
+		defer facts.read_set_destroy(&other)
+		plain, _ := blocks.get(&f.store, 0x108)
+		_, _, _ = blocks.flow_in(&f.store, &fs, &other, plain, nil)
+		expect_read_keys(t, &other, {}, "a constant jump")
+	}
+}
+
+// The shared code stays in the listing, with a block of its own, when all jumps there have their own
+// targets, and each of them has only its own.
+@(test)
+discovery_through_shared_code :: proc(t: ^testing.T) {
+	f: Fixture
+	fixture_init(&f, SHARED[:])
+	defer fixture_destroy(&f)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	_, _ = facts.set_user(&fs, facts.make_key(.Function_Entry, facts.code(BASE)), facts.Entry_Info{is_entry = true})
+	_, _ = facts.set_user(&fs, facts.make_key(.Jump_Targets, facts.code(BASE)), facts.Targets{addrs = {0x102, 0x10a}, complete = true})
+	_, _ = facts.set_user(&fs, facts.make_key(.Jump_Targets, facts.code(0x10a)), facts.Targets{addrs = {0x108}, complete = true})
+	d := blocks.discover_facts(&f.store, &fs)
+	defer blocks.discovery_destroy(&d)
+	testing.expect_value(t, len(d.failed), 0)
+	want := []struct {start: u64, edges: []blocks.Edge, through: int, unresolved: bit_set[blocks.Computed]}{
+		{0x100, {{.Jump, 0x102}, {.Jump, 0x10a}}, 2, {}},
+		{0x102, {}, 0, {}},
+		{0x104, {}, 0, {.Jump}},
+		{0x108, {{.Jump, 0x102}}, 0, {}},
+		{0x10a, {{.Jump, 0x108}}, 2, {}},
+	}
+	if !testing.expect_value(t, len(d.blocks), len(want)) do return
+	for w, i in want {
+		b := &d.blocks[i]
+		testing.expect_value(t, b.start, w.start)
+		testing.expectf(t, slice.equal(b.edges[:], w.edges), "block 0x%x: edges %v", b.start, b.edges)
+		testing.expect_value(t, len(b.through), w.through)
+		testing.expect_value(t, b.unresolved, w.unresolved)
+	}
+	expect_blocks_form_again(t, &f.store, &fs, &d)
 }

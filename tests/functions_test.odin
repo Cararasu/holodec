@@ -682,3 +682,60 @@ function_call_to_next_instruction :: proc(t: ^testing.T) {
 		testing.expect(t, a.blocks[0].lift_failed)
 	}
 }
+
+// A jump into shared code with its own targets is a switch of the function. The shared code belongs
+// only to who has it for another reason, also if it is a known function.
+@(test)
+function_jumps_through_shared_code :: proc(t: ^testing.T) {
+	// 0x100  rjmp 0x106
+	// 0x102  nop
+	// 0x104  ret
+	// 0x106  nop
+	// 0x108  ijmp
+	for helper_is_known in ([?]bool{false, true}) {
+		g: Prog
+		prog_init(t, &g, {0xC002, 0x0000, 0x9508, 0x0000, 0x9409}, helper_is_known ? {0x100, 0x106} : {0x100})
+		defer prog_destroy(&g)
+		recompose(&g)
+		f := expect_function(t, &g, 0x100, helper_is_known ? {0x100} : {0x100, 0x106, 0x108})
+		expect_calls(t, f, helper_is_known ? {{site = 0x100, target = 0x106, tail = true}} : {})
+		testing.expect_value(t, f.unknown_exit, !helper_is_known)
+
+		for complete in ([?]bool{true, false}) {
+			add_jump_targets(t, &g, 0x100, {0x104, 0x102}, complete)
+			recompose(&g)
+			f = expect_function(t, &g, 0x100, {0x100, 0x102, 0x104})
+			expect_calls(t, f, {})
+			expect_jumps(t, f, {0x102, 0x104})
+			expect_starts(t, f, {0x100, 0x102, 0x104})
+			testing.expect_value(t, f.unknown_exit, !complete)
+			testing.expect(t, f.returns)
+			testing.expect_value(t, len(f.blocks[0].through), 2)
+			expect_owners(t, &g, 0x106, helper_is_known ? {0x106} : {})
+			testing.expect(t, 0x106 in g.d.block_at, "the shared code is not in the listing")
+		}
+	}
+}
+
+// What `copied` gives is what a fact with unknown targets would give, without a read of a fact.
+@(test)
+build_with_copied_jumps :: proc(t: ^testing.T) {
+	g: Prog
+	prog_init(t, &g, {0xC002, 0x0000, 0x9508, 0x0000, 0x9409}, {0x100})
+	defer prog_destroy(&g)
+	add_jump_targets(t, &g, 0x100, {0x102}, true)
+	copied := make(map[u64]bool, context.temp_allocator)
+	copied[0x100] = true
+	rs: facts.Read_Set
+	defer facts.read_set_destroy(&rs)
+	f := functions.build(&g.f.store, &g.fs, 0x100, nil, &rs, copied = copied)
+	defer functions.function_destroy(&f)
+	testing.expect_value(t, len(f.instrs), 1)
+	testing.expect(t, f.unknown_exit)
+	testing.expect_value(t, len(rs.points), 0)
+	if testing.expect_value(t, len(f.blocks), 1) {
+		testing.expect_value(t, len(f.blocks[0].through), 2)
+		testing.expect_value(t, len(f.blocks[0].edges), 0)
+		testing.expect(t, .Jump in f.blocks[0].unresolved)
+	}
+}

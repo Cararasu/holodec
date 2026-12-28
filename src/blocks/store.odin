@@ -37,6 +37,7 @@ Store :: struct {
 	ops:       [dynamic]ir.Op,
 	instrs:    [dynamic]Instr,
 	by_addr:   map[u64]u32,
+	ways:      map[u64][]u32, // by the target of a constant jump, see way_of
 	allocator: mem.Allocator,
 }
 
@@ -46,6 +47,7 @@ store_init :: proc(s: ^Store, fe: ^Frontend, allocator := context.allocator) {
 	s.ops = make([dynamic]ir.Op, allocator)
 	s.instrs = make([dynamic]Instr, allocator)
 	s.by_addr = make(map[u64]u32, allocator)
+	s.ways = make(map[u64][]u32, allocator)
 }
 
 store_destroy :: proc(s: ^Store) {
@@ -53,6 +55,8 @@ store_destroy :: proc(s: ^Store) {
 	delete(s.ops)
 	delete(s.instrs)
 	delete(s.by_addr)
+	for _, way in s.ways do delete(way, s.allocator)
+	delete(s.ways)
 }
 
 // Returns the index of the instruction at `addr`, lifting it on first use.

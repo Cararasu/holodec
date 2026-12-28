@@ -27,7 +27,7 @@ Source :: enum u8 {
 Kind :: enum u8 {
 	Function_Entry, // subject Code(addr); value Entry_Info
 	No_Return,      // subject Function(entry); value No_Return_Info
-	Jump_Targets,   // subject Code(addr of the indirect jump); value Targets
+	Jump_Targets,   // subject Code(addr of the computed jump, or of a constant one into shared code); value Targets
 	Call_Target,    // subject Call_Site(addr of the call); value Targets
 	Location_Value, // any subject plus a location; value Const_Value
 	Stack_Delta,    // subject Function or Call_Site; value Stack_Delta_Info

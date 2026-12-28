@@ -1744,3 +1744,41 @@ tail_guesses_on_corpus :: proc(t: ^testing.T) {
 	log.infof("%d guesses in %d corpus builds: %s", guesses, builds, strings.join(list[:], ", ", context.temp_allocator))
 	testing.expect_value(t, mutual_builds, 9)
 }
+
+// A constant jump whose own fact says where it goes through shared code is a computed jump for the
+// guesses: code with one is no guess (rule 9), and its constant target is not looked at.
+@(test)
+tail_guess_with_a_jump_through_shared_code :: proc(t: ^testing.T) {
+	// 0x100  nop
+	// 0x102  rjmp 0x106
+	// 0x104  -
+	// 0x106  rjmp 0x10c   with the target 0x108
+	// 0x108  ret
+	// 0x10a  -
+	// 0x10c  nop
+	// 0x10e  ijmp
+	{
+		x: Prog
+		prog_init(t, &x, {0x0000, 0xC001, 0xFFFF, 0xC002, 0x9508, 0xFFFF, 0x0000, 0x9409}, {0x100})
+		defer prog_destroy(&x)
+		add_targets(t, &x, 0x106, {0x108})
+		recompose(&x)
+		expect_no_guesses(t, &x, 0x100, {0x106, 0x108})
+	}
+	// 0x100  nop
+	// 0x102  rjmp 0x10a   with the target 0x104
+	// 0x104  rjmp 0x108
+	// 0x106  -
+	// 0x108  ret
+	// 0x10a  nop
+	// 0x10c  ijmp
+	{
+		x: Prog
+		prog_init(t, &x, {0x0000, 0xC003, 0xC001, 0xFFFF, 0x9508, 0x0000, 0x9409}, {0x100})
+		defer prog_destroy(&x)
+		add_targets(t, &x, 0x102, {0x104})
+		recompose(&x)
+		expect_guesses(t, &x, 0x100, {{site = 0x104, target = 0x108}})
+		expect_guess_jumps(t, &x, 0x100, {0x104, 0x108})
+	}
+}
