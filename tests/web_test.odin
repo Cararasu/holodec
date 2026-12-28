@@ -375,6 +375,7 @@ web_shows_what_the_cli_shows :: proc(t: ^testing.T) {
 	cases := [?]Case{
 		{"fibrec.elf", #load("../workingdir/fibrec.elf"), 65, 75, 12},
 		{"media_unit_fw.hex", #load("../workingdir/media_unit_fw.hex"), 882, 1008, 199},
+		{"two switches through shared code", two_switches(t, TWO_SWITCHES_328), 81, 104, 31},
 	}
 	for c in cases {
 		s := open_updated(t, {binary = c.binary})

@@ -152,6 +152,10 @@ expect_same_ops :: proc(t: ^testing.T, f: ^ssa.Function, form: json.Value, detai
 		lines := json_list(json_field(b, "lines"))
 		for l, k in lines {
 			is_end := k == len(lines) - 1
+			// Only lines of shared code have a site, and that is the jump at the end of the block.
+			_, has_site := l.(json.Object)["site"]
+			own_addr := !has_site || (json_address(l, "site") == b_of_f.term.addr && b_of_f.term.through != nil && !is_end)
+			testing.expect(t, own_addr && has_site == (text.lines[int(text.blocks[i].first) + k].site != nil), "another site", loc = loc)
 			if k == 0 || (i == 0 && k == 1 && detail == .Complete) {
 				testing.expect(t, json_is_null(l, "op"), "an operation in a line without one", loc = loc)
 				continue
@@ -173,6 +177,8 @@ expect_same_ops :: proc(t: ^testing.T, f: ^ssa.Function, form: json.Value, detai
 				has_state = term.kind == .Exit
 				want_kind = has_state ? fmt.tprint(term.exit) : fmt.tprint(term.kind)
 				testing.expect_value(t, "cases" in object, term.kind == .Switch, loc = loc)
+				through, any_through := term.through.?
+				testing.expect(t, ("through" in object) == any_through && (!any_through || json_address(op, "through") == through), "another way", loc = loc)
 				cases := json_texts(json_field(op, "cases"))
 				testing.expect_value(t, len(cases), len(term.cases), loc = loc)
 				for c, n in cases do testing.expect_value(t, parse_addr(c), term.cases[n], loc = loc)
@@ -333,6 +339,7 @@ export_ssa_shows_what_the_cli_shows :: proc(t: ^testing.T) {
 	media := MEDIA_UNIT_FW
 	testing.expect_value(t, expect_cli_texts(t, "fibrec.elf", #load("../workingdir/fibrec.elf")), 2 * 12)
 	testing.expect_value(t, expect_cli_texts(t, "media_unit_fw.hex", transmute([]u8)media), 2 * 199)
+	testing.expect(t, expect_cli_texts(t, "two switches", two_switches(t, TWO_SWITCHES_328)) > 0)
 	if !os.is_dir(CORPUS_OUT) {
 		log.infof("skipped the corpus: %s is absent; build it with corpus/build.sh (Linux or WSL)", CORPUS_OUT)
 		return

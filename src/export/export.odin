@@ -414,6 +414,7 @@ make_listing :: proc(s: ^session.Session, page: []blocks.Block) -> Listing {
 		entries := make([]string, len(owners))
 		for m, k in owners do entries[k] = address(s.analysis.fns.list[m.fn].entry)
 		out[i].functions = entries
+		if functions.only_run_through(&s.analysis, &b) do out[i].run_through = true
 	}
 	return {out}
 }
@@ -431,6 +432,7 @@ make_block :: proc(s: ^session.Session, b: ^blocks.Block) -> Block {
 		indirect     = b.indirect,
 		lift_failed  = b.lift_failed,
 	}
+	if len(b.through) > 0 do out.through = address(blocks.instr(&s.code, b.through[0]).addr)
 	for e, i in b.edges do out.edges[i] = Edge{kind = e.kind, target = address(e.target)}
 	calls := make([dynamic]string)
 	if target, ok := b.call.?; ok do append(&calls, address(target))

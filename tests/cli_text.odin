@@ -15,9 +15,10 @@ import "core:testing"
 Shown_Block :: struct {
 	start:  string,
 	label:  string,   // of a function: "main (Binary_Metadata: symbol) (Call_Target) (no return: Proven)"
-	shared: []string, // the functions it belongs to, if there are several: at most 8, then "and N more"
+	shared: []string, // the functions it belongs to, if there are several: at most 8, then "and N more"; "in no function"
 	code:   []string, // "0100  rcall 0x110"
-	ends:   []string, // "Jump 0x0110 (tail call)", "call 0x0110", "return", "indirect", "lift failed"
+	ends:   []string, // "through 0x0200", "Jump 0x0110 (tail call)", "call 0x0110", "return", "indirect", "indirect for others", "lift failed",
+	                 // "no targets"
 }
 
 // A line of -functions.
@@ -26,6 +27,7 @@ Shown_Function :: struct {
 	blocks:            int,
 	ranges:            []string, // "0x0028-0x00a6"
 	calls, tail_calls: []string, // each target once
+	through:           []string, // the same for the shared code that its jumps go through
 	unknown_exit:      bool,
 	recursive:         bool,
 	recursive_with:    []string,
@@ -47,10 +49,17 @@ cli_listing_blocks :: proc(text: string) -> []Shown_Block {
 				rest := line[len("  -> "):]
 				lift_failed := cut_suffix(&rest, " (runs into unliftable code)")
 				indirect := cut_suffix(&rest, " (indirect target unresolved)")
+				for_others := cut_suffix(&rest, " (indirect, each jump through here has its own targets)")
 				is_return := cut_suffix(&rest, "return")
+				if strings.has_prefix(rest, "through ") {
+					colon := strings.index(rest, ": ")
+					append(&ends, rest[:colon])
+					rest = rest[colon + 2:]
+				}
 				if rest != "" do append(&ends, ..strings.split(rest, ", "))
 				if is_return do append(&ends, "return")
 				if indirect do append(&ends, "indirect")
+				if for_others do append(&ends, "indirect for others")
 				if lift_failed do append(&ends, "lift failed")
 			case strings.has_prefix(line, "  "):
 				append(&code, line[2:])
@@ -58,7 +67,7 @@ cli_listing_blocks :: proc(text: string) -> []Shown_Block {
 				colon := strings.index_byte(line, ':')
 				b.start = fmt.tprintf("0x%s", line[len("block_"):colon])
 				if rest := line[colon + 1:]; rest != "" {
-					rest = strings.trim_prefix(rest, "    ; shared by ")
+					rest = strings.trim_prefix(strings.trim_prefix(rest, "    ; "), "shared by ")
 					list, _, more := strings.partition(rest, " and ")
 					append(&shared, ..strings.split(list, ", "))
 					if more != "" do append(&shared, fmt.tprintf("and %s", more))
@@ -98,6 +107,7 @@ cli_function_lines :: proc(text: string) -> []Shown_Function {
 				f.ranges = strings.split(ranges, ", ")
 			case strings.has_prefix(part, "calls "):      f.calls = strings.split(part[len("calls "):], ", ")
 			case strings.has_prefix(part, "tail calls "): f.tail_calls = strings.split(part[len("tail calls "):], ", ")
+			case strings.has_prefix(part, "jumps through "): f.through = strings.split(part[len("jumps through "):], ", ")
 			case part == "may continue in unknown code":  f.unknown_exit = true
 			case part == "recursive":                     f.recursive = true
 			case strings.has_prefix(part, "recursive (with "):
@@ -143,7 +153,7 @@ json_listing_blocks :: proc(t: ^testing.T, blocks, instructions, functions: json
 			b.label = strings.to_string(label)
 		}
 		owners := json_texts(json_field(block, "functions"))
-		testing.expectf(t, len(owners) > 0, "block %s belongs to no function", b.start, loc = loc)
+		if len(owners) == 0 do b.shared = slice.clone([]string{"in no function"})
 		if len(owners) > 1 {
 			shared := slice.clone_to_dynamic(owners[:min(8, len(owners))])
 			if len(owners) > 8 do append(&shared, fmt.tprintf("and %d more", len(owners) - 8))
@@ -159,6 +169,7 @@ json_listing_blocks :: proc(t: ^testing.T, blocks, instructions, functions: json
 			addr += u64(json_count(i, "size"))
 		}
 		testing.expectf(t, addr == json_address(block, "end"), "block %s ends at 0x%04x, not at %s", b.start, addr, json_text(block, "end"), loc = loc)
+		if through := json_text(block, "through"); through != "" do append(&ends, fmt.tprintf("through %s", through))
 		for e in json_list(json_field(block, "edges")) {
 			note := ""
 			switch json_text(e, "tail_call_in_listing") {
@@ -171,8 +182,9 @@ json_listing_blocks :: proc(t: ^testing.T, blocks, instructions, functions: json
 		}
 		for target in json_texts(json_field(block, "calls")) do append(&ends, fmt.tprintf("call %s", target))
 		if json_flag(block, "is_return") do append(&ends, "return")
-		if json_flag(block, "indirect") do append(&ends, "indirect")
+		if json_flag(block, "indirect") do append(&ends, json_flag(block, "run_through") ? "indirect for others" : "indirect")
 		if json_flag(block, "lift_failed") do append(&ends, "lift failed")
+		if len(ends) == (json_text(block, "through") == "" ? 0 : 1) do append(&ends, "no targets")
 		b.code, b.ends = code[:], ends[:]
 		append(&out, b)
 	}
@@ -191,7 +203,9 @@ json_function_lines :: proc(functions, sccs: json.Value) -> []Shown_Function {
 			blocks       = len(json_list(json_field(v, "blocks"))),
 			unknown_exit = json_flag(v, "unknown_exit"),
 		}
-		ranges, calls, tail_calls, others: [dynamic]string
+		ranges, calls, tail_calls, through, others: [dynamic]string
+		for b in json_list(json_field(v, "blocks")) do if at := json_text(b, "through"); at != "" do append(&through, at)
+		f.through = sorted_targets(through[:])
 		for r in json_list(json_field(v, "ranges")) {
 			ends := json_list(r)
 			append(&ranges, fmt.tprintf("%s-%s", ends[0].(json.String), ends[1].(json.String)))

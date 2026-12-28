@@ -352,6 +352,7 @@ export_shows_what_the_cli_shows :: proc(t: ^testing.T) {
 	cases := [?]Case{
 		{"fibrec.elf", #load("../workingdir/fibrec.elf"), 65, 75, 12},
 		{"media_unit_fw.hex", #load("../workingdir/media_unit_fw.hex"), 882, 1008, 199},
+		{"two switches through shared code", two_switches(t, TWO_SWITCHES_328), 81, 104, 31},
 	}
 	for c in cases {
 		s := open_updated(t, {binary = c.binary})
@@ -919,6 +920,125 @@ export_tail_calls_in_shared_code :: proc(t: ^testing.T) {
 	}
 	expect_calls_and_callers(t, doc)
 	expect_same_parts(t, s, doc)
+}
+
+// 0x0  brne 0x4; 0x2: rjmp 0x8; 0x4: rjmp 0x8; 0x6: ret; 0x8: nop; 0xa: ijmp. Both rjmp have targets of their own.
+@(test)
+export_jumps_through_shared_code :: proc(t: ^testing.T) {
+	s := open_updated(t, {binary = make_hex({brne(0, 4), rjmp(2, 8), rjmp(4, 8), RET, 0x0000, 0x9409})})
+	if s == nil do return
+	defer session.close(s)
+	for jump in ([]u64{2, 4}) {
+		targets := facts.Targets{addrs = {jump + 2}, complete = true}
+		testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(jump)), targets), facts.Error.None)
+	}
+	testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+	doc, _ := exported(t, s)
+	listed := json_list(json_field(json_field(doc, "listing"), "blocks"))
+	own := json_list(json_field(json_list(json_field(doc, "functions"))[0], "blocks"))
+	if !testing.expect(t, len(listed) == 5 && len(own) == 4) do return
+	for i in 1 ..= 2 {
+		for b in ([]json.Value{listed[i], own[i]}) {
+			testing.expect_value(t, json_text(b, "through"), "0x0008")
+			testing.expect(t, !json_flag(b, "indirect"))
+			edges := json_list(json_field(b, "edges"))
+			testing.expect(t, len(edges) == 1 && json_address(edges[0], "target") == u64(2 * i + 2) && json_text(edges[0], "kind") == "Jump")
+		}
+	}
+	for b, i in listed {
+		_, has := b.(json.Object)["through"]
+		testing.expect_value(t, has, i == 1 || i == 2)
+	}
+	// The shared code is only in the listing, with an empty list and not without one.
+	owners, is_list := json_field(listed[4], "functions").(json.Array)
+	testing.expect(t, is_list && len(owners) == 0 && json_flag(listed[4], "indirect") && json_flag(listed[4], "run_through"))
+	for b in listed[:4] do testing.expect(t, "run_through" not_in b.(json.Object))
+	for b in own do testing.expect(t, "run_through" not_in b.(json.Object))
+	expect_same_parts(t, s, doc)
+	expect_plain_runs(t, doc)
+
+	form, err := export.ssa_part(s, 0, .Complete, context.temp_allocator)
+	testing.expect_value(t, err, export.Ssa_Part_Error.None)
+	ends := 0
+	for b in form.ssa.blocks.? {
+		last := b.lines[len(b.lines) - 1]
+		through, any := last.op.?.through.?
+		if !any do continue
+		ends += 1
+		testing.expect_value(t, through, "0x0008")
+		testing.expect(t, last.site == nil && last.op.?.kind == ssa.Terminator_Kind.Switch)
+		// The target is computed there, for this jump.
+		n := 0
+		for l in b.lines do if site, has := l.site.?; has {
+			n += 1
+			testing.expect(t, l.addr.? == "0x000a" && site == last.addr.?)
+		}
+		testing.expect(t, n > 0)
+	}
+	testing.expect_value(t, ends, 2)
+}
+
+// The way of the jump at 0x2 begins in code of the function, which has another jump through the shared code at its end.
+//   0x0  brne 0x4; 0x2: rjmp 0x8; 0x4: brne 0x8; 0x6: ret; 0x8: nop; 0xa: rjmp 0xe; 0xc: ret; 0xe: nop; 0x10: ijmp
+@(test)
+export_way_through_own_code :: proc(t: ^testing.T) {
+	s := open_updated(t, {binary = make_hex({brne(0, 4), rjmp(2, 8), brne(4, 8), RET, 0x0000, rjmp(0xa, 0xe), RET, 0x0000, 0x9409})})
+	if s == nil do return
+	defer session.close(s)
+	for jump in ([]u64{0x2, 0xa}) {
+		testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(jump)), facts.Targets{addrs = {0x6}, complete = true}), facts.Error.None)
+	}
+	testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+	doc, _ := exported(t, s)
+	through, run_through := 0, 0
+	for b in json_list(json_field(json_field(doc, "listing"), "blocks")) {
+		start := json_text(b, "start")
+		if "through" in b.(json.Object) {
+			through += 1
+			testing.expect_value(t, json_text(b, "through"), start == "0x0002" ? "0x0008" : "0x000e")
+		}
+		if "run_through" in b.(json.Object) {
+			run_through += 1
+			testing.expect(t, start == "0x000e" && json_flag(b, "run_through") && json_flag(b, "indirect"), start)
+		}
+	}
+	testing.expect_value(t, through, 2)
+	testing.expect_value(t, run_through, 1)
+	expect_same_parts(t, s, doc)
+}
+
+// The listing says the same of shared code, of code that only its jump leads to, and of jumps without targets.
+//   0x0  brne 0x4; 0x2: rjmp 0x8, to nowhere; 0x4: rjmp 0x8, to 0x6
+//   0x6  ijmp, to nowhere
+//   0x8  nop; 0xa: ijmp, to 0xc and maybe others
+//   0xc  brne 0x10; 0xe: ijmp; 0x10: ret
+@(test)
+export_code_in_no_function :: proc(t: ^testing.T) {
+	s := open_updated(t, {binary = make_hex({brne(0, 4), rjmp(2, 8), rjmp(4, 8), 0x9409, 0x0000, 0x9409, brne(0xc, 0x10), 0x9409, RET})})
+	if s == nil do return
+	defer session.close(s)
+	lists := [?]struct { jump: u64, targets: facts.Targets }{{0x2, {complete = true}}, {0x4, {addrs = {0x6}, complete = true}}, {0x6, {complete = true}}, {0xa, {addrs = {0xc}}}}
+	for l in lists do testing.expect_value(t, session.set_fact(s, facts.make_key(.Jump_Targets, facts.code(l.jump)), l.targets), facts.Error.None)
+	testing.expect_value(t, session.update(s).kind, functions.Update_Error_Kind.None)
+	doc, _ := exported(t, s)
+	listing: strings.Builder
+	listing.buf.allocator = context.temp_allocator
+	session.write_listing(&listing, s)
+	shown := json_listing_blocks(t, json_field(json_field(doc, "listing"), "blocks"), json_field(doc, "instructions"), json_field(doc, "functions"))
+	expect_same_shown(t, shown, cli_listing_blocks(strings.to_string(listing)), "blocks")
+	got := make([dynamic]string, context.temp_allocator)
+	for b in shown do append(&got, fmt.tprintf("%s %s", b.start, strings.join(b.ends, ", ", context.temp_allocator)))
+	want := [?]string{
+		"0x0000 Branch 0x0004, Not_Taken 0x0002",
+		"0x0002 through 0x0008, no targets",
+		"0x0004 through 0x0008, Jump 0x0006",
+		"0x0006 no targets",
+		"0x0008 Jump 0x000c, indirect for others",
+		"0x000c Branch 0x0010, Not_Taken 0x000e",
+		"0x000e indirect",
+		"0x0010 return",
+	}
+	testing.expectf(t, slice.equal(got[:], want[:]), "%#v", got[:])
 }
 
 //   0x100  main: icall, to `one` and `two` and maybe others; 0x102: ret

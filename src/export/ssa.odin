@@ -73,6 +73,7 @@ make_ssa :: proc(f: ^ssa.Function, t: ^ssa.Text, detail: ssa.Detail) -> ([]Ssa_B
 			}
 			lines[k].pieces = pieces
 			if addr, has := l.addr.?; has do lines[k].addr = address(addr)
+			if site, has := l.site.?; has do lines[k].site = address(site)
 
 			// Each definition is one piece, which was counted as a use above.
 			define :: proc(v: ^Ssa_Value, block, line: int) {
@@ -136,6 +137,7 @@ make_ssa_op :: proc(f: ^ssa.Function, t: ^ssa.Text, l: ssa.Text_Line, index: []i
 @(private = "file")
 make_ssa_end :: proc(f: ^ssa.Function, t: ^ssa.Text, l: ssa.Text_Line, index: []int, term: ^ssa.Terminator) -> (op: Ssa_Op) {
 	op.kind = term.kind
+	if through, any := term.through.?; any do op.through = address(through)
 	if term.kind == .Exit {
 		op.kind = term.exit
 		put_target_and_state(&op, f, t, l, index, len(term.args))

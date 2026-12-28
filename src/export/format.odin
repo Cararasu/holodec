@@ -228,8 +228,17 @@ Block :: struct {
 	is_return:    bool,
 	indirect:     bool, // has a jump or call whose targets are not all known
 	lift_failed:  bool, // runs into code that could not be lifted
-	// Only in the listing: the functions it belongs to.
+	// Its last instruction jumps to this address, into straight code that ends with a computed jump. The
+	// edges are where that one goes if control comes from here. Other blocks can go through the same
+	// code to elsewhere, and for them it runs, but it is not part of a function because of that. Not
+	// there for all other blocks.
+	through:      Maybe(string)   `json:"through,omitempty"`,
+	// Only in the listing: the functions it belongs to. None for code that is only reached by way of others with
+	// `through`.
 	functions:    Maybe([]string) `json:"functions,omitempty"`,
+	// Only in the listing, and only there if it is true: it is in no function, as all who come here have
+	// `through`. If it is `indirect`, each of them says where its jump goes.
+	run_through:  Maybe(bool)     `json:"run_through,omitempty"`,
 }
 
 Edge :: struct {
@@ -329,6 +338,9 @@ Ssa_Line :: struct {
 	// What the line does. The last line has the one that ends the block. null for the head and for the list of the
 	// values at the entry. A value is computed by the operation of the line that defines it.
 	op:     Maybe(Ssa_Op),
+	// `addr` is in shared code, and here it runs for the jump at this address, see Block.through. The
+	// same instruction can have lines for several such jumps. Not there for all other lines.
+	site:   Maybe(string) `json:"site,omitempty"`,
 }
 
 // The operation of a line as data. Which fields there are depends on `kind`; one that is not there says nothing.
@@ -354,6 +366,7 @@ Ssa_Op :: struct {
 	result_of: Maybe(Ssa_Position) `json:"result_of,omitempty"`, // Result: the line of the call, intrinsic or ordered write
 	// Switch: the address for each of the block's `successors`. One more successor is for any other address.
 	cases:     Maybe([]string)     `json:"cases,omitempty"`,
+	through:   Maybe(string)       `json:"through,omitempty"`, // Switch, Unknown_Jump: as Block.through
 }
 
 // Never .Op and .Exit, but what they are, and None only for a block that ends in nothing known.
