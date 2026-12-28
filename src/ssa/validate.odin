@@ -4,6 +4,7 @@ import "core:mem"
 import "core:mem/virtual"
 import "../arch"
 import "../blocks"
+import "../facts"
 import "../functions"
 import "../ir"
 
@@ -59,6 +60,7 @@ Invalid_Kind :: enum u8 {
 	// Side tables
 	Bad_Users,      // the uses of a value are not exactly the arguments that are this value
 	Bad_Meta,       // not one Meta per value
+	Bad_Basis,      // one that Function.bases does not have, or any for a value that is not Removed or a place that is gone
 	// Bits that the value does not have, an unknown register, not in the list of one live value, or an
 	// instruction that the function does not have, or that is not the one that made the value.
 	Bad_Origin,
@@ -717,6 +719,12 @@ check_users :: proc(c: ^Checker) -> bool {
 	for _, i in f.blocks {
 		if arg, ok := all_met(f, met, User(i) | TERMINATOR); !ok do return fail(c, {kind = .Bad_Users, block = Block_Id(i), arg = arg})
 	}
+	for u, i in f.uses {
+		if !met[i] || facts.basis_exists(&f.bases, u.basis) do continue
+		id, block, is_val := user_value(u.user)
+		_, first := arguments_of(f, u.user)
+		return fail(c, {kind = .Bad_Basis, value = id, block = is_val ? f.values[id].block : block, arg = i - int(first)})
+	}
 	return true
 }
 
@@ -742,6 +750,9 @@ check_origins :: proc(c: ^Checker) -> bool {
 	for m, i in f.meta {
 		v := f.values[i]
 		bad := Invalid{kind = .Bad_Origin, value = Value_Id(i), block = v.block}
+		if !facts.basis_exists(&f.bases, m.basis) || (m.basis != 0 && v.kind != .Removed) {
+			return fail(c, {kind = .Bad_Basis, value = bad.value, block = bad.block})
+		}
 		if m.origins != 0 && !is_live(f, bad.value) do return fail(c, bad)
 		for at := m.origins; at != 0; at = f.origins[at].next {
 			if int(at) >= len(f.origins) || met[at] do return fail(c, bad)
@@ -772,6 +783,7 @@ check_places :: proc(c: ^Checker) -> bool {
 		if i > 1 && !place_less(f.places[i - 1], p) do return fail(c, about(f, .Place_Order, p))
 		if int(p.reg) >= len(f.arch.registers) do return fail(c, about(f, .Bad_Place, p))
 		if p.site != p.addr && p.kind != .Write do return fail(c, about(f, .Bad_Site, p))
+		if !facts.basis_exists(&f.bases, p.basis) || (p.basis != 0 && p.gone != .None) do return fail(c, about(f, .Bad_Basis, p))
 		if p.gone != .None {
 			if p.value != NO_VALUE do return fail(c, about(f, .Bad_Place, p))
 			continue

@@ -115,10 +115,18 @@ is_stale :: proc(fs: ^Store, rs: ^Read_Set) -> bool {
 // User facts of the kind (read_user_kind) is fine. A derived fact needs a
 // producer (for retract_by_producer) and is never a User fact (.Bad_Producer). Everything
 // else is checked as in add.
-add_derived :: proc(fs: ^Store, rs: ^Read_Set, key: Key, value: Value, source: Source, producer: Producer_Id, note := "") -> (id: Fact_Id, err: Error) {
-	if producer == 0 do return 0, .Bad_Producer
+//
+// `basis` is what the fact rests on, from fs.bases. The key itself cannot be in it, and `source` cannot
+// be stronger than basis_source gives. It can be weaker, as a heuristic is one without any assumption, too.
+add_derived :: proc(fs: ^Store, rs: ^Read_Set, key: Key, value: Value, source: Source, producer: Producer_Id, note := "", basis := Basis_Id(0)) -> (id: Fact_Id, err: Error) {
+	if producer == 0 || source == .User do return 0, .Bad_Producer
 	if key in rs.points || key.kind in rs.kinds do return 0, .Self_Dependency
-	return add(fs, key, value, source, note, producer)
+	if !basis_exists(&fs.bases, basis) do return 0, .Unknown_Basis
+	for e in basis_entries(&fs.bases, basis) do if e.key == key do return 0, .Self_Dependency
+	if source > basis_source(&fs.bases, basis) do return 0, .Stronger_Than_Basis
+	id, err = add(fs, key, value, source, note, producer)
+	if err == .None do fs.facts[id - 1].basis = basis
+	return
 }
 
 // Until the first read the set holds nothing, so it is current at any generation. Later

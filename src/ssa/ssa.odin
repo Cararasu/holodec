@@ -7,6 +7,7 @@ package ssa
 
 import "core:mem/virtual"
 import "../arch"
+import "../facts"
 import "../ir"
 
 // Index in Function.values. 0 is no value, so a zeroed struct refers to nothing.
@@ -80,6 +81,9 @@ TERMINATOR :: User(1 << 31)
 Use :: struct {
 	next, prev: u32,
 	user:       User,
+	// What it rests on that the argument is this value, in Function.bases. It is about this use: elsewhere
+	// the same value can be one without any assumption.
+	basis:      facts.Basis_Id,
 }
 
 Var :: struct {
@@ -180,12 +184,14 @@ Place :: struct {
 	offset: u8,
 	bits:   u8,
 	gone:   Pass,     // the pass that removed the definition
+	basis:  facts.Basis_Id, // what it rests on that the definition is this value; 0 if it is gone, as it is none then
 }
 
 // The side tables of one value.
 Meta :: struct {
 	origins: u32, // first in Function.origins
 	places:  u32, // first in Function.places
+	basis:   facts.Basis_Id, // of a Removed value: what it rests on that it is args[0]; else 0
 }
 
 @(private)
@@ -209,6 +215,7 @@ Function :: struct {
 	origins:      [dynamic]Origin, // [0] is not used
 	places:       [dynamic]Place,  // [0] is not used, the others sorted by (addr, site, kind, reg)
 	consts:       map[Const_Key]Value_Id,
+	bases:        facts.Basis_Table, // for the uses, the places and what is Removed
 }
 
 // How many functions this thread has built and not destroyed. Only counted in test builds: the memory
@@ -244,17 +251,44 @@ result_var :: proc(f: ^Function, of: ^Value, nth: int) -> int {
 	return space_var(f, 0) + nth
 }
 
-// The value that `id` was replaced by, or `id` itself.
+// What the argument number `nth` of a value rests on. Who draws a conclusion from an argument passes this on,
+// together with that of all others it has looked at (facts.basis_union), to `replace`.
+arg_basis :: proc(f: ^Function, id: Value_Id, nth: int) -> facts.Basis_Id {
+	v := &f.values[id]
+	assert(nth >= 0 && nth < int(v.n_args)) // the next use is that of another value
+	return f.uses[v.first_use + u32(nth)].basis
+}
+
+@(private)
+all_args_basis :: proc(f: ^Function, id: Value_Id) -> (basis: facts.Basis_Id) {
+	for i in 0 ..< int(f.values[id].n_args) do basis = facts.basis_union(&f.bases, basis, arg_basis(f, id, i))
+	return
+}
+
+// The value that `id` was replaced by, or `id` itself. Who goes on with it in the place of `id` must take
+// what that rests on along, see `resolve_with_basis`, unless nothing has been replaced with a basis yet.
 resolve :: proc(f: ^Function, id: Value_Id) -> Value_Id {
-	last := id
-	for f.values[last].kind == .Removed do last = f.values[last].args[0]
-	// Shorten the way for the next time.
-	for at := id; at != last; {
-		next := f.values[at].args[0]
-		f.values[at].args[0] = last
-		at = next
-	}
+	last, _ := resolve_with_basis(f, id)
 	return last
+}
+
+// The same, and what it rests on that the one can stand for the other: the bases of all replacements on the way.
+resolve_with_basis :: proc(f: ^Function, id: Value_Id) -> (last: Value_Id, basis: facts.Basis_Id) {
+	// On the way there each value gets the one before it as `args[0]`, and on the way back the last one, to
+	// shorten the way for the next time.
+	before := NO_VALUE
+	for last = id; f.values[last].kind == .Removed; {
+		next := f.values[last].args[0]
+		f.values[last].args[0] = before
+		before, last = last, next
+	}
+	for at := before; at != NO_VALUE; {
+		before = f.values[at].args[0]
+		basis = facts.basis_union(&f.bases, basis, f.meta[at].basis)
+		f.values[at].args[0], f.meta[at].basis = last, basis
+		at = before
+	}
+	return
 }
 
 // ok == false: `u` is the terminator of `block`.

@@ -5,6 +5,7 @@ import "core:mem/virtual"
 import "core:slice"
 import "../arch"
 import "../blocks"
+import "../facts"
 import "../functions"
 import "../ir"
 
@@ -165,6 +166,7 @@ init_function :: proc(f: ^Function, a: ^arch.Architecture, entry: u64) {
 	f.origins = make([dynamic]Origin, 1, 64, alloc)
 	f.places = make([dynamic]Place, 1, 64, alloc)
 	f.consts = make(map[Const_Key]Value_Id, alloc)
+	facts.basis_init(&f.bases, alloc)
 
 	vars := make([dynamic]Var, 0, len(a.registers) + len(a.spaces), alloc)
 	f.var_of = make([]u32, len(a.registers), alloc)
@@ -895,7 +897,10 @@ finish :: proc(b: ^Builder) {
 			if v.type == .Bits do append(&f.places, Place{addr = block.addr, site = block.addr, kind = .Phi, reg = v.reg, value = phi, bits = v.bits})
 		}
 	}
-	for &p in f.places[1:] do p.value = resolve(f, p.value)
+	for &p in f.places[1:] {
+		value, basis := resolve_with_basis(f, p.value)
+		p.value, p.basis = value, facts.basis_union(&f.bases, p.basis, basis)
+	}
 	slice.sort_by(f.places[1:], place_less)
 	// From the last to the first, so that the lists are in the order of the table.
 	for i := len(f.places) - 1; i > 0; i -= 1 {

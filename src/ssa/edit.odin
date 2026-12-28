@@ -2,6 +2,7 @@ package ssa
 
 import "core:slice"
 import "core:mem/virtual"
+import "../facts"
 import "../ir"
 
 // Making values, and `replace`, the only way to change who uses what.
@@ -102,6 +103,7 @@ Replace_Error :: enum u8 {
 	Carry_Asked_For, // a Carry or Overflow asks about `old`, and `new` is another operation
 	Orders_Memory,   // `old` is a memory that an Ordered_Write gives: accesses could pass the write then
 	No_Pass,         // `old` is a phi, whose place needs a reason to be gone, and `pass` is None
+	Unknown_Basis,   // Function.bases does not have `basis`; it can be one of another table
 }
 
 // Makes everything that uses `old` use `new` instead, or the given piece of it, which must be equal.
@@ -114,10 +116,15 @@ Replace_Error :: enum u8 {
 // also those of ordered writes, and entry values stay where they are, without users. The memory that an
 // ordered write gives cannot be replaced at all (`Orders_Memory`).
 //
+// `basis`, in f.bases, is what it rests on that the two are equal. It is added to that of every use and place
+// that moves, and kept for `resolve_with_basis`. It must have the basis of every argument that was looked
+// at to find that out, see `arg_basis`. What `new` itself is computed from has its own.
+//
 // A Carry or Overflow asks about the operation and not only about the value. So if one uses `old`,
-// `new` must be the same operation on the same operands.
+// `new` must be the same operation on the same operands. That the operands are the same can rest on
+// something that equal values do not need, so the bases of the arguments of both are then added here.
 // Phis that use `old` can become trivial; that is for the caller to look at.
-replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass.None) -> Replace_Error {
+replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass.None, basis := facts.Basis_Id(0)) -> Replace_Error {
 	if !is_value(f, old) || !is_value(f, new) do return .No_Value
 	if old == new do return .Same_Value
 	o, n := f.values[old], f.values[new]
@@ -133,8 +140,12 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	}
 	whole := o.bits == n.bits
 	if n.kind != .Phi && slice.contains(args(f, new), old) do return .Cyclic
-	if carry_asked_for(f, old) && !(whole && same_operation(f, old, new)) do return .Carry_Asked_For
+	asked := carry_asked_for(f, old)
+	if asked && !(whole && same_operation(f, old, new)) do return .Carry_Asked_For
 	if o.kind == .Phi && pass == .None do return .No_Pass
+	if !facts.basis_exists(&f.bases, basis) do return .Unknown_Basis
+	basis := basis
+	if asked do for id in ([2]Value_Id{old, new}) do basis = facts.basis_union(&f.bases, basis, all_args_basis(f, id))
 
 	removed := is_pure(&f.values[old])
 	by := new // the same width as `old`
@@ -152,6 +163,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	for use := o.users; use != 0; {
 		next := f.uses[use].next
 		set_arg(f, use, by)
+		f.uses[use].basis = facts.basis_union(&f.bases, f.uses[use].basis, basis)
 		link(f, by, use)
 		use = next
 	}
@@ -161,10 +173,11 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 		p := &f.places[at]
 		next := p.next
 		if p.kind == .Phi && removed {
-			p.value, p.next, p.gone = NO_VALUE, 0, pass
+			p.value, p.next, p.gone, p.basis = NO_VALUE, 0, pass, 0
 		} else {
 			p.value = new
 			p.offset += offset
+			p.basis = facts.basis_union(&f.bases, p.basis, basis)
 			p.next = f.meta[new].places
 			f.meta[new].places = at
 		}
@@ -180,7 +193,10 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 		at = next
 	}
 	f.meta[old].origins = 0
-	if removed do remove(f, old, by)
+	if removed {
+		remove(f, old, by)
+		f.meta[old].basis = basis
+	}
 	return .None
 }
 
@@ -237,7 +253,7 @@ same_operation :: proc(f: ^Function, x, y: Value_Id) -> bool {
 
 // Removes the phis on `work` that only choose between themselves and one other value, and those
 // that become so by it. Phis without arguments yet are left alone. Uses up `work`.
-@(private)
+// A pass calls it for the phis that used what it has replaced.
 remove_trivial_phis :: proc(f: ^Function, work: ^[dynamic]Value_Id) {
 	for len(work) > 0 {
 		phi := pop(work)
@@ -259,7 +275,8 @@ remove_trivial_phis :: proc(f: ^Function, work: ^[dynamic]Value_Id) {
 		}
 		// Same variable, and nobody asks a phi for its carry. In a loop that a pass has cut off, the
 		// other value can be computed from the phi itself; there it stays.
-		err := replace(f, phi, only, pass = .Trivial_Phis)
+		// That the phi is this value needs all arguments, also those that are the phi.
+		err := replace(f, phi, only, pass = .Trivial_Phis, basis = all_args_basis(f, phi))
 		assert(err == .None || err == .Cyclic)
 	}
 }

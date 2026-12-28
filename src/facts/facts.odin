@@ -130,6 +130,9 @@ Fact :: struct {
 	source:   Source,
 	state:    Fact_State,
 	producer: Producer_Id,
+	// In Store.bases. What a derived fact rests on when it was derived, 0 for an input fact. It explains the fact
+	// and does not change it: if something in it is switched off, the read set of the producer notices.
+	basis:    Basis_Id,
 	note:     string, // where the fact comes from, e.g. "vector slot 2"
 }
 
@@ -151,7 +154,9 @@ Error :: enum u8 {
 	Retracted,           // the fact was retracted and cannot change state any more
 	User_Suppression,    // user facts are retracted or disabled, never suppressed
 	Bad_Producer,        // producer 0 where one is needed, an id new_producer never returned, or a User fact with a producer
-	Self_Dependency,     // add_derived: the producer read the key, or enumerated its kind
+	Self_Dependency,     // add_derived: the producer read the key, or enumerated its kind, or the key is in the basis
+	Unknown_Basis,       // add_derived: the store's table has no such basis
+	Stronger_Than_Basis, // add_derived: the source is stronger than what the fact rests on
 }
 
 Store :: struct {
@@ -167,6 +172,7 @@ Store :: struct {
 	kind_version:     [Kind]u64,
 	user_version:     [Kind]u64,
 	next_producer:    Producer_Id,
+	bases:            Basis_Table, // for Fact.basis
 	// Strings and slices inside facts. A zero arena grows on first use.
 	arena:            virtual.Arena,
 	allocator:        mem.Allocator,
@@ -177,6 +183,7 @@ store_init :: proc(fs: ^Store, allocator := context.allocator) {
 	fs.facts = make([dynamic]Fact, allocator)
 	fs.by_key = make(map[Key][dynamic]Fact_Id, allocator)
 	fs.suppressed = make(map[Key]bit_set[Source], allocator)
+	basis_init(&fs.bases, allocator)
 }
 
 store_destroy :: proc(fs: ^Store) {
@@ -184,6 +191,7 @@ store_destroy :: proc(fs: ^Store) {
 	delete(fs.by_key)
 	delete(fs.suppressed)
 	delete(fs.facts)
+	basis_destroy(&fs.bases)
 	virtual.arena_destroy(&fs.arena)
 }
 

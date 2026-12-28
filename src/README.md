@@ -302,6 +302,15 @@ There are three producers: `functions.update` derives `Proven` `No_Return` facts
 `Heuristic` `Function_Entry` facts for guessed entries (see "Functions"), and `tables.update`, which
 calls it, `Jump_Targets` facts (see "Jump tables"). A session and holodec.exe call `tables.update`.
 
+**What a result rests on.** A `Basis_Id` names a set of (key, source) pairs in a `Basis_Table`: the facts without which
+the code alone does not give the result. 0 is the empty set. An assumption is always a fact, so it has a source and can
+be switched off. The same set has the same id in one table; a `Store` and an `ssa.Function` have a table each, and
+`basis_of(&to, basis_entries(&from, id))` takes a set over. `add_derived` takes a basis (`Fact.basis`) and refuses a
+source stronger than `basis_source`, which is the weakest one in the set, but at most `Proven`, as a derived fact is
+never the user's; it also refuses a basis with the fact's own key. A weaker source is fine. The basis only explains:
+staleness is a matter of the read set, and bases are not saved. No analysis gives one yet, so 0 at a derived fact does
+not mean that it needs no assumption; the note says that for jump tables.
+
 **Binary metadata.** `add_symbols` turns each code-space function symbol (ELF `STT_FUNC`)
 into a named, sized `Function_Entry` (`Binary_Metadata`, note "symbol"), `add_entry_points`
 the file's entry points (note "entry point"), and `add_reset_vector` address 0 (note "reset
@@ -573,8 +582,8 @@ block_49d4:    ; shared by 0x49ae, 0x49ce
 
 ## SSA
 
-Package `ssa` builds the SSA form of one function (`ssa.build`) from its blocks and the lifted
-instructions, which it never changes. It imports `functions`, `blocks`, `ir` and `arch`.
+Package `ssa` builds the SSA form of one function (`ssa.build`) from its blocks and the lifted instructions, which it
+never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
 
 * A `ssa.Function` lives in its own arena: it is built whole and freed whole with `destroy`.
   Values and blocks are indices, which are never saved: another build can give others.
@@ -624,15 +633,21 @@ instructions, which it never changes. It imports `functions`, `blocks`, `ir` and
   would take the access out of the order. Nothing notices that.
   The caller must make sure that `new` is computed before the users of `old`, and with a piece before
   `old` itself.
+* **What a replacement rests on** (`basis`, see "Facts") is kept per use and per place (`Use.basis`, `Place.basis`), not
+  per value: that a register after a call is still `x` can need an assumption, `x` itself does not. `replace` adds the
+  given basis to every use and place that it moves; the caller has to put in that of each argument it has looked at
+  (`arg_basis`). `resolve_with_basis` also says what it rests on that a replaced value is the one it leads to. A trivial
+  phi rests on all its arguments. A place that is gone has no basis. `build` makes no assumption, so all are 0 there.
 * `validate` checks the rules of the form and returns the first thing that is wrong, with its value, block, argument or
   place: every value in exactly one block, arguments that are live and have the type, space and width their user needs
   (the rules of `ir.validate`), computed on every way to their use, one phi argument per edge and no trivial phi, edges
   the same from both ends, exits and calls with all variables, intrinsics and ordered writes with all spaces, the latter
   with the right register, `no_addr` exactly where no instruction made the value (an Extract can have it or not), no
-  `site` for a call or for what no instruction made, lists of users, origins and places. It needs only the function, so
-  a pass can be followed by it. Blocks that cannot be reached are allowed; there the arguments must be live values, but
-  need not come before their use, and a phi can be trivial: in a loop that is cut off, its only other value can be
-  computed from the phi itself. What a call leaves in the registers must be taken before the next call.
+  `site` for a call or for what no instruction made, lists of users, origins and places, and bases that the function's
+  table has. It needs only the function, so a pass can be followed by it. Blocks that cannot be reached are allowed;
+  there the arguments must be live values, but need not come before their use, and a phi can be trivial: in a loop that
+  is cut off, its only other value can be computed from the phi itself. What a call leaves in the registers must be
+  taken before the next call.
 * `validate_places` also needs the store and the `functions.Function`, and compares the form with the code. Every
   register write, also in the code that a jump runs through, once for each such jump, and every register after a call
   must have its place, with a live value or marked with the pass that removed it, and no other place of these two kinds

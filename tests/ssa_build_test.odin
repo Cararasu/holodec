@@ -157,6 +157,7 @@ build :: proc(t: ^testing.T, s: ^blocks.Store, fs: ^facts.Store, entry: u64, oth
 	f, err := ssa.build(s, &fn)
 	if !testing.expectf(t, err.kind == .None, "0x%x: %v", entry, err, loc = loc) do return nil
 	expect_sound(t, s, &fn, f, loc)
+	expect_no_basis(t, f, loc)
 	testing.expect_value(t, ssa.validate_built(f), ssa.Invalid{}, loc = loc)
 	return f
 }
@@ -1742,6 +1743,340 @@ ssa_replace_by_a_piece_keeps_the_width :: proc(t: ^testing.T) {
 	expect_still_sound(t, &c, f)
 }
 
+// --- what values rest on ------------------------------------------------------------------------
+
+// Nothing makes an assumption while a form is built.
+@(private = "file")
+expect_no_basis :: proc(t: ^testing.T, f: ^ssa.Function, loc := #caller_location) {
+	n := len(f.bases.sets)
+	for u in f.uses do if u.basis != 0 do n += 1
+	for p in f.places do if p.basis != 0 do n += 1
+	for m in f.meta do if m.basis != 0 do n += 1
+	testing.expectf(t, n == 0, "0x%x: %d bases", f.entry, n, loc = loc)
+}
+
+// The sets of made-up assumptions, one per bit.
+@(private = "file")
+assume :: proc(f: ^ssa.Function, set: u64) -> facts.Basis_Id {
+	list := make([dynamic]facts.Basis_Entry, context.temp_allocator)
+	for i in 0 ..< u64(64) {
+		if set & (1 << i) != 0 do append(&list, facts.Basis_Entry{key = facts.make_key(.Stack_Delta, facts.function(i)), source = .Heuristic})
+	}
+	return facts.basis_of(&f.bases, list[:])
+}
+
+@(private = "file")
+assumed :: proc(f: ^ssa.Function, id: facts.Basis_Id) -> (set: u64) {
+	for e in facts.basis_entries(&f.bases, id) do set |= 1 << e.key.subject.addr
+	return
+}
+
+@(private = "file")
+expect_arg :: proc(t: ^testing.T, f: ^ssa.Function, id: ssa.Value_Id, nth: int, value: ssa.Value_Id, set: u64, loc := #caller_location) {
+	testing.expect_value(t, ssa.args(f, id)[nth], value, loc = loc)
+	testing.expect_value(t, assumed(f, ssa.arg_basis(f, id, nth)), set, loc = loc)
+}
+
+@(private = "file")
+expect_place :: proc(t: ^testing.T, f: ^ssa.Function, kind: ssa.Place_Kind, addr: u64, reg: arch.Reg_Id, value: ssa.Value_Id, set: u64, loc := #caller_location) {
+	p, found := ssa.find_place(f, kind, addr, reg)
+	testing.expect(t, found && p.value == value, fmt.tprint(p^), loc = loc)
+	testing.expect_value(t, assumed(f, p.basis), set, loc = loc)
+}
+
+@(private = "file")
+expect_resolved :: proc(t: ^testing.T, f: ^ssa.Function, id, value: ssa.Value_Id, set: u64, loc := #caller_location) {
+	for _ in 0 ..< 2 { // the second time the way is shorter
+		last, basis := ssa.resolve_with_basis(f, id)
+		testing.expect_value(t, last, value, loc = loc)
+		testing.expect_value(t, assumed(f, basis), set, loc = loc)
+	}
+}
+
+@(test)
+ssa_replace_with_a_basis :: proc(t: ^testing.T) {
+	c: Case
+	case_init(&c, {
+		{ops = {op(.Not, r(SP), r(SP))}},
+		{ops = {op(.Not, r(B), r(B))}},
+		{ops = {op(.Neg, r(C), r(B))}},
+		{ops = {op(.Xor, r(AL), r(B), r(C))}},
+		{ops = {op(.Or, r(AH), r(C), r(C))}},
+		{ops = {{code = .Load, space = DATA, dst = r(QH), a = r(SP)}}},
+		{ops = {op(.Not, r(C), r(C))}},
+		{ops = {ret()}},
+	})
+	defer case_destroy(&c)
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	sp, b, neg := place(f, .Write, 0x10, SP), place(f, .Write, 0x11, B), place(f, .Write, 0x12, C)
+	xor, or, load := place(f, .Write, 0x13, AL), place(f, .Write, 0x14, AH), place(f, .Write, 0x15, QH)
+	last := place(f, .Write, 0x16, C)
+	entry_b := place(f, .Entry, 0x10, B)
+	before := text_of(f, .Complete)
+
+	testing.expect_value(t, ssa.replace(f, neg, b, basis = 1), ssa.Replace_Error.Unknown_Basis)
+	testing.expect(t, text_of(f, .Complete) == before, "a refused replace has changed something")
+
+	// Whole, and only what moves: `b` had uses and a place before.
+	testing.expect_value(t, ssa.replace(f, neg, b, basis = assume(f, 1)), ssa.Replace_Error.None)
+	expect_arg(t, f, xor, 0, b, 0)
+	expect_arg(t, f, xor, 1, b, 1)
+	expect_arg(t, f, or, 0, b, 1)
+	expect_place(t, f, .Write, 0x11, B, b, 0)
+	expect_place(t, f, .Write, 0x12, C, b, 1)
+	expect_resolved(t, f, neg, b, 1)
+	expect_resolved(t, f, b, b, 0)
+
+	// By a piece: the Extract is a piece of the new value without any assumption, that it stands for `b` needs one.
+	testing.expect_value(t, ssa.replace(f, b, sp, {8, 8}, basis = assume(f, 2)), ssa.Replace_Error.None)
+	piece := ssa.args(f, xor)[0]
+	expect_arg(t, f, piece, 0, sp, 0)
+	expect_arg(t, f, xor, 0, piece, 2)
+	expect_arg(t, f, xor, 1, piece, 3)
+	expect_place(t, f, .Write, 0x11, B, sp, 2)
+	expect_place(t, f, .Write, 0x12, C, sp, 3)
+	expect_place(t, f, .Write, 0x10, SP, sp, 0)
+
+	// Again, by something else. Without looking at `neg` in between, so there is a way of three.
+	testing.expect_value(t, ssa.replace(f, piece, entry_b, basis = assume(f, 4)), ssa.Replace_Error.None)
+	expect_arg(t, f, xor, 0, entry_b, 6)
+	expect_arg(t, f, xor, 1, entry_b, 7)
+	expect_place(t, f, .Write, 0x12, C, sp, 3) // of the wide value, which is not concerned
+	testing.expect_value(t, ssa.resolve(f, neg), entry_b)
+	expect_resolved(t, f, neg, entry_b, 7)
+	expect_resolved(t, f, b, entry_b, 6)
+	expect_resolved(t, f, piece, entry_b, 4)
+
+	// Without a basis what is there stays.
+	five := ssa.constant(f, 5, 8)
+	testing.expect_value(t, ssa.replace(f, last, five), ssa.Replace_Error.None)
+	expect_place(t, f, .Write, 0x16, C, five, 0)
+	expect_resolved(t, f, last, five, 0)
+	testing.expect_value(t, ssa.replace(f, or, xor, basis = assume(f, 16)), ssa.Replace_Error.None)
+	expect_place(t, f, .Write, 0x14, AH, xor, 16)
+
+	// The use of a terminator.
+	term := &f.blocks[0].term
+	at, _ := slice.linear_search(term.args, sp)
+	testing.expect_value(t, ssa.replace(f, sp, place(f, .Entry, 0x10, SP), basis = assume(f, 32)), ssa.Replace_Error.None)
+	testing.expect_value(t, assumed(f, f.uses[term.first_use + u32(at)].basis), 32)
+
+	// A load stays, so it is still itself, but its place and uses have moved.
+	testing.expect_value(t, ssa.replace(f, load, five, basis = assume(f, 8)), ssa.Replace_Error.None)
+	expect_place(t, f, .Write, 0x15, QH, five, 8)
+	expect_resolved(t, f, load, load, 0)
+	expect_still_sound(t, &c, f)
+}
+
+@(test)
+ssa_replace_the_same_operation_with_a_basis :: proc(t: ^testing.T) {
+	// A carry asks about 0x12 and nothing about 0x14. All are sums of the same two only because of assumptions.
+	c: Case
+	case_init(&c, {
+		{ops = {op(.Not, r(C), r(B))}},
+		{ops = {op(.Add, r(AL), r(B), r(C))}},
+		{ops = {op(.Neg, tmp(1), r(B)), op(.Add, tmp(0), tmp(1), r(B)), op(.Carry, r(Z), tmp(0), k(8)), set(QH, tmp(0))}},
+		NOP,
+		{ops = {op(.Add, r(AH), r(B), r(C))}},
+		{ops = {ret()}},
+	})
+	defer case_destroy(&c)
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	first, asked, other := place(f, .Write, 0x11, AL), place(f, .Write, 0x12, QH), place(f, .Write, 0x14, AH)
+	not, neg, flag := place(f, .Write, 0x10, C), ssa.args(f, asked)[0], place(f, .Write, 0x12, Z)
+	entry_c := place(f, .Entry, 0x10, C)
+
+	testing.expect_value(t, ssa.replace(f, asked, first), ssa.Replace_Error.Carry_Asked_For)
+	testing.expect_value(t, ssa.replace(f, neg, entry_c, basis = assume(f, 1)), ssa.Replace_Error.None)
+	testing.expect_value(t, ssa.replace(f, not, entry_c, basis = assume(f, 2)), ssa.Replace_Error.None)
+	// Now the operands are the same, the other way round.
+	testing.expect_value(t, ssa.replace(f, asked, first, basis = assume(f, 4)), ssa.Replace_Error.None)
+	expect_arg(t, f, flag, 0, first, 7)
+	expect_place(t, f, .Write, 0x12, QH, first, 7)
+	expect_resolved(t, f, asked, first, 7)
+	// Nobody asks for the carry, so what the caller says is all.
+	testing.expect_value(t, ssa.replace(f, other, first, basis = assume(f, 8)), ssa.Replace_Error.None)
+	expect_place(t, f, .Write, 0x14, AH, first, 8)
+	expect_still_sound(t, &c, f)
+}
+
+@(private = "file")
+remove_trivial :: proc(f: ^ssa.Function, phis: ..ssa.Value_Id) {
+	work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+	append(&work, ..phis)
+	ssa.remove_trivial_phis(f, &work)
+}
+
+@(test)
+ssa_trivial_phis_with_a_basis :: proc(t: ^testing.T) {
+	// c is not b, not b again, and b negated on the ways to the two phis.
+	c: Case
+	case_init(&c, {
+		{ops = {op(.Not, r(C), r(B)), branch(0x12)}},
+		{ops = {op(.Not, r(C), r(B))}},
+		{ops = {op(.Xor, r(AL), r(C), r(B)), branch(0x14)}},
+		{ops = {op(.Neg, r(C), r(B))}},
+		{ops = {op(.Xor, r(AH), r(C), r(B))}},
+		{ops = {ret()}},
+	})
+	defer case_destroy(&c)
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	not, again, neg := place(f, .Write, 0x10, C), place(f, .Write, 0x11, C), place(f, .Write, 0x13, C)
+	phi, second := place(f, .Phi, 0x12, C), place(f, .Phi, 0x14, C)
+	xor, last := place(f, .Write, 0x12, AL), place(f, .Write, 0x14, AH)
+
+	// Two arguments are left, so nothing happens.
+	remove_trivial(f, phi)
+	testing.expect_value(t, f.values[phi].kind, ssa.Kind.Phi)
+
+	entry_b := place(f, .Entry, 0x10, B)
+	testing.expect_value(t, ssa.replace(f, again, not, basis = assume(f, 1)), ssa.Replace_Error.None)
+	testing.expect_value(t, ssa.replace(f, not, entry_b, basis = assume(f, 2)), ssa.Replace_Error.None)
+	testing.expect_value(t, ssa.replace(f, neg, entry_b, basis = assume(f, 4)), ssa.Replace_Error.None)
+	remove_trivial(f, phi) // and with it the second one
+	expect_arg(t, f, xor, 0, entry_b, 3)
+	expect_arg(t, f, xor, 1, entry_b, 0)
+	expect_arg(t, f, last, 0, entry_b, 7)
+	expect_resolved(t, f, phi, entry_b, 3)
+	expect_resolved(t, f, second, entry_b, 7)
+	for addr in ([]u64{0x12, 0x14}) {
+		p, found := ssa.find_place(f, .Phi, addr, C)
+		testing.expect(t, found && p.gone == .Trivial_Phis && p.basis == 0, fmt.tprint(p^))
+	}
+	expect_still_sound(t, &c, f)
+}
+
+// An argument that is the phi itself counts, too: without its basis the loop would change the value.
+@(test)
+ssa_trivial_phi_of_a_loop_with_a_basis :: proc(t: ^testing.T) {
+	c: Case
+	case_init(&c, {
+		NOP,
+		{ops = {op(.Not, r(C), r(B))}},
+		{ops = {op(.Neg, r(B), r(B))}},
+		{ops = {branch(0x11)}},
+		{ops = {ret()}},
+	})
+	defer case_destroy(&c)
+	f := build(t, &c.s, &c.fs, START)
+	defer ssa.destroy(f)
+	if f == nil do return
+	phi, not, neg, entry_b := place(f, .Phi, 0x11, B), place(f, .Write, 0x11, C), place(f, .Write, 0x12, B), place(f, .Entry, 0x10, B)
+	testing.expect_value(t, ssa.replace(f, neg, phi, basis = assume(f, 1)), ssa.Replace_Error.None)
+	expect_place(t, f, .Write, 0x12, B, phi, 1)
+	remove_trivial(f, phi)
+	expect_arg(t, f, not, 0, entry_b, 1)
+	expect_place(t, f, .Write, 0x12, B, entry_b, 1)
+	expect_resolved(t, f, neg, entry_b, 1)
+	expect_resolved(t, f, phi, entry_b, 1)
+	expect_still_sound(t, &c, f)
+}
+
+// Many replacements of a real program with random bases, against plain lists of what each use, place and
+// replaced value rests on.
+@(test)
+ssa_random_replaces_with_a_basis :: proc(t: ^testing.T) {
+	x: Fixture
+	if !testing.expect(t, fixture_init_hex(&x, MEDIA_UNIT_FW)) do return
+	defer fixture_destroy(&x)
+	fs: facts.Store
+	facts.store_init(&fs)
+	defer facts.store_destroy(&fs)
+	testing.expect_value(t, session.add_seeds(&fs, &x.bin, &x.cfg), facts.Error.None)
+	a: functions.Analysis
+	functions.analysis_init(&a, &fs)
+	defer functions.analysis_destroy(&a)
+	testing.expect(t, functions.update(&a, &x.store, &fs).kind == .None)
+
+	Step :: struct {
+		by:  ssa.Value_Id,
+		set: u64,
+	}
+	state := rand.create(20261228)
+	context.random_generator = rand.default_random_generator(&state)
+	replaced, long_ways := 0, 0
+	for &fn in a.fns.list {
+		free_all(context.temp_allocator)
+		f, err := ssa.build(&x.store, &fn)
+		defer ssa.destroy(f)
+		if !testing.expect_value(t, err.kind, ssa.Build_Error_Kind.None) do return
+		if len(f.values) > 1500 do continue // enough others
+		uses := make([dynamic]u64, len(f.uses), context.temp_allocator)
+		places := make([]u64, len(f.places), context.temp_allocator)
+		steps := make(map[ssa.Value_Id]Step, context.temp_allocator)
+		for v, i in f.values do if v.kind == .Removed do steps[ssa.Value_Id(i)] = {by = v.args[0]} // by `build`
+
+		way :: proc(steps: map[ssa.Value_Id]Step, id: ssa.Value_Id) -> (last: ssa.Value_Id, set: u64, n: int) {
+			last = id
+			for {
+				step := steps[last] or_break
+				last, set, n = step.by, set | step.set, n + 1
+			}
+			return
+		}
+
+		for _ in 0 ..< 300 {
+			old := ssa.Value_Id(rand.int_max(len(f.values)))
+			v := f.values[old]
+			if v.kind == .Removed {
+				last, set, n := way(steps, old)
+				got, basis := ssa.resolve_with_basis(f, old)
+				if !testing.expect(t, got == last && assumed(f, basis) == set) do return
+				if n > 1 do long_ways += 1
+				continue
+			}
+			if v.block == ssa.NO_BLOCK do continue
+			// Before it in its block, or at the entry.
+			list := f.blocks[rand.int_max(2) == 0 ? v.block : FIRST].values[:]
+			if v.kind == .Phi do list = f.blocks[FIRST].values[:len(f.vars)]
+			at, found := slice.linear_search(list, old)
+			if found do list = list[:at]
+			else if v.block == FIRST do continue
+			if len(list) == 0 do continue
+			new := rand.choice(list)
+			piece: ssa.Piece
+			if wide := f.values[new].bits; v.type == .Bits && wide > v.bits do piece = {u8(rand.int_max(int(wide - v.bits) + 1)), v.bits}
+
+			set := rand.int_max(3) == 0 ? 0 : u64(1) << uint(rand.int_max(12))
+			use_list := make([dynamic]u32, context.temp_allocator)
+			place_list := make([dynamic]u32, context.temp_allocator)
+			for use := v.users; use != 0; use = f.uses[use].next do append(&use_list, use)
+			for p := f.meta[old].places; p != 0; p = f.places[p].next do append(&place_list, p)
+
+			if ssa.replace(f, old, new, piece, .Trivial_Phis, assume(f, set)) != .None do continue
+			replaced += 1
+			for use in use_list do uses[use] |= set
+			for p in place_list do places[p] = f.places[p].gone != .None ? 0 : places[p] | set
+			for len(uses) < len(f.uses) do append(&uses, 0)
+			if f.values[old].kind == .Removed do steps[old] = {f.values[old].args[0], set}
+		}
+
+		wrong := 0
+		for u, i in f.uses do if assumed(f, u.basis) != uses[i] do wrong += 1
+		for p, i in f.places do if assumed(f, p.basis) != places[i] do wrong += 1
+		for id in 1 ..< len(f.values) {
+			last, set, _ := way(steps, ssa.Value_Id(id))
+			got, basis := ssa.resolve_with_basis(f, ssa.Value_Id(id))
+			if got != last || assumed(f, basis) != set do wrong += 1
+		}
+		testing.expectf(t, wrong == 0, "0x%x: %d wrong bases", fn.entry, wrong)
+
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		for b in f.blocks do append(&work, ..b.phis[:])
+		ssa.remove_trivial_phis(f, &work)
+		invalid := ssa.validate(f)
+		testing.expectf(t, invalid.kind == .None, "0x%x: %v", fn.entry, invalid)
+	}
+	testing.expectf(t, replaced > 1000 && long_ways > 50, "%d replaced, %d ways of several steps", replaced, long_ways)
+	free_all(context.temp_allocator)
+}
+
 @(test)
 ssa_build_errors :: proc(t: ^testing.T) {
 	c: Case
@@ -2036,6 +2371,7 @@ build_all :: proc(t: ^testing.T, x: ^Fixture, name: string, sb: ^strings.Builder
 		defer ssa.destroy(f)
 		if !testing.expectf(t, build_err.kind == .None, "%s, 0x%x: %v", name, fn.entry, build_err, loc = loc) do continue
 		expect_sound(t, &x.store, &fn, f, loc)
+		expect_no_basis(t, f, loc)
 		if sb != nil do ssa.write_function(sb, f, .Complete)
 		count += 1
 	}
@@ -3658,6 +3994,20 @@ ssa_validate_users :: proc(t: ^testing.T) {
 			f.values[id].first_use = f.values[other].first_use
 			return wrong(f, .Bad_Users, id)
 		},
+		// Bases that are not in the table, which has none: of an argument, and of one of a terminator.
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find_op(f, .Xor)
+			f.uses[f.values[id].first_use + 1].basis = 1
+			return wrong(f, .Bad_Basis, id, 1)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.uses[f.blocks[RETURN].term.first_use + 2].basis = max(facts.Basis_Id)
+			return {kind = .Bad_Basis, block = RETURN, arg = 2}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // with it all is well
+			f.uses[f.values[find_op(f, .Xor)].first_use + 1].basis = assume(f, 1)
+			return {}
+		},
 	})
 }
 
@@ -3678,6 +4028,24 @@ ssa_validate_origins :: proc(t: ^testing.T) {
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			pop(&f.meta)
 			return {kind = .Bad_Meta, block = ssa.NO_BLOCK}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // only what is replaced has a basis of its own
+			id := find_op(f, .Not)
+			f.meta[id].basis = assume(f, 1)
+			return wrong(f, .Bad_Basis, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.meta[0].basis = assume(f, 1)
+			return {kind = .Bad_Basis, block = ssa.NO_BLOCK}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			id := find(f, .Removed)
+			f.meta[id].basis = 1
+			return wrong(f, .Bad_Basis, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.meta[find(f, .Removed)].basis = assume(f, 1)
+			return {}
 		},
 		proc(f: ^ssa.Function) -> ssa.Invalid {
 			gone, id := find(f, .Removed), find_op(f, .Not)
@@ -3767,6 +4135,21 @@ ssa_validate_table :: proc(t: ^testing.T) {
 			p := &f.places[find_place_index(f, .Write, AH)]
 			p.offset = 1
 			return wrong_place(f, .Bad_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.basis = 1
+			return wrong_place(f, .Bad_Basis, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // it is no value, so nothing that could rest on something
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value, p.gone, p.basis = ssa.NO_VALUE, .Trivial_Phis, assume(f, 1)
+			relink_places(f)
+			return wrong_place(f, .Bad_Basis, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid {
+			f.places[find_place_index(f, .Write, AH)].basis = assume(f, 1)
+			return {}
 		},
 
 		// The lists.
