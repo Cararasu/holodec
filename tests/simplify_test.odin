@@ -24,7 +24,7 @@ simplify_media_unit_fw :: proc(t: ^testing.T) {
 	shrunk: Shrunk
 	testing.expect_value(t, simplify_program(t, &f, "media_unit_fw.hex", 5, 40, 300, &walk, &shrunk), 199)
 	expect_walk(t, "media_unit_fw.hex", walk)
-	expect_shrunk(t, "media_unit_fw.hex", shrunk, 77)
+	expect_shrunk(t, "media_unit_fw.hex", shrunk, 76)
 	free_all(context.temp_allocator)
 }
 
@@ -48,7 +48,7 @@ simplify_corpus :: proc(t: ^testing.T, dev: Corpus_Device) {
 	for_each_corpus_build(t, dev, proc(t: ^testing.T, x: ^Fixture, name: string) -> int { return simplify_program(t, x, name, 1, 50, 30, &corpus_walk, &corpus_shrunk) })
 	if corpus_walk.reachable == 0 do return // there is no corpus
 	expect_walk(t, corpus_device_names[dev], corpus_walk)
-	expect_shrunk(t, corpus_device_names[dev], corpus_shrunk, 93)
+	expect_shrunk(t, corpus_device_names[dev], corpus_shrunk, 92)
 }
 
 // How much smaller the simplified forms are.
@@ -61,7 +61,7 @@ Shrunk :: struct {
 @(private = "file")
 expect_shrunk :: proc(t: ^testing.T, name: string, x: Shrunk, at_most: int, loc := #caller_location) {
 	percent := 100 * f64(x.values[.Simplified]) / f64(x.values[.Plain])
-	log.infof("%s: %d phis and values in the simplified forms, %d in the plain ones (%.1f%%); %d were not used; rules applied %v", name, x.values[.Simplified], x.values[.Plain], percent, x.stats.unused, x.stats.applied)
+	log.infof("%s: %d phis and values in the simplified forms, %d in the plain ones (%.1f%%); %d were not used; rules applied %v, parts not joined %v", name, x.values[.Simplified], x.values[.Plain], percent, x.stats.unused, x.stats.applied, x.stats.not_joined)
 	testing.expectf(t, percent <= f64(at_most), "%s: the simplified forms have %.1f%% of the values", name, percent, loc = loc)
 }
 
@@ -119,6 +119,7 @@ simplify_program :: proc(t: ^testing.T, x: ^Fixture, name: string, states, min_r
 	for n, version in values do shrunk.values[version] += n
 	shrunk.stats.unused += forms[.Simplified].stats.unused
 	for n, rule in forms[.Simplified].stats.applied do shrunk.stats.applied[rule] += n
+	for n, why in forms[.Simplified].stats.not_joined do shrunk.stats.not_joined[why] += n
 
 	memory: Avr_Memory
 	defer x.m.backing_user = nil

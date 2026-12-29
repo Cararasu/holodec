@@ -35,10 +35,11 @@ import "../ssa"
 // place of a phi that is replaced must say why it is gone, and there is no reason for that yet but `Trivial_Phis`.
 //
 // A rule must make something smaller in an order that no other rule of its group makes larger, or the two would
-// undo each other for ever. See GROUP_A for that order.
+// undo each other for ever. See STAGES for that order.
 Rule_Proc :: #type proc(e: ^Engine, id: ssa.Value_Id)
 
-// So many values, constants too, can a rule make for one value it looks at. There is always room for them.
+// So many values, constants too, can a rule make for one value it looks at. There is always room for them. It asks for more with
+// `make_room`.
 MOST_MADE :: 16
 
 // What a rule says: everything that uses `old` can use `new`, or that piece of it. See `ssa.replace` for what must
@@ -74,6 +75,7 @@ Engine :: struct {
 	at:        ssa.Value_Id, // what it looks at
 	answers:   [dynamic]Answer,
 	basis:     facts.Basis_Id, // what the arguments it has looked at rest on, all together
+	room:      int,            // how many values it can make
 	no_memory: bool,           // for an answer
 
 	// The values to look at, from queue[next] on, in the order they came. Each is there only once.
@@ -164,10 +166,19 @@ arg :: proc(e: ^Engine, id: ssa.Value_Id, nth: int) -> ssa.Value_Id {
 	return ssa.args(e.f, id)[nth]
 }
 
-// For a rule: a new operation directly before the value it looks at, see `ssa.insert`. That this is refused is a mistake in the
-// rule. Lack of memory is no reason for it: `run_group` has made room before.
-insert :: proc(e: ^Engine, code: ir.Op_Code, bits: u8, arguments: []ssa.Value_Id, imm: u64 = 0, loc := #caller_location) -> ssa.Value_Id {
-	id, err := ssa.insert(e.f, e.at, code, bits, arguments, imm)
+// For a rule that makes more than MOST_MADE values: room for `n` of them, all together. If there is no memory for it, the rule must
+// make nothing and give no answer.
+make_room :: proc(e: ^Engine, n: int) -> bool {
+	if n <= e.room do return true
+	if ssa.edit_reserve(e.f, n) != .None do e.no_memory = true
+	else do e.room = n
+	return !e.no_memory
+}
+
+// For a rule: a new operation directly before the value it looks at, or before another one, see `ssa.insert`. That this is refused is a
+// mistake in the rule. Lack of memory is no reason for it: `run_group` has made room before.
+insert :: proc(e: ^Engine, code: ir.Op_Code, bits: u8, arguments: []ssa.Value_Id, imm: u64 = 0, before := ssa.NO_VALUE, loc := #caller_location) -> ssa.Value_Id {
+	id, err := ssa.insert(e.f, before == ssa.NO_VALUE ? e.at : before, code, bits, arguments, imm)
 	assert(err == .None, "a rule makes an operation that cannot be", loc)
 	return id
 }
@@ -224,9 +235,10 @@ run_group :: proc(e: ^Engine, rules: ^[$Rule]Rule_Proc, group: bit_set[Rule], ap
 				e.at = id
 				e.work += 1
 				ssa.edit_reserve(f, MOST_MADE) or_return
+				e.room = MOST_MADE
 				made := len(f.values)
 				rules[rule](e, id)
-				assert(len(f.values) - made <= MOST_MADE)
+				assert(len(f.values) - made <= e.room)
 				if e.no_memory do return .Out_Of_Memory
 				if !(apply(e, made) or_return) do continue
 				applied[rule] += 1

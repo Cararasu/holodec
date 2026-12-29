@@ -32,8 +32,8 @@ L3  ssa      one function in SSA form: values, places in the program, printer,
              (chosen_end.odin), what has been calculated already (done.odin), and
              the loop that makes facts of that for layer 2 (update.odin)
     simplify makes a form shorter that does the same in every run: what applies
-             rules (engine.odin), and the rules (rules.odin, equal.odin). Only
-             the tests use it so far
+             rules (engine.odin), and the rules (rules.odin, equal.odin, chain.odin).
+             Only the tests use it so far
 L3+          signatures, AST: not written yet
 ```
 
@@ -729,9 +729,27 @@ imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
   | `Piece` | a piece of a piece, a `concat`, a `zext` or a constant is a piece of what that is made from, unless it goes over the border between two parts |
   | `Join_Pieces` | `concat(v[o:a], v[o+a:b])` is `v[o:a+b]`, also as the last two parts of a longer `concat`; `concat(x, 0)` is `zext x` |
   | `Equal` | an operation on the same operands as one that is always computed before it is that one, with the operands swapped if it is commutative; not a load and not an `Undefined` |
+  | `Zero_Chain` | `v[o:a] == 0 & v[o+a:b] == 0` is `v[o:a+b] == 0`, with the parts in any order, also if one of them is an operand of another `&` before it. That is Z over `cp` and `cpc` |
+  | `Carry_Of_Constants` | a carry or overflow of a sum of constants is 0 or 1 |
+  | `Chain` | `x0 + y0` and `x1 + y1 + its carry` are pieces of `concat(x0, x1) + concat(y0, y1)`, the same for `-` |
+  | `Carry_Of_Zeros` | a carry or overflow of `x + K` or `x - K` is 0, if K has only zeros up to there |
 
-  They come to an end: why is at `GROUP_A` in `rules.odin`, and a new rule must fit there. What a carry or overflow asks
-  about is replaced only by the same operation, so `Order` and `Equal` can do that, and all others leave it as it is.
+  They come to an end: why is at `STAGES` in `rules.odin`, and a new rule must fit there. What a carry or overflow asks
+  about is replaced only by the same operation, so `Order` and `Equal` can do that, and `Neutral` if the carry in is 0,
+  and all others leave it as it is. Only `Chain` gives another answer to those questions first.
+* The rules come in three stages, each with all rules of the one before it: first without `Chain` and `Carry_Of_Zeros`,
+  then with `Chain`, and last with all. So the parts are simple when they are joined, and the low byte of `x + 0x100`,
+  which adds 0 and carries nothing, still belongs to the sum.
+* `Chain` joins two parts at a time, from the lowest one on, so three and more are a longer sum and take no longer. The
+  parts can have any widths, up to 64 bits together; what is above that is a new sum with `carry(T, 64)` as its carry
+  in. The sum T is put before the low part.
+  * What asks for a carry then asks T, with a low part of L bits: `carry(low, k)` is `carry(T, k)`, `carry(high, k)` is
+    `carry(T, L+k)`, the overflow of the high part is that of T, and that of the low one is `carry(T, L) ^ carry(T,
+    L-1)`. Such a flag stays where it was, with the address of its instruction. The registers of the parts are pieces of
+    T.
+  * Parts stay apart if they are in different blocks or an operand of the high part is computed only after the low one:
+    nothing is moved up. Also if the low part is already joined with another high part. `Stats.not_joined` counts all of
+    these.
 * A rule is a proc that looks at one value and says what can take its place (`instead`). It may insert values, but only
   the engine calls `replace`, removes the phis that become trivial, and counts. The arguments that a rule looks at it
   gets from `arg`, so that what they rest on is in the basis of its answer. For now it cannot replace a phi.
@@ -1737,9 +1755,13 @@ Package `session` decides which file that is.
     right.
   * `simplify_random_functions_*` (there, too): 4000 random functions with all operations and all rules; a failure
     prints the seed. 1000 more have registers that are parts of others, so that a value has the origins and places of
-    several.
-  * The log says for `media_unit_fw.hex` and each device of the corpus how much smaller the forms are and how often each
-    rule applied. There is a bound for the size.
+    several. `simplify_random_chains_*`: 3000 of sums in parts, with any widths, questions about any carry, late
+    operands, shared parts and branches in between.
+  * `simplify_rules_chain_*` (there, too): what whole numbers in bytes become with all rules, where the registers and
+    flags are then, and that the time grows with the length of the code, for many chains, a chain without an end, and
+    chains that can be joined only from the last one back to the first.
+  * The log says for `media_unit_fw.hex` and each device of the corpus how much smaller the forms are, how often each
+    rule applied, and how many parts of sums were not joined and why. There is a bound for the size.
   * `simplify_engine_*` (`tests/simplify_engine_test.odin`): the engine with made-up rules, also some that undo each
     other or are always refused, with the form validated after each application, on small functions and on random code.
     The time is checked by counted work.

@@ -6,48 +6,71 @@ import "../ssa"
 // The rules, one proc each. x and y are any values, K constants, n is the width of the result, and v[o:b] are b bits of v
 // from bit o on. What a rule needs is in its line; if something else is there, it does not apply.
 Rule :: enum {
-	Fold,         // an operation on constants -> its result
-	Neutral,      // an operand that changes nothing, or that alone gives the result: x + 0 -> x, x & 0 -> 0, x - x -> 0
-	Order,        // the constant of a commutative operation is the second operand
-	Sums,         // (x + K1) - K2 -> x + K
-	Small_Addend, // x + K -> x - -K if that is the smaller number, and the other way round
-	Piece,        // a piece of a piece, of a concat, a zext or a constant -> a piece of what that is made from
-	Join_Pieces,  // concat(v[o:a], v[o+a:b]) -> v[o:a+b], concat(x, 0) -> zext x
-	Equal,        // an operation that was done before -> the value it has given then
+	Fold,               // an operation on constants -> its result
+	Neutral,            // an operand that changes nothing, or that alone gives the result: x + 0 -> x, x & 0 -> 0, x - x -> 0
+	Order,              // the constant of a commutative operation is the second operand
+	Sums,               // (x + K1) - K2 -> x + K
+	Small_Addend,       // x + K -> x - -K if that is the smaller number, and the other way round
+	Piece,              // a piece of a piece, of a concat, a zext or a constant -> a piece of what that is made from
+	Join_Pieces,        // concat(v[o:a], v[o+a:b]) -> v[o:a+b], concat(x, 0) -> zext x
+	Equal,              // an operation that was done before -> the value it has given then
+	Zero_Chain,         // v[o:a] == 0 & v[o+a:b] == 0 -> v[o:a+b] == 0
+	Carry_Of_Constants, // a carry or overflow of an operation on constants -> 0 or 1
+	Chain,              // x0 + y0 and x1 + y1 + its carry -> pieces of concat(x0, x1) + concat(y0, y1), same for -
+	Carry_Of_Zeros,     // a carry or overflow of x + K or x - K, out of bits that are all 0 in K -> 0
 }
 
 @(private, rodata)
 rule_procs := [Rule]Rule_Proc {
-	.Fold         = fold,
-	.Neutral      = neutral,
-	.Order        = order,
-	.Sums         = sums,
-	.Small_Addend = small_addend,
-	.Piece        = piece,
-	.Join_Pieces  = join_pieces,
-	.Equal        = equal,
+	.Fold               = fold,
+	.Neutral            = neutral,
+	.Order              = order,
+	.Sums               = sums,
+	.Small_Addend       = small_addend,
+	.Piece              = piece,
+	.Join_Pieces        = join_pieces,
+	.Equal              = equal,
+	.Zero_Chain         = zero_chain,
+	.Carry_Of_Constants = carry_of_constants,
+	.Chain              = chain,
+	.Carry_Of_Zeros     = carry_of_zeros,
 }
 
-// Constants, neutral operands, pieces, sums and equal operations.
+// The rules are applied in these stages, each until none of its rules finds anything. A stage has all rules of the one before it, so at the end
+// of the last one nothing is left for any rule.
+//
+// - First constants, neutral operands, pieces, sums and equal operations.
+// - Then chains, too, once their parts are as simple as they get. The other rules go on beside them and are not a stage of their own that takes
+//   turns with this one: if each chain can be joined only once the one before it is and is simplified, every turn would be another look at the whole
+//   function for one step.
+// - Carry_Of_Zeros is last. In x + 0x100, byte by byte, the lowest part is x0 + 0, and its carry is 0. If it was replaced before
+//   the parts are joined, what is left would be x0 and a sum of the other bytes. A part of constants alone, as Carry_Of_Constants has it, is
+//   better left out of the sum: then its result is known.
 //
 // They come to an end, as each application makes one of these smaller, and none before it larger:
-// 1. the number of phis, in all blocks,
-// 2. what is written if every value is written out in full wherever a phi, an effect, a result or a terminator uses it, or a
-//    division that can be one by 0, which stays without users, too. It is written down to phis, effects, results, entry values
-//    and constants, so a value counts once for each way to it,
+// 1. the number of phis and of additions and subtractions with a carry in, in all blocks,
+// 2. what is written if every value is written out in full wherever a phi, an effect, a result, a terminator or anything in a
+//    block that cannot be reached uses it, or a division that can be one by 0, which stays without users, too. It is written
+//    down to phis, effects, results, entry values and constants, so a value counts once for each way to it,
 // 3. the number of operations,
 // 4. the number of operations with a constant at the wrong place (Order), plus that of additions of a constant that is too large
 //    (Small_Addend), whichever operand that is. An operation can count for both, so each of the two rules makes the sum smaller.
 //
-// 2 to 4 are only about the blocks that can be reached. Elsewhere a value can be made from itself, and there would be no end to writing
-// it, but no rule is called there (see `Rule_Proc`). Where a phi takes a value from there, that is written as only one thing.
+// Only values of the blocks that can be reached are written out in 2 and counted in 3 and 4. Elsewhere a value can be made from
+// itself, and there would be no end to writing it, but no rule is applied there (see `Rule_Proc`). Where a phi takes a value from
+// there, that is written as only one thing.
 //
-// Phis go only by being trivial. What takes their place can be long to write, so they come first. Order and
+// Phis go only by being trivial, and an addition with a carry in only becomes one without or goes. What takes their place can be long to
+// write, so they come first. Chain is the only rule that needs this: a high part and its carry in are gone then. Order and
 // Small_Addend are the only rules that leave 2 and 3 as they are, and both put one operation into the place of another. Equal
-// leaves 2 as it is, and with swapped operands can make 4 larger, but 3 gets smaller. All others write less. A rule for this group
+// leaves 2 as it is, and with swapped operands can make 4 larger, but 3 gets smaller. All others write less. A new rule
 // must do so, too. That is why some things are not done here that would do no harm by themselves, see `piece`.
-@(private)
-GROUP_A :: bit_set[Rule]{.Fold, .Neutral, .Order, .Sums, .Small_Addend, .Piece, .Join_Pieces, .Equal}
+@(private, rodata)
+STAGES := [3]bit_set[Rule]{
+	~{.Chain, .Carry_Of_Zeros},
+	~{.Carry_Of_Zeros},
+	~{},
+}
 
 // What a Carry or Overflow asks about can only be replaced by the same operation, which `ssa.replace` makes sure of. So a rule
 // need not think of that to be right. Those that make a value for their answer ask first (`asked_for`), as it

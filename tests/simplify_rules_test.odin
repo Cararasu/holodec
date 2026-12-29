@@ -6,6 +6,7 @@ import "core:math/rand"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "../src/arch"
 import "../src/facts"
 import "../src/ir"
@@ -85,6 +86,55 @@ add :: proc(g: ^Graph, a, b: V, c := V{}) -> V { return do_(g, .Add, a, b, c) }
 sub :: proc(g: ^Graph, a, b: V, c := V{}) -> V { return do_(g, .Sub, a, b, c) }
 @(private = "file")
 piece :: proc(g: ^Graph, a: V, offset: u64, bits: u8) -> V { return do_(g, .Extract, a, bits = bits, imm = offset) }
+
+@(private = "file")
+p_ :: proc(g: ^Graph) -> V { return register(g, "p", g.n) }
+@(private = "file")
+q_ :: proc(g: ^Graph) -> V { return register(g, "q", g.n) }
+
+@(private = "file")
+is_zero :: proc(g: ^Graph, v: V) -> V { return do_(g, .Eq, v, num(0, v.bits)) }
+
+@(private = "file")
+carry_of :: proc(g: ^Graph, sum: V) -> V { return do_(g, .Carry, sum, imm = u64(sum.bits)) }
+
+// Whether `ask_all` asks for that carry of n bits: all of them, but for many bits only those around the ends and the middle.
+@(private = "file")
+is_asked :: proc(n: u8, i: u64) -> bool { return n <= 8 || i <= 2 || i + 1 >= u64(n) || i == u64(n) / 2 }
+
+// The carries out of all bits of a sum and its overflow, which one of a single bit does not have.
+@(private = "file")
+ask_all :: proc(g: ^Graph, sum: V) {
+	for i in 1 ..= u64(sum.bits) do if is_asked(sum.bits, i) do out(g, do_(g, .Carry, sum, imm = i))
+	if sum.bits > 1 do out(g, do_(g, .Overflow, sum))
+}
+
+@(private = "file")
+all_asked :: proc(g: ^Graph) -> (n: int) {
+	n = g.n > 1 ? 1 : 0
+	for i in 1 ..= u64(g.n) do if is_asked(g.n, i) do n += 1
+	return
+}
+
+// Parts of a longer g.op with registers of their own as operands, each with the carry of the one before it. The first two are of x, y, p and q if
+// they have the width of the case.
+@(private = "file")
+some_parts :: proc(g: ^Graph, widths: []u8, carry_in := V{}) -> []V {
+	names := [?][2]string{{"x", "y"}, {"p", "q"}, {"r", "s"}, {"t", "u"}, {"v", "w"}, {"a", "b"}, {"d", "e"}, {"f", "g"}}
+	list := make([]V, len(widths), context.temp_allocator)
+	carry := carry_in
+	for bits, i in widths {
+		list[i] = do_(g, g.op, register(g, names[i][0], bits), register(g, names[i][1], bits), carry)
+		if i + 1 < len(widths) do carry = carry_of(g, list[i])
+	}
+	return list
+}
+
+@(private = "file")
+two_parts :: proc(g: ^Graph, carry_in := V{}) -> []V { return some_parts(g, {g.n, g.n}, carry_in) }
+
+@(private = "file")
+out_parts :: proc(g: ^Graph, parts: []V) { for v in parts do out(g, v) }
 
 // Something that must keep its value: a new register gets it.
 @(private = "file")
@@ -489,6 +539,214 @@ cases := [simplify.Rule][]Case{
 		{name = "not two Undefined", fires = never, make = proc(g: ^Graph) { for _ in 0 ..< 2 do out(g, do_(g, .Undefined, bits = g.n)) }},
 		{name = "not two loads", least = 8, most = 8, fires = never, make = proc(g: ^Graph) { for _ in 0 ..< 2 do out(g, do_(g, .Load, register(g, "sp", 16), bits = g.n)) }},
 	},
+	.Zero_Chain = {
+		{name = "two neighbours", choose = neighbours, make = proc(g: ^Graph) { out(g, do_(g, .And, is_zero(g, piece(g, x_(g), g.k[0], u8(g.k[1]))), is_zero(g, piece(g, x_(g), g.k[0] + g.k[1], u8(g.k[2]))))) }},
+		{name = "the high one first", choose = neighbours, make = proc(g: ^Graph) { out(g, do_(g, .And, is_zero(g, piece(g, x_(g), g.k[0] + g.k[1], u8(g.k[2]))), is_zero(g, piece(g, x_(g), g.k[0], u8(g.k[1]))))) }},
+		{name = "all of x", least = 8, want = "eq(x, 0x0)", make = proc(g: ^Graph) { out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 0, 3)), is_zero(g, piece(g, x_(g), 3, g.n - 3)))) }},
+		{name = "a part of x", least = 8, want = "eq(x[1:5], 0x0)", make = proc(g: ^Graph) { out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 1, 3)), is_zero(g, piece(g, x_(g), 4, 2)))) }},
+		{name = "bit after bit", least = 2, fires = proc(g: ^Graph) -> int { return int(g.n) - 1 }, make = proc(g: ^Graph) {
+			v := is_zero(g, piece(g, x_(g), 0, 1))
+			for i in 1 ..< u64(g.n) do v = do_(g, .And, is_zero(g, piece(g, x_(g), i, 1)), v)
+			out(g, v)
+		}},
+		{name = "behind something else, in any order", least = 8, fires = proc(g: ^Graph) -> int { return 8 }, make = proc(g: ^Graph) {
+			for i in 0 ..< 8 {
+				low, high := is_zero(g, piece(g, x_(g), 1, 3)), is_zero(g, piece(g, x_(g), 4, 2))
+				if i & 1 != 0 do low, high = high, low
+				inner := i & 2 != 0 ? do_(g, .And, low, c_(g)) : do_(g, .And, c_(g), low)
+				out(g, i & 4 != 0 ? do_(g, .And, inner, high) : do_(g, .And, high, inner))
+			}
+		}},
+		{name = "behind something else", least = 8, want = "and(c, eq(x[1:5], 0x0))", make = proc(g: ^Graph) { out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 4, 2)), do_(g, .And, is_zero(g, piece(g, x_(g), 1, 3)), c_(g)))) }},
+		{name = "each result is used", least = 8, want = "eq(x[1:3], 0x0), eq(x[4:2], 0x0), eq(x[1:5], 0x0)", make = proc(g: ^Graph) {
+			low, high := is_zero(g, piece(g, x_(g), 1, 3)), is_zero(g, piece(g, x_(g), 4, 2))
+			out(g, low)
+			out(g, high)
+			out(g, do_(g, .And, low, high))
+		}},
+		{name = "not with other bits in between, or some twice", least = 8, fires = never, make = proc(g: ^Graph) {
+			for i in 0 ..= u64(6) do if i != 4 do for swap in ([]bool{false, true}) {
+				a, b := is_zero(g, piece(g, x_(g), 1, 3)), is_zero(g, piece(g, x_(g), i, i == 0 ? 2 : 1))
+				if swap do a, b = b, a
+				out(g, do_(g, .And, a, b))
+				out(g, do_(g, .And, a, do_(g, .And, b, c_(g))))
+			}
+			out(g, do_(g, .And, is_zero(g, x_(g)), is_zero(g, piece(g, x_(g), 0, 3))))
+		}},
+		{name = "not of two values", least = 8, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 1, 3)), is_zero(g, piece(g, y_(g), 4, 2))))
+			out(g, do_(g, .And, is_zero(g, x_(g)), is_zero(g, y_(g))))
+		}},
+		{name = "not another operation", least = 8, codes = {.Or, .Xor, .Eq}, fires = never, make = proc(g: ^Graph) { out(g, do_(g, g.op, is_zero(g, piece(g, x_(g), 1, 3)), is_zero(g, piece(g, x_(g), 4, 2)))) }},
+		{name = "not another operation before that", least = 8, codes = {.Or, .Xor, .Eq}, fires = never, make = proc(g: ^Graph) { out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 1, 3)), do_(g, g.op, is_zero(g, piece(g, x_(g), 4, 2)), c_(g)))) }},
+		{name = "not another question", least = 8, codes = {.Ne, .ULt, .ULe, .SLt, .SLe}, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 1, 3)), do_(g, g.op, piece(g, x_(g), 4, 2), num(0, 2))))
+			out(g, do_(g, .And, do_(g, g.op, piece(g, x_(g), 1, 3), num(0, 3)), is_zero(g, piece(g, x_(g), 4, 2))))
+		}},
+		{name = "not another number", least = 8, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 1, 3)), do_(g, .Eq, piece(g, x_(g), 4, 2), num(1, 2))))
+			out(g, do_(g, .And, do_(g, .Eq, piece(g, x_(g), 1, 3), piece(g, y_(g), 1, 3)), is_zero(g, piece(g, x_(g), 4, 2))))
+		}},
+		{name = "not other bits of x", least = 8, fires = never, make = proc(g: ^Graph) { out(g, do_(g, .And, is_zero(g, piece(g, x_(g), 1, 3)), piece(g, x_(g), 4, 1))) }},
+	},
+	.Carry_Of_Constants = {
+		{name = "every carry of K +- L", codes = SUMS, constants = 2, fires = all_asked, make = proc(g: ^Graph) { ask_all(g, do_(g, g.op, k_(g), k_(g, 1))) }},
+		{name = "every carry of K +- L with a carry in", codes = SUMS, constants = 2, fires = all_asked, make = proc(g: ^Graph) { ask_all(g, do_(g, g.op, k_(g), k_(g, 1), num(1))) }},
+		{name = "the borrow of K - L", constants = 2, want = "0x1", make = proc(g: ^Graph) { out(g, do_(g, .Carry, sub(g, k_(g), k_(g, 1)), imm = u64(g.n))) }},
+		{name = "not of x +- K or K +- x", codes = SUMS, constants = 1, fires = never, make = proc(g: ^Graph) {
+			ask_all(g, do_(g, g.op, x_(g), k_(g)))
+			ask_all(g, do_(g, g.op, k_(g), x_(g)))
+		}},
+		{name = "not with any carry in", codes = SUMS, constants = 2, fires = never, make = proc(g: ^Graph) { ask_all(g, do_(g, g.op, k_(g), k_(g, 1), c_(g))) }},
+	},
+	.Chain = {
+		{name = "two parts", codes = SUMS, most = 32, make = proc(g: ^Graph) { out_parts(g, two_parts(g)) }},
+		{name = "x:p + y:q", most = 32, want = "add(concat(x, p), concat(y, q))[0:8], add(concat(x, p), concat(y, q))[8:8]", make = proc(g: ^Graph) { g.op = .Add; out_parts(g, two_parts(g)) }},
+		{name = "x:p - y:q", most = 32, want = "sub(concat(x, p), concat(y, q))[0:8], sub(concat(x, p), concat(y, q))[8:8]", make = proc(g: ^Graph) { g.op = .Sub; out_parts(g, two_parts(g)) }},
+		{name = "a carry in", codes = SUMS, most = 32, make = proc(g: ^Graph) { out_parts(g, two_parts(g, c_(g))) }},
+		{name = "x:p + y:q + c", most = 32, want = "add(concat(x, p), concat(y, q), c)[0:8], add(concat(x, p), concat(y, q), c)[8:8]", make = proc(g: ^Graph) { g.op = .Add; out_parts(g, two_parts(g, c_(g))) }},
+		// Every carry out of both, and both overflows.
+		{name = "all questions", codes = SUMS, most = 32, make = proc(g: ^Graph) { for v in two_parts(g) do ask_all(g, v) }},
+		{name = "all questions with a carry in", codes = SUMS, most = 32, make = proc(g: ^Graph) { for v in two_parts(g, c_(g)) do ask_all(g, v) }},
+		{name = "all questions, 3 low bits", codes = SUMS, most = 61, make = proc(g: ^Graph) { for v in some_parts(g, {3, g.n}) do ask_all(g, v) }},
+		{name = "all questions, 3 high bits", codes = SUMS, most = 61, make = proc(g: ^Graph) { for v in some_parts(g, {g.n, 3}) do ask_all(g, v) }},
+		{name = "all questions, 1 low bit", codes = SUMS, most = 63, make = proc(g: ^Graph) { for v in some_parts(g, {1, g.n}, c_(g)) do ask_all(g, v) }},
+		{name = "all questions, 1 high bit", codes = SUMS, most = 63, make = proc(g: ^Graph) { for v in some_parts(g, {g.n, 1}) do ask_all(g, v) }},
+		{name = "all questions, three parts", codes = SUMS, most = 16, fires = twice, make = proc(g: ^Graph) { for v in some_parts(g, {g.n, g.n, g.n}) do ask_all(g, v) }},
+		{name = "all questions, three widths", codes = SUMS, most = 32, fires = twice, make = proc(g: ^Graph) { for v in some_parts(g, {2, g.n, 1}) do ask_all(g, v) }},
+		{name = "the questions of two parts", most = 32, least = 8, want = "carry8(add(concat(x, p), concat(y, q))), " +
+			"xor(carry8(add(concat(x, p), concat(y, q))), carry7(add(concat(x, p), concat(y, q)))), carry12(add(concat(x, p), concat(y, q))), " +
+			"carry16(add(concat(x, p), concat(y, q))), overflow(add(concat(x, p), concat(y, q)))", make = proc(g: ^Graph) {
+			g.op = .Add
+			v := two_parts(g)
+			out(g, do_(g, .Carry, v[0], imm = u64(g.n)))
+			out(g, do_(g, .Overflow, v[0]))
+			out(g, do_(g, .Carry, v[1], imm = 4))
+			out(g, do_(g, .Carry, v[1], imm = u64(g.n)))
+			out(g, do_(g, .Overflow, v[1]))
+		}},
+		{name = "the same question many times", codes = SUMS, least = 8, most = 8, make = proc(g: ^Graph) { for v in two_parts(g) do for _ in 0 ..< 10 {
+			out(g, do_(g, .Carry, v, imm = 2))
+			out(g, do_(g, .Overflow, v))
+		}}},
+		// Each overflow of the low part needs three values, and both operands a new constant: the most that is ever made for one answer.
+		{name = "many overflows, and constants to put together", least = 8, most = 16, codes = SUMS, make = proc(g: ^Graph) {
+			wide := do_(g, .ZExt, x_(g), bits = 2 * g.n)
+			low := do_(g, g.op, wide, do_(g, .Concat, y_(g), num(3, g.n)))
+			for _ in 0 ..< 20 do out(g, do_(g, .Overflow, low))
+			out(g, do_(g, .Overflow, do_(g, g.op, num(1, g.n), num(2, g.n), carry_of(g, low))))
+		}},
+		{name = "four parts", codes = SUMS, most = 16, fires = proc(g: ^Graph) -> int { return 3 }, make = proc(g: ^Graph) { out_parts(g, some_parts(g, {g.n, g.n, g.n, g.n})) }},
+		{name = "eight parts, of which only the last is used", codes = SUMS, most = 8, fires = proc(g: ^Graph) -> int { return 7 }, make = proc(g: ^Graph) { out(g, some_parts(g, {g.n, g.n, g.n, g.n, g.n, g.n, g.n, g.n}, c_(g))[7]) }},
+		{name = "more than 64 bits", codes = SUMS, least = 16, most = 16, fires = proc(g: ^Graph) -> int { return 4 }, make = proc(g: ^Graph) {
+			for v in some_parts(g, {16, 16, 16, 16, 16, 16}) do ask_all(g, v)
+		}},
+		{name = "64 bits and one more", codes = SUMS, most = 63, make = proc(g: ^Graph) { out_parts(g, some_parts(g, {g.n, 64 - g.n, 1})) }},
+		{name = "x:p + K:L", most = 32, constants = 2, want = "add(concat(x, p), 0x503)[0:8], add(concat(x, p), 0x503)[8:8]", make = proc(g: ^Graph) {
+			low := add(g, x_(g), k_(g))
+			out(g, low)
+			out(g, add(g, p_(g), k_(g, 1), carry_of(g, low)))
+		}},
+		{name = "x - K:0:L", most = 16, constants = 2, fires = twice, want = "sub(concat(x, 0x0), 0x50003)[16:8]", make = proc(g: ^Graph) {
+			v := sub(g, x_(g), k_(g))
+			v = sub(g, num(0, g.n), num(0, g.n), carry_of(g, v))
+			out(g, sub(g, num(0, g.n), k_(g, 1), carry_of(g, v)))
+		}},
+		{name = "zext x + y:0", most = 16, constants = 1, want = "add(concat(zext16(x), p), concat(y, 0x300))[16:8]", make = proc(g: ^Graph) {
+			v := add(g, do_(g, .ZExt, x_(g), bits = 2 * g.n), do_(g, .ZExt, y_(g), bits = 2 * g.n))
+			out(g, add(g, p_(g), k_(g), carry_of(g, v)))
+		}},
+		{name = "x and y in both parts", codes = SUMS, most = 32, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			out_parts(g, {low, do_(g, g.op, y_(g), x_(g), carry_of(g, low))})
+		}},
+		{name = "an operand of the low part is the carry in", most = 32, make = proc(g: ^Graph) {
+			low := add(g, x_(g), do_(g, .ZExt, c_(g), bits = g.n), c_(g))
+			out_parts(g, {low, add(g, p_(g), q_(g), carry_of(g, low))})
+		}, least = 2},
+		{name = "a load and a store in between", codes = SUMS, least = 8, most = 8, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = low})
+			out(g, do_(g, .Load, register(g, "sp", 16), bits = 8))
+			out_parts(g, {low, do_(g, g.op, p_(g), q_(g), carry_of(g, low))})
+		}},
+		{name = "one low part of two high ones", codes = SUMS, most = 32, make = proc(g: ^Graph) {
+			v := two_parts(g)
+			for w in v do ask_all(g, w)
+			ask_all(g, do_(g, g.op, q_(g), p_(g), carry_of(g, v[0])))
+		}},
+		{name = "one low part of two longer chains", codes = SUMS, most = 16, fires = proc(g: ^Graph) -> int { return 3 }, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			for i in 0 ..< 2 {
+				v := do_(g, g.op, p_(g), i == 0 ? x_(g) : q_(g), carry_of(g, low))
+				out_parts(g, {v, do_(g, g.op, q_(g), y_(g), carry_of(g, v))})
+			}
+		}},
+		{name = "one chain after the other", codes = SUMS, most = 32, fires = twice, make = proc(g: ^Graph) {
+			v := two_parts(g)
+			low := do_(g, g.op, v[0], x_(g))
+			out_parts(g, {low, do_(g, g.op, v[1], y_(g), carry_of(g, low))})
+		}},
+		{name = "a late operand ends the chain, and starts the next one", codes = SUMS, most = 16, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			v := do_(g, g.op, do_(g, .Not, p_(g)), x_(g), carry_of(g, low))
+			out_parts(g, {low, v, do_(g, g.op, p_(g), q_(g), carry_of(g, v))})
+		}},
+		{name = "not with a late operand", codes = SUMS, most = 32, fires = never, make = proc(g: ^Graph) {
+			for second in ([]bool{false, true}) {
+				low := do_(g, g.op, x_(g), y_(g))
+				late := do_(g, .Not, p_(g))
+				out(g, do_(g, g.op, second ? q_(g) : late, second ? late : q_(g), carry_of(g, low)))
+			}
+		}},
+		{name = "not with an operand that is loaded in between", codes = SUMS, least = 8, most = 8, fires = never, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			out(g, do_(g, g.op, do_(g, .Load, register(g, "sp", 16), bits = 8), q_(g), carry_of(g, low)))
+		}},
+		{name = "not with the low part or what is made from it", codes = SUMS, most = 32, fires = never, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			out(g, do_(g, g.op, low, q_(g), carry_of(g, low)))
+			out(g, do_(g, g.op, q_(g), do_(g, .ZExt, carry_of(g, low), bits = g.n), carry_of(g, low)))
+		}, least = 2},
+		{name = "not in another block", codes = SUMS, most = 32, fires = never, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			out(g, low)
+			carry := out(g, carry_of(g, low))
+			branch(g, 2, c_(g))
+			out(g, do_(g, g.op, p_(g), q_(g), carry)) // on one side
+			next_instruction(g)
+			out(g, do_(g, g.op, q_(g), p_(g), carry)) // behind both
+		}},
+		{name = "not another carry", codes = SUMS, least = 2, most = 32, fires = never, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			for i in 1 ..< u64(min(g.n, 6)) do out(g, do_(g, g.op, p_(g), q_(g), do_(g, .Carry, low, imm = i)))
+			out(g, do_(g, g.op, p_(g), q_(g), do_(g, .Overflow, low)))
+			out(g, do_(g, g.op, p_(g), q_(g), piece(g, low, u64(g.n) - 1, 1)))
+			out(g, do_(g, g.op, p_(g), q_(g), do_(g, .ULt, low, x_(g))))
+			out(g, do_(g, g.op, p_(g), q_(g), c_(g)))
+			out(g, do_(g, g.op, p_(g), q_(g), num(1)))
+			out(g, do_(g, g.op, p_(g), q_(g)))
+		}},
+		{name = "not the carry of the other operation", codes = SUMS, most = 32, fires = never, make = proc(g: ^Graph) { out(g, do_(g, other_sum(g), p_(g), q_(g), carry_of(g, do_(g, g.op, x_(g), y_(g))))) }},
+		{name = "not a carry that is an operand", codes = SUMS, least = 2, most = 32, fires = never, make = proc(g: ^Graph) {
+			low := do_(g, g.op, x_(g), y_(g))
+			out(g, do_(g, g.op, p_(g), do_(g, .ZExt, carry_of(g, low), bits = g.n)))
+		}},
+		{name = "not more than 64 bits", codes = SUMS, fires = never, make = proc(g: ^Graph) { for v in some_parts(g, {65 - g.n, g.n}) do ask_all(g, v) }},
+	},
+	.Carry_Of_Zeros = {
+		{name = "every carry of x +- K", codes = SUMS, constants = 1, make = proc(g: ^Graph) { ask_all(g, do_(g, g.op, x_(g), k_(g))) }, fires = proc(g: ^Graph) -> int {
+			n := g.k[0] == 0 && g.n > 1 ? 1 : 0
+			for i in 1 ..= u64(g.n) do if is_asked(g.n, i) && g.k[0] & ir.mask(u8(i)) == 0 do n += 1
+			return n
+		}},
+		{name = "x + 0", want = "x, 0x0", make = proc(g: ^Graph) { out(g, x_(g)); out(g, do_(g, .Carry, add(g, x_(g), num(0, g.n)), imm = u64(g.n))) }},
+		{name = "not with a carry in", codes = SUMS, fires = never, make = proc(g: ^Graph) { for c in ([]V{c_(g), num(1)}) do ask_all(g, do_(g, g.op, x_(g), num(0, g.n), c)) }},
+		{name = "not of K +- x or x +- y", codes = SUMS, constants = 1, fires = never, make = proc(g: ^Graph) {
+			ask_all(g, do_(g, g.op, k_(g), x_(g)))
+			ask_all(g, do_(g, g.op, x_(g), y_(g)))
+		}},
+	},
 }
 
 // --- computing ----------------------------------------------------------------------------------
@@ -616,7 +874,7 @@ value_text :: proc(f: ^ssa.Function, id: ssa.Value_Id) -> string {
 	v := f.values[id]
 	#partial switch v.kind {
 	case .Const: return fmt.tprintf("0x%x", v.imm)
-	case .Entry: return f.arch.registers[f.vars[v.imm].reg].name
+	case .Entry: return v.type == .Bits ? f.arch.registers[f.vars[v.imm].reg].name : "memory"
 	case .Op:
 	case:        return "?"
 	}
@@ -750,7 +1008,7 @@ run_function :: proc(t: ^testing.T, rule: simplify.Rule, c: Case, graph: Graph, 
 	if difference == "" {
 		if is_simple(f) {
 			count: int
-			difference, count = compare_computed(forms[.Plain].f, f, checks[0], all, random, g.k[:])
+			difference, count = compare_computed(forms[.Plain].f, f, checks[0], all, random, g.k[:], 5000)
 			tally.computed += count
 			if difference == "" && bases do difference = check_bases(t, &g, {rule}, 4, tally)
 		} else {
@@ -1296,6 +1554,339 @@ simplify_rules_equal_beside_each_other :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+// --- chains -------------------------------------------------------------------------------------
+
+// The registers of a sum in parts are pieces of the whole one, what they were computed by is not forgotten, and a flag is still set by the
+// instruction that set it.
+@(test)
+simplify_rules_chain_places :: proc(t: ^testing.T) {
+	g := Graph{n = 8, op = .Add}
+	graph_init(&g)
+	x, y, p, q, flag := x_(&g), y_(&g), p_(&g), q_(&g), register(&g, "carry", 1)
+	low := add(&g, x, y)
+	set(&g, x, low)
+	set(&g, flag, carry_of(&g, low))
+	next_instruction(&g)
+	high := add(&g, p, q, flag)
+	set(&g, p, high)
+	set(&g, flag, carry_of(&g, high))
+	next_instruction(&g)
+	finish(&g)
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	f := m.f
+	stats, err := simplify.simplify(f)
+	testing.expect(t, err == .None && made_up_valid(t, &m))
+	testing.expect_value(t, stats.applied, #partial [simplify.Rule]int{.Chain = 1})
+	first, _ := ssa.find_place(f, .Write, MADE_UP_START, x.reg)
+	second, _ := ssa.find_place(f, .Write, MADE_UP_START + 1, p.reg)
+	sum := first.value
+	testing.expect_value(t, value_text(f, sum), "add(concat(x, p), concat(y, q))")
+	testing.expect_value(t, second.value, sum)
+	testing.expect_value(t, [4]u8{first.offset, first.bits, second.offset, second.bits}, [4]u8{0, 8, 8, 8})
+	set_at: [2]u64
+	at := 0
+	for i := f.meta[sum].origins; i != 0; i = f.origins[i].next {
+		o := f.origins[i]
+		if o.reg == arch.REG_NONE do continue
+		testing.expect_value(t, o.offset, o.reg == x.reg ? 0 : 8)
+		if at < 2 do set_at[at] = o.addr
+		at += 1
+	}
+	testing.expect(t, at == 2 && set_at[0] + set_at[1] == 2 * MADE_UP_START + 1, fmt.tprint(at, set_at))
+	for i in 0 ..< u64(2) {
+		place, _ := ssa.find_place(f, .Write, MADE_UP_START + i, flag.reg)
+		if i == 0 do testing.expect_value(t, place.gone, ssa.Pass.Unused) // only the high part has used it
+		else do testing.expect(t, value_text(f, place.value) == "carry16(add(concat(x, p), concat(y, q)))" && f.values[place.value].addr == MADE_UP_START + 1)
+	}
+	free_all(context.temp_allocator)
+}
+
+// An instruction computes a sum that is there already, and asks for its carries. The sum is the one of the first instruction then,
+// but its flags are still those of the second one.
+@(test)
+simplify_rules_chain_places_of_flags :: proc(t: ^testing.T) {
+	g := Graph{n = 8, op = .Add}
+	graph_init(&g)
+	names := [?]string{"middle", "low_overflow", "carry", "overflow"}
+	flags: [4]V
+	for &v, i in flags do v = register(&g, names[i], 1)
+	out_parts(&g, two_parts(&g))
+	next_instruction(&g)
+	parts := two_parts(&g)
+	low, high := parts[0], parts[1]
+	for v, i in ([]V{do_(&g, .Carry, low, imm = 4), do_(&g, .Overflow, low), carry_of(&g, high), do_(&g, .Overflow, high)}) do set(&g, flags[i], v)
+	next_instruction(&g)
+	finish(&g)
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	f := m.f
+	stats, err := simplify.simplify(f)
+	testing.expect(t, err == .None && made_up_valid(t, &m))
+	testing.expect_value(t, stats.applied[.Chain], 1)
+	SUM :: "add(concat(x, p), concat(y, q))"
+	for want, i in ([]string{"carry4(" + SUM + ")", "xor(carry8(" + SUM + "), carry7(" + SUM + "))", "carry16(" + SUM + ")", "overflow(" + SUM + ")"}) {
+		place, found := ssa.find_place(f, .Write, MADE_UP_START + 1, flags[i].reg)
+		if !testing.expect(t, found && place.gone == .None) do continue
+		testing.expect_value(t, value_text(f, place.value), want)
+		v := f.values[place.value]
+		testing.expectf(t, v.addr == MADE_UP_START + 1 && v.site == MADE_UP_START + 1, "%s: %v", names[i], v)
+		for arg in ssa.args(f, place.value) {
+			// The sum itself is where it was first, and the two carries of an overflow are with it.
+			at := MADE_UP_START + (f.values[arg].code == .Carry ? u64(1) : 0)
+			testing.expectf(t, f.values[arg].addr == at && f.values[arg].site == at, "%s: %v", names[i], f.values[arg])
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+// Rules together on chains, and the reasons why parts stay apart.
+@(test)
+simplify_rules_chain_with_others :: proc(t: ^testing.T) {
+	Example :: struct {
+		make:       proc(g: ^Graph),
+		want:       string,
+		not_joined: [simplify.Not_Joined]int,
+	}
+	// v +- k in bytes, for all bytes of v.
+	bytes :: proc(g: ^Graph, code: ir.Op_Code, v: []V, k: u64) -> []V {
+		list := make([]V, len(v), context.temp_allocator)
+		carry: V
+		for x, i in v {
+			list[i] = do_(g, code, x, num(k >> uint(8 * i), 8), carry)
+			carry = carry_of(g, list[i])
+		}
+		return list
+	}
+	of :: proc(g: ^Graph, v: V) -> []V {
+		list := make([]V, v.bits / 8, context.temp_allocator)
+		for &x, i in list do x = piece(g, v, u64(8 * i), 8)
+		return list
+	}
+	whole :: proc(g: ^Graph, v: []V) -> V {
+		sum := v[0]
+		for x in v[1:] do sum = do_(g, .Concat, sum, x)
+		return sum
+	}
+	long :: proc(g: ^Graph) -> V { return register(g, "long", 32) }
+	for x, i in ([]Example{
+		{make = proc(g: ^Graph) { out(g, whole(g, bytes(g, .Add, of(g, long(g)), 1))) }, want = "add(long, 0x1)"},
+		{make = proc(g: ^Graph) { out(g, whole(g, bytes(g, .Sub, of(g, long(g)), 0xFFFF_FFFF))) }, want = "add(long, 0x1)"},
+		// The low parts add nothing and carry nothing. It is one sum all the same.
+		{make = proc(g: ^Graph) { out(g, whole(g, bytes(g, .Add, of(g, long(g)), 0x10000))) }, want = "add(long, 0x10000)"},
+		{make = proc(g: ^Graph) { out(g, whole(g, bytes(g, .Sub, of(g, long(g)), 0xFFFF_FF00))) }, want = "add(long, 0x100)"},
+		{make = proc(g: ^Graph) { out(g, whole(g, bytes(g, .Add, bytes(g, .Add, of(g, long(g)), 1), 1))) }, want = "add(long, 0x2)"},
+		{make = proc(g: ^Graph) { out(g, whole(g, bytes(g, .Sub, bytes(g, .Add, of(g, long(g)), 0x1FF), 0x200))) }, want = "sub(long, 0x1)"},
+		// A byte that is known does not go in.
+		{make = proc(g: ^Graph) { v := of(g, long(g)); v[0] = num(3, 8); out(g, whole(g, bytes(g, .Add, v, 0x1000105)[1:])) }, want = "add(long[8:24], 0x10001)"},
+		{make = proc(g: ^Graph) { // cp, cpc, cpc, cpc
+			v := bytes(g, .Sub, of(g, long(g)), 0x12345678)
+			zero := is_zero(g, v[0])
+			for w in v[1:] do zero = do_(g, .And, is_zero(g, w), zero)
+			out(g, zero)
+			out(g, carry_of(g, v[3]))
+			out(g, do_(g, .Xor, piece(g, v[3], 7, 1), do_(g, .Overflow, v[3])))
+		}, want = "eq(sub(long, 0x12345678), 0x0), carry32(sub(long, 0x12345678)), xor(sub(long, 0x12345678)[31:1], overflow(sub(long, 0x12345678)))"},
+		{make = proc(g: ^Graph) { // adiw, adc, adc
+			x := of(g, long(g))
+			low := add(g, do_(g, .Concat, x[0], x[1]), num(0x3F, 16))
+			v := add(g, x[2], num(0, 8), carry_of(g, low))
+			out(g, whole(g, {low, v, add(g, x[3], num(0, 8), carry_of(g, v))}))
+		}, want = "add(long, 0x3f)"},
+		{make = proc(g: ^Graph) {
+			v := register(g, "all", 64)
+			parts := make([]V, 9, context.temp_allocator)
+			copy(parts, of(g, v))
+			parts[8] = x_(g)
+			out(g, bytes(g, .Add, parts, 1)[8])
+		}, want = "add(x, 0x0, carry64(add(all, 0x1)))", not_joined = #partial {.Too_Wide = 1}},
+		{make = proc(g: ^Graph) {
+			low := add(g, x_(g), y_(g))
+			out(g, add(g, do_(g, .Mul, low, x_(g)), y_(g), carry_of(g, low)))
+		}, want = "add(mul(add(x, y), x), y, carry8(add(x, y)))", not_joined = #partial {.Late_Operand = 1}},
+		{make = proc(g: ^Graph) {
+			low := add(g, x_(g), y_(g))
+			out_parts(g, {add(g, p_(g), q_(g), carry_of(g, low)), add(g, p_(g), x_(g), carry_of(g, low))})
+		}, want = "add(concat(x, p), concat(y, q))[8:8], add(p, x, carry8(add(concat(x, p), concat(y, q))))", not_joined = #partial {.From_Inside = 1}},
+		// Too wide as well, but then the carry from inside is what counts.
+		{make = proc(g: ^Graph) {
+			low := add(g, register(g, "all", 64), register(g, "sum", 64))
+			out(g, add(g, x_(g), y_(g), do_(g, .Carry, low, imm = 8)))
+		}, want = "add(x, y, carry8(add(all, sum)))", not_joined = #partial {.From_Inside = 1}},
+		{make = proc(g: ^Graph) {
+			set(g, c_(g), carry_of(g, add(g, x_(g), y_(g))))
+			branch(g, 2, register(g, "d", 1))
+			out(g, x_(g))
+			next_instruction(g)
+			out(g, add(g, p_(g), q_(g), c_(g)))
+		}, want = "?, add(p, q, carry8(add(x, y)))", not_joined = #partial {.Other_Block = 1}},
+	}) {
+		g := Graph{n = 8}
+		graph_init(&g)
+		x.make(&g)
+		finish(&g)
+		forms: [Ssa_Version]Made_Up
+		defer for &m in forms do made_up_destroy(&m)
+		for &m in forms do if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		f := forms[.Simplified].f
+		stats, err := simplify.simplify(f)
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &forms[.Simplified]))
+		testing.expectf(t, outputs_text(f) == x.want, "%d: %s", i, outputs_text(f))
+		testing.expectf(t, stats.not_joined == x.not_joined, "%d: %v", i, stats.not_joined)
+		walk: Two_Forms_Walk
+		difference := walk_made_up(&forms[.Plain], &forms[.Simplified], &walk, 200, 10)
+		testing.expectf(t, difference == "", "%d: %s", i, difference)
+	}
+	free_all(context.temp_allocator)
+}
+
+// Chains wait until all else is done. Here it turns out only at the end of the loop that p is 3 all the time. Then the low part is a constant and
+// so is its carry, and nothing is left to join. If they were joined before that, the low part would stay in the sum.
+@(test)
+simplify_rules_chain_waits :: proc(t: ^testing.T) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	p := p_(&g)
+	set(&g, p, num(3, 8))
+	next_instruction(&g)
+	low := add(&g, p, num(5, 8))
+	out(&g, add(&g, x_(&g), y_(&g), carry_of(&g, low)))
+	next_instruction(&g)
+	set(&g, p, add(&g, p, num(0, 8)))
+	branch(&g, 1, c_(&g))
+	finish(&g)
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	stats, err := simplify.simplify(m.f)
+	testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &m))
+	testing.expect_value(t, stats.applied[.Chain], 0)
+	testing.expect_value(t, outputs_text(m.f), "add(x, y)")
+	free_all(context.temp_allocator)
+}
+
+// Without any rule what nothing uses is removed all the same.
+@(test)
+simplify_rules_none :: proc(t: ^testing.T) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	do_(&g, .Not, add(&g, x_(&g), num(0, 8)))
+	out(&g, add(&g, y_(&g), num(0, 8)))
+	finish(&g)
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	stats, err := simplify.simplify(m.f, rules = {})
+	testing.expect(t, err == .None && !stats.stopped && stats.applied == {} && made_up_valid(t, &m))
+	testing.expect_value(t, stats.unused, 2)
+	testing.expect_value(t, outputs_text(m.f), "add(y, 0x0)")
+	free_all(context.temp_allocator)
+}
+
+// To count the parts that stay apart needs memory, too, after all rules are done. Here the last piece of it is for that.
+@(test)
+simplify_rules_count_without_memory :: proc(t: ^testing.T) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	low := add(&g, x_(&g), y_(&g))
+	for i in 0 ..< 200 do out(&g, add(&g, p_(&g), num(u64(i), 8), carry_of(&g, low)))
+	finish(&g)
+	calls := 0
+	for i in 0 ..< 2 {
+		m: Made_Up
+		defer made_up_destroy(&m)
+		if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		failing := Failing_Allocator{backing = context.allocator, fail_at = i == 0 ? max(int) : calls}
+		stats, err := simplify.simplify(m.f, {failing_allocator_proc, &failing})
+		calls = failing.calls
+		testing.expect_value(t, err, i == 0 ? ssa.Edit_Error.None : .Out_Of_Memory)
+		testing.expect(t, stats.applied[.Chain] == 1 && made_up_valid(t, &m) && failing.alive == 0)
+	}
+	free_all(context.temp_allocator)
+}
+
+// The time grows with the length of the code: for many chains in one block, for one that never ends, and if each can be joined only
+// once the next one is.
+@(test)
+simplify_rules_chain_is_linear :: proc(t: ^testing.T) {
+	Way :: enum {
+		Many,      // a += b, each of four bytes with flags as on a real machine
+		Constants, // a += 1, so each sum is one of the first a in the end
+		Long,      // every byte takes the carry of the one before it
+		Backwards,
+	}
+	work_for :: proc(t: ^testing.T, way: Way, n: int) -> (work: int) {
+		g := Graph{n = 8}
+		graph_init(&g)
+		carry, zero := c_(&g), register(&g, "zero", 1)
+		joined := 0
+		switch way {
+		case .Many, .Constants:
+			for i in 0 ..< n {
+				at := i % 4
+				a, b := register(&g, fmt.tprintf("a%d", at), 8), way == .Many ? register(&g, fmt.tprintf("b%d", at), 8) : num(at == 0 ? 1 : 0, 8)
+				sum := add(&g, a, b, at == 0 ? V{} : carry)
+				set(&g, a, sum)
+				set(&g, carry, carry_of(&g, sum))
+				set(&g, zero, at == 0 ? is_zero(&g, sum) : do_(&g, .And, is_zero(&g, sum), zero))
+				next_instruction(&g)
+			}
+			joined = n / 4 * 3
+		case .Long:
+			for _ in 0 ..< n {
+				sum := add(&g, x_(&g), y_(&g), carry)
+				set(&g, p_(&g), do_(&g, .Xor, p_(&g), sum))
+				set(&g, carry, carry_of(&g, sum))
+				next_instruction(&g)
+			}
+			joined = n / 8 * 7
+		case .Backwards:
+			// d is 0 at first, and in the loop what the next step has as the difference of the sum in parts and the whole one. As long as
+			// that is not known, the operand of the high part is computed too late.
+			names := make([]V, n, context.temp_allocator)
+			for &d, i in names {
+				d = register(&g, fmt.tprintf("d%d", i), 8)
+				set(&g, d, num(0, 8))
+			}
+			next_instruction(&g)
+			differences := make([]V, n, context.temp_allocator)
+			for d, i in names {
+				k := u64(0x101 + i)
+				whole := add(&g, do_(&g, .Concat, x_(&g), p_(&g)), num(k, 16))
+				low := add(&g, x_(&g), num(k, 8))
+				high := add(&g, do_(&g, .Xor, p_(&g), d), num(k >> 8, 8), carry_of(&g, low))
+				differences[i] = register(&g, fmt.tprintf("e%d", i), 8)
+				set(&g, differences[i], piece(&g, do_(&g, .Xor, do_(&g, .Concat, low, high), whole), 0, 8))
+				next_instruction(&g)
+			}
+			for d, i in names[:n - 1] do set(&g, d, differences[i + 1])
+			next_instruction(&g)
+			branch(&g, 1, c_(&g))
+			joined = n
+		}
+		finish(&g)
+		m: Made_Up
+		defer made_up_destroy(&m)
+		if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		stats, err := simplify.simplify(m.f)
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &m))
+		testing.expectf(t, stats.applied[.Chain] == joined, "%v: joined %d and not %d", way, stats.applied[.Chain], joined)
+		return stats.work
+	}
+	for way in Way {
+		n := way == .Backwards ? 50 : 4000
+		since := time.tick_now()
+		small := work_for(t, way, n)
+		between := time.tick_now()
+		large := work_for(t, way, 4 * n)
+		log.infof("chains, %v: work %d and %d for %d and %d steps, with the building %v and %v", way, small, large, n, 4 * n, time.tick_diff(since, between), time.tick_since(between))
+		testing.expectf(t, small > n && large < 5 * small, "%v: %d for %d steps, %d for %d", way, small, n, large, 4 * n)
+		free_all(context.temp_allocator)
+	}
+}
+
 // --- random functions ---------------------------------------------------------------------------
 
 // Any value of that width: one of this instruction, a register, a constant, or made from something wider or narrower.
@@ -1400,6 +1991,90 @@ random_function :: proc(g: ^Graph, several: bool, parts := false) {
 	finish(g)
 }
 
+// Sums in parts of any widths, most of them with the carry of the part below them, with questions about any carries, operands that are
+// computed too late, two high parts with one low part, and the sums of one chain in the next one. With `several`, also over several
+// instructions, with stores and branches in between.
+@(private = "file")
+random_chains :: proc(g: ^Graph, several: bool) {
+	graph_init(g)
+	widths := [?]u8{1, 1, 3, 8, 8, 8, 16, 32, 64}
+	names := [?]string{"c", "d", "f", "a", "b", "e", "v", "l", "q"}
+	for bits, i in widths do register(g, names[i], bits)
+	MOST :: 9
+	made := make([dynamic]V, context.temp_allocator)
+	last, parts: int
+	bits: [MOST]u8
+	before, sums: [MOST]V // those of the chain before this one
+	keep :: proc(g: ^Graph, made: ^[dynamic]V) {
+		for v in made do for r, i in g.regs do if i > 0 && r.bits == v.bits && rand.int_max(2) == 0 {
+			append(&g.now, ir.Op{code = .Copy, dst = ir.reg(arch.Reg_Id(i), r.bits), a = v})
+			break
+		}
+		clear(made)
+	}
+	for _ in 0 ..< (several ? 1 + rand.int_max(3) : 1 + rand.int_max(2)) {
+		last = parts
+		again := last > 0 && rand.int_max(2) == 0 // on the results of the one before it
+		if !again do parts = rand.choice([]int{2, 2, 3, 3, 4, 4, 5, MOST})
+		plain := rand.int_max(2) == 0 // plus a constant, and nobody asks for more than the sum
+		code := rand.choice(SUMS)
+		width := rand.choice([]u8{0, 0, 1, 3, 8, 8, 8, 16}) // 0: each part has another one
+		a, b: [MOST]V // the operands that are there before the first part
+		for i in 0 ..< parts {
+			if !again do bits[i] = width > 0 ? width : rand.choice([]u8{1, 2, 3, 5, 8, 16})
+			if again && before[i].bits == bits[i] do a[i] = before[i]
+			else if plain || rand.int_max(8) > 0 do a[i] = random_operand(g, &made, bits[i])
+			if plain || rand.int_max(8) > 0 do b[i] = plain || rand.int_max(3) == 0 ? num(rand.uint64() % 2, bits[i]) : random_operand(g, &made, bits[i])
+		}
+		sums = {}
+		carry := !plain && rand.int_max(3) == 0 ? random_operand(g, &made, 1) : V{}
+		zero: V
+		for i in 0 ..< parts {
+			x := a[i].kind != .None ? a[i] : random_operand(g, &made, bits[i])
+			y := b[i].kind != .None ? b[i] : random_operand(g, &made, bits[i])
+			sum := do_(g, rand.int_max(20) == 0 ? rand.choice(SUMS) : code, x, y, carry)
+			sums[i] = sum
+			append(&made, sum)
+			if !plain && carry.kind != .None && rand.int_max(8) == 0 do append(&made, do_(g, code, random_operand(g, &made, bits[i]), y, carry))
+			for _ in 0 ..< (plain ? 0 : rand.int_max(3)) do append(&made, do_(g, .Carry, sum, imm = 1 + u64(rand.int_max(int(bits[i])))))
+			if !plain && bits[i] > 1 && rand.int_max(4) == 0 do append(&made, do_(g, .Overflow, sum))
+			if rand.int_max(4) > 0 {
+				now := is_zero(g, sum)
+				zero = zero.kind == .None ? now : rand.int_max(2) == 0 ? do_(g, .And, now, zero) : do_(g, .And, zero, now)
+			}
+			carry = do_(g, .Carry, sum, imm = rand.int_max(20) == 0 ? 1 + u64(rand.int_max(int(bits[i]))) : u64(bits[i]))
+			if several && rand.int_max(3) == 0 && i + 1 < parts {
+				// Only registers are still there in the next instruction.
+				keep(g, &made)
+				set(g, ir.reg(1, 1), carry)
+				carry = ir.reg(1, 1)
+				if zero.kind != .None {
+					set(g, ir.reg(2, 1), zero)
+					zero = ir.reg(2, 1)
+				}
+				for j in i + 1 ..< parts do for list in ([]^[MOST]V{&a, &b}) do if list[j].kind == .Temp do list[j] = {}
+				sums = {}
+				if rand.int_max(3) == 0 do append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = ir.reg(4, 8)})
+				if rand.int_max(3) == 0 do branch(g, rand.int_max(len(g.code) + 3), register(g, "f1", 1))
+				else do next_instruction(g)
+			}
+		}
+		if !plain do append(&made, carry)
+		if zero.kind != .None do append(&made, zero)
+		before = sums
+		if several {
+			before = {}
+			keep(g, &made)
+			next_instruction(g)
+		}
+	}
+	keep(g, &made)
+	// A branch can lead up to two instructions further than there were.
+	next_instruction(g)
+	next_instruction(g)
+	finish(g)
+}
+
 // Random functions with all rules together. Four parts, so that they run beside each other.
 @(test)
 simplify_random_functions_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_1) }
@@ -1419,6 +2094,14 @@ simplify_random_functions_cut :: proc(t: ^testing.T) { random_functions(t, 20261
 @(test)
 simplify_random_functions_parts :: proc(t: ^testing.T) { random_functions(t, 20261230_6, parts = true) }
 
+// Of random chains, where the rules for them have most to do.
+@(test)
+simplify_random_chains_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_6, of_chains = true) }
+@(test)
+simplify_random_chains_2 :: proc(t: ^testing.T) { random_functions(t, 20261229_7, of_chains = true) }
+@(test)
+simplify_random_chains_cut :: proc(t: ^testing.T) { random_functions(t, 20261229_8, true, of_chains = true) }
+
 // Cuts up to three branches. How many blocks cannot be reached then?
 @(private = "file")
 cut_branches :: proc(f: ^ssa.Function, seed: u64) -> (lost: int) {
@@ -1435,8 +2118,9 @@ cut_branches :: proc(f: ^ssa.Function, seed: u64) -> (lost: int) {
 }
 
 @(private = "file")
-random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, parts := false) {
+random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, of_chains := false, parts := false) {
 	applied: [simplify.Rule]int
+	not_joined: [simplify.Not_Joined]int
 	walk: Two_Forms_Walk
 	tally: Tally
 	loops, lost := 0, 0
@@ -1447,7 +2131,8 @@ random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, parts := 
 		context.random_generator = rand.default_random_generator(&random)
 		several := cut || n % 3 > 0
 		g: Graph
-		random_function(&g, several, parts)
+		if of_chains do random_chains(&g, several)
+		else do random_function(&g, several, parts)
 
 		forms: [3]Made_Up
 		defer for &m in forms do made_up_destroy(&m)
@@ -1462,6 +2147,7 @@ random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, parts := 
 		stats, err := simplify.simplify(f, after = after)
 		if !testing.expectf(t, err == .None && !stats.stopped && made_up_valid(t, &forms[1]), "seed %d: %v", seed, stats) do return
 		for k, rule in stats.applied do applied[rule] += k
+		for k, why in stats.not_joined do not_joined[why] += k
 		for b in f.blocks do loops += len(b.phis) > 0 ? 1 : 0
 
 		// The same again gives the same, and then there is nothing left to do.
@@ -1480,9 +2166,14 @@ random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, parts := 
 		}
 		if !testing.expectf(t, difference == "", "seed %d: %s", seed, difference) do return
 	}
-	for k, rule in applied do testing.expectf(t, k > 60, "%v was applied only %d times", rule, k)
-	if cut do testing.expectf(t, lost > 500, "only %d blocks cannot be reached", lost)
-	log.infof("random functions: rules applied %v, %d blocks with phis, %d out of reach, %v, %d times with another argument", applied, loops, lost, walk, tally.bases)
+	rare := bit_set[simplify.Rule]{.Chain, .Carry_Of_Zeros, .Carry_Of_Constants, .Zero_Chain}
+	if of_chains {
+		rare = {.Sums, .Small_Addend}
+		for k, why in not_joined do testing.expectf(t, k > 20, "%v only %d times", why, k)
+	}
+	for k, rule in applied do if rule not_in rare do testing.expectf(t, k > 60, "%v was applied only %d times", rule, k)
+	if cut do testing.expectf(t, lost > (of_chains ? 100 : 500), "only %d blocks cannot be reached", lost)
+	log.infof("random functions: rules applied %v, not joined %v, %d blocks with phis, %d out of reach, %v, %d times with another argument", applied, not_joined, loops, lost, walk, tally.bases)
 	free_all(context.temp_allocator)
 }
 

@@ -26,9 +26,9 @@ Ssa_Version :: enum {
 }
 
 // Simplifies and validates a form that a test has built.
-simplify_form :: proc(t: ^testing.T, f: ^ssa.Function, loc := #caller_location) -> (stats: simplify.Stats, ok: bool) {
+simplify_form :: proc(t: ^testing.T, f: ^ssa.Function, rules := ~bit_set[simplify.Rule]{}, loc := #caller_location) -> (stats: simplify.Stats, ok: bool) {
 	err: ssa.Edit_Error
-	stats, err = simplify.simplify(f)
+	stats, err = simplify.simplify(f, rules = rules)
 	testing.expectf(t, err == .None, "0x%x: %v", f.entry, err, loc = loc) or_return
 	testing.expectf(t, !stats.stopped, "0x%x: the rules do not come to an end: %v", f.entry, stats, loc = loc) or_return
 	invalid := ssa.validate(f)

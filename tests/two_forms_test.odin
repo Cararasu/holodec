@@ -7,6 +7,7 @@ import "core:testing"
 import "../src/facts"
 import "../src/functions"
 import "../src/ir"
+import "../src/simplify"
 import "../src/ssa"
 
 // Whether the comparison of two_forms.odin finds anything: a simplified form with one mistake of a kind that a bad
@@ -31,8 +32,12 @@ Mistake :: enum {
 	Place_Site,      // the same for a write to a register
 	Origin_Moved,    // to another value, though a place leads to this one
 	Origin_Lost,     // of an instruction that left nothing
+	Origin_Site,     // of the instruction that runs for another one; the right one is with what left nothing
+	Origin_Above,    // one bit further up than what the place leads to
+	Origin_Below,    // one bit further down
 	Unequal_Value,   // `x | y` has been replaced by y
 	Unequal_Hidden,  // the same for a value that has no place
+	High_Place,      // of a sum of joined parts: the place of the second one leads to one bit further down
 }
 
 @(test)
@@ -55,13 +60,20 @@ two_forms_find_mistakes :: proc(t: ^testing.T) {
 		.Place_Site      = "another place",
 		.Origin_Moved    = "",
 		.Origin_Lost     = "",
+		.Origin_Site     = "",
+		.Origin_Above    = "",
+		.Origin_Below    = "",
 		.Unequal_Value   = "is 0x",
 		.Unequal_Hidden  = "is 0x",
+		.High_Place      = "the place Write",
 	}
 	// What `compare_origins` says, where that is all that finds the mistake.
 	want_origins := #partial [Mistake]string{
 		.Origin_Moved = "its bits do not come from there any more",
 		.Origin_Lost  = "the origin 0x",
+		.Origin_Site  = "its bits do not come from there any more",
+		.Origin_Above = "its bits do not come from there any more",
+		.Origin_Below = "its bits do not come from there any more",
 	}
 	x: Fixture
 	defer fixture_destroy(&x)
@@ -70,7 +82,8 @@ two_forms_find_mistakes :: proc(t: ^testing.T) {
 		sound := want[mistake] == ""
 		forms: [Ssa_Version]Ssa_Functions
 		defer for &form in forms do ssa_functions_destroy(&form)
-		if !build_two(t, &x, FIB_ENTRY, &forms) do return
+		// Without chains each byte is a value of its own, which can be damaged.
+		if !build_two(t, &x, FIB_ENTRY, &forms, mistake == .High_Place || mistake == .Origin_Below ? ~{} : ~{.Chain}) do return
 		if !testing.expectf(t, make_mistake(forms[.Simplified].built[FIB_ENTRY], mistake), "%v: nothing to damage", mistake) do return
 
 		if sound {
@@ -83,7 +96,7 @@ two_forms_find_mistakes :: proc(t: ^testing.T) {
 		memory: Avr_Memory
 		defer x.m.backing_user = nil
 		found := ""
-		for n in 0 ..< 10 {
+		for n in 0 ..< 15 {
 			stop := random_avr_call(&x, &memory)
 			for i in 0 ..< 4 do set_r(&x, u8(22 + i), i == 0 ? u64(n) : 0) // so that it returns soon
 			_, found = run_two_forms(&pair, &x.m, FIB_ENTRY, stop, 2000)
@@ -184,7 +197,7 @@ two_forms_compare_constants :: proc(t: ^testing.T) {
 
 // Both forms of the function at `entry`.
 @(private = "file")
-build_two :: proc(t: ^testing.T, x: ^Fixture, entry: u64, forms: ^[Ssa_Version]Ssa_Functions) -> bool {
+build_two :: proc(t: ^testing.T, x: ^Fixture, entry: u64, forms: ^[Ssa_Version]Ssa_Functions, rules := ~bit_set[simplify.Rule]{}) -> bool {
 	fs: facts.Store
 	facts.store_init(&fs)
 	defer facts.store_destroy(&fs)
@@ -200,7 +213,7 @@ build_two :: proc(t: ^testing.T, x: ^Fixture, entry: u64, forms: ^[Ssa_Version]S
 		form.built[entry] = f
 		testing.expect_value(t, err.kind, ssa.Build_Error_Kind.None) or_return
 	}
-	_, ok := simplify_form(t, forms[.Simplified].built[entry])
+	_, ok := simplify_form(t, forms[.Simplified].built[entry], rules)
 	return ok
 }
 
@@ -215,9 +228,21 @@ make_mistake :: proc(f: ^ssa.Function, mistake: Mistake) -> bool {
 		}
 		return ssa.NO_VALUE
 	}
-	sum := nth(f, .Add, 0) // the lowest of the four in the loop
+	// The origin of a value that has the same bits, from `offset` on, as a place of the same instruction. 0 if there is none.
+	origin_at_place :: proc(f: ^ssa.Function, id: ssa.Value_Id, offset: u8) -> u32 {
+		for i := f.meta[id].places; i != 0; i = f.places[i].next {
+			p := f.places[i]
+			if p.kind != .Write || p.offset != offset do continue
+			for at := f.meta[id].origins; at != 0; at = f.origins[at].next {
+				if o := f.origins[at]; o.addr == p.addr && o.site == p.site && o.offset == offset && o.bits == p.bits do return at
+			}
+		}
+		return 0
+	}
+	sum := nth(f, .Add, 0) // the lowest of the four in the loop, or that of all
 	place := &f.places[f.meta[sum].places]
-	if place.value != sum do return false
+	for mistake == .High_Place && place.offset != 8 && place.next != 0 do place = &f.places[place.next]
+	if place.value != sum || (mistake == .High_Place && place.offset != 8) do return false
 	branch, exit: ^ssa.Terminator
 	for &b in f.blocks {
 		if b.term.kind == .Branch && branch == nil do branch = &b.term
@@ -278,9 +303,27 @@ make_mistake :: proc(f: ^ssa.Function, mistake: Mistake) -> bool {
 	case .Origin_Lost:
 		if f.meta[ssa.NO_VALUE].origins == 0 do return false
 		f.meta[ssa.NO_VALUE].origins = f.origins[f.meta[ssa.NO_VALUE].origins].next
+	case .Origin_Site:
+		origin := origin_at_place(f, sum, 0)
+		if origin == 0 do return false
+		right := f.origins[origin]
+		right.next = f.meta[ssa.NO_VALUE].origins
+		f.meta[ssa.NO_VALUE].origins = u32(len(f.origins))
+		append(&f.origins, right)
+		f.origins[origin].site = exit.addr
+	case .Origin_Above:
+		origin := origin_at_place(f, sum, 0)
+		if origin == 0 do return false
+		f.origins[origin].offset += 1
+	case .Origin_Below:
+		origin := origin_at_place(f, sum, 8)
+		if origin == 0 do return false
+		f.origins[origin].offset -= 1
 	case .Unequal_Value:
 		id := nth(f, .Or, 0)
 		return ssa.replace(f, id, ssa.args(f, id)[1]) == .None
+	case .High_Place:
+		place.offset -= 1
 	case .Unequal_Hidden:
 		// The second byte of a comparison is 0, for the flag of both.
 		id := ssa.args(f, nth(f, .And, 0))[0]

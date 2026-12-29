@@ -47,6 +47,7 @@ ssa_functions_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
 		stats, no_memory := simplify.simplify(f)
 		if no_memory != .None || stats.stopped do x.failed += 1
 		for n, rule in stats.applied do x.stats.applied[rule] += n
+		for n, why in stats.not_joined do x.stats.not_joined[why] += n
 		x.stats.unused += stats.unused
 	}
 	x.built[entry] = f
@@ -57,7 +58,7 @@ ssa_functions_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
 @(private = "file")
 simplify_functions :: proc(t: ^testing.T, x: ^Ssa_Functions, loc := #caller_location) -> bool {
 	x.version = .Simplified
-	for _, f in x.built do if f != nil do simplify_form(t, f, loc) or_return
+	for _, f in x.built do if f != nil do simplify_form(t, f, loc = loc) or_return
 	return true
 }
 
@@ -329,7 +330,7 @@ add_functions :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = ni
 		if invalid.kind == .None do invalid = ssa.validate_built(f)
 		if !testing.expectf(t, invalid.kind == .None, "0x%x: %v", e, invalid, loc = loc) do return false
 		if version == .Plain do continue
-		simplify_form(t, f, loc) or_return
+		simplify_form(t, f, loc = loc) or_return
 		invalid = ssa.validate_places(f, &w.s, &fn)
 		if !testing.expectf(t, invalid.kind == .None, "0x%x, simplified: %v", e, invalid, loc = loc) do return false
 	}
