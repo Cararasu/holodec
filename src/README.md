@@ -873,10 +873,11 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   * if there is no next number: the last one is the highest number of the index, or the highest one that is not negative, or those above it are none
     that the index can be. The other end of the numbers does not count, so more than half of them further on is no next one. For a signed byte
     `(unsigned)x < 32767 && (unsigned)x >= 2` is no end, as only the negative numbers come after 127;
-  * if the list begins at the lowest negative number, and the check that ends it gives that begin (`x < -100`, but not `x >= 128 && x < 200` as two checks). The
-    index need not be able to be exactly that number: `int8_t y = 2 * x + 3` is always odd, so `y < -5` begins at -127. The numbers missing below the begin must
-    not be more than are missing somewhere between two numbers that y can be. In an int, `k = x - 20` for a byte without a sign begins at -20, with
-    thousands of missing numbers below it. That is a begin like any other, so `k < 10` names an end. If k was made from a sum, where only k itself is an index,
+  * if the list begins at the lowest negative number, and the check that ends it gives that begin (`x < -100`, but not
+    `x >= 128 && x < 200` as two checks). The index need not be able to be exactly that number: `int8_t y = 2 * x + 3` is always
+    odd, so `y < -5` begins at -127. The numbers missing below the begin must not be more than are missing somewhere between two
+    numbers that y can be. In an int, `k = x - 20` for a byte without a sign begins at -20, with thousands of missing numbers
+    below it. That is a begin like any other, so `k < 10` names an end. If k was made from a sum, where only k itself is an index,
     any hole will do and the list is a guess: a signed byte in an int looks the same there;
   * if the check only takes single numbers away, never two that follow each other, like `x != 0` or `(x & 127) != 127`;
   * if the check leaves exactly half, like one of a sign: `(int8_t)(x + 1) >= 0` ends at 126;
@@ -886,23 +887,26 @@ worse than none**, so `find` refuses whatever does not fit. It knows no patterns
   So it matters what the jump uses: gcc makes `x - 32 < 96` of `case 32 ... 127` over a `signed char` and jumps with x - 32, for which 96 is an end
   like any other. At -O0 it checks x and leaves the check of the highest number out, or writes it as one of the sign. So there the right lists of
   switches over a `char`, `int8_t` or `uint8_t` with 127 as the last case, or -128 as the first, are only guesses, too. The same if x - 32 is an int
-  that was made from the signed char: then nothing can be behind 95, and the check says nothing that the type does not say. As a byte, x - 32 goes on.
+  that was made from the signed char: then nothing can be behind 95, and the check says nothing that the type does not say. As a
+  byte, x - 32 goes on.
 
   What is not noticed, so that such a list is `Calling_Convention` like any other: an end that comes
   from a bit of a product, as `(x * 3 & 0x300) == 0x100` leaves 86 to 170.
   Nor is one that names the highest number of a narrower type: `i > 150 && i <= 255` for a byte without a sign in an int leaves 151 to 255. That
-  looks like the check that gcc makes for `case 32 ... 127`, which also ends at the highest number that there is. And if k is checked as above, but the
-  jump uses x, then x is all that they have in common, and `k > 0` leaves 2 to 128 as if somebody had chosen that. The same goes for the sign of a part:
-  `int k = (int8_t)x + 5; if ((int8_t)(k & 0xF8) > 0) goto *table[k]` leaves 8 to 127. That is the end of the lower byte, but k goes on to 132.
-  Or only the lower byte is the index: `long k = (int8_t)x + 3; if (2 * k > 11) goto *table[(uint8_t)k]` leaves 6 to 130, but the byte goes on to 131,
-  which is k = -125, and the check refuses that one. And a signed byte that is a part of a wider register ends at 127 only if the address has its sign.
-  The AVR has no such registers.
-  The same if only one bit of the upper byte is made from the sign of x: with `int k = x; if (x < 0) k += 512;` for a signed byte, k is 0 to 127
-  or 384 to 511. `k > 0 && k < 200` leaves 1 to 127, where x ends, but the check refuses 384, which looks like the next number. That needs code
-  that copies the bit (`bst r24, 7; bld r25, 0`). avr-gcc writes this C with a skip (`sbrc`), so the upper byte is a phi, and the list is 1 to 199.
-  Nor is it seen that a list begins at the lowest number of a signed byte y if the check is about an int made from y, and y was calculated, too:
-  `int8_t y = 100 - x; int k = y + 41; if (k < 6) goto *table[k + 87]` leaves all from y = -128 on. The checks are asked by the numbers of x and of k, and neither
-  begins at its lowest one there. The same if y has holes of different sizes, only one number is left, and the hole at the end of the type is wider than all others:
+  looks like the check that gcc makes for `case 32 ... 127`, which also ends at the highest number that there is. And if k is
+  checked as above, but the jump uses x, then x is all that they have in common, and `k > 0` leaves 2 to 128 as if somebody had
+  chosen that. The same goes for the sign of a part: `int k = (int8_t)x + 5; if ((int8_t)(k & 0xF8) > 0) goto *table[k]` leaves 8
+  to 127. That is the end of the lower byte, but k goes on to 132. Or only the lower byte is the index:
+  `long k = (int8_t)x + 3; if (2 * k > 11) goto *table[(uint8_t)k]` leaves 6 to 130, but the byte goes on to 131, which is k =
+  -125, and the check refuses that one. And a signed byte that is a part of a wider register ends at 127 only if the address has
+  its sign. The AVR has no such registers. The same if only one bit of the upper byte is made from the sign of x: with
+  `int k = x; if (x < 0) k += 512;` for a signed byte, k is 0 to 127 or 384 to 511. `k > 0 && k < 200` leaves 1 to 127, where x
+  ends, but the check refuses 384, which looks like the next number. That needs code that copies the bit
+  (`bst r24, 7; bld r25, 0`). avr-gcc writes this C with a skip (`sbrc`), so the upper byte is a phi, and the list is 1 to 199.
+  Nor is it seen that a list begins at the lowest number of a signed byte y if the check is about an int made from y, and y was
+  calculated, too: `int8_t y = 100 - x; int k = y + 41; if (k < 6) goto *table[k + 87]` leaves all from y = -128 on. The checks
+  are asked by the numbers of x and of k, and neither begins at its lowest one there. The same if y has holes of different sizes,
+  only one number is left, and the hole at the end of the type is wider than all others:
   `int8_t y = (x | 0x8F) * -7 - 4; if (y < -87) goto *table[y + 128]`.
 
   The other way round, a list can be a guess although a check names its end. gcc -O2 makes `x >= 0xFFFD` of
