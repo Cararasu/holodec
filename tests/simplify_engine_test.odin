@@ -8,9 +8,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "../src/arch"
-import "../src/blocks"
 import "../src/facts"
-import "../src/functions"
 import "../src/ir"
 import "../src/simplify"
 import "../src/ssa"
@@ -36,6 +34,8 @@ Toy :: enum {
 	Litter,     // makes not x for x & y, but no answer
 	Deep,       // x & y -> 0 if x is not (- b at the entry), so it looks three deep. That is wrong
 	Far,        // reads the first argument of the first argument, and has no answer
+	Not_Of_0,   // not of a phi whose arguments are all 0 or x & 0 -> ~0, so it looks at arguments from other blocks
+	Trail,      // notes each negation it looks at, and reads the first argument of its argument
 	Several,    // for x ^ 5 -> x, any sum -> c at the entry, and x -> its argument, in this order
 }
 
@@ -43,6 +43,8 @@ Toy :: enum {
 watched: int
 @(private = "file", thread_local)
 looks: []int // per value
+@(private = "file", thread_local)
+trail: [dynamic]ssa.Value_Id
 
 @(private = "file")
 toys := [Toy]simplify.Rule_Proc{
@@ -56,8 +58,7 @@ toys := [Toy]simplify.Rule_Proc{
 		x, y := simplify.arg(e, id, 0), simplify.arg(e, id, 1)
 		if x != y do return
 		bits := e.f.values[id].bits
-		new, _ := ssa.insert(e.f, id, .Shl, bits, {x, ssa.constant(e.f, 1, bits)})
-		simplify.instead(e, id, new)
+		simplify.instead(e, id, simplify.insert(e, .Shl, bits, {x, ssa.constant(e.f, 1, bits)}))
 	},
 	.Low = proc(e: ^simplify.Engine, id: ssa.Value_Id) {
 		if !is_op(e.f, id, .Extract) do return
@@ -96,7 +97,7 @@ toys := [Toy]simplify.Rule_Proc{
 		if is_op(e.f, sum, .Add) && is_zero(e.f, simplify.arg(e, sum, 1)) do simplify.instead(e, id, ssa.constant(e.f, 0, 1))
 	},
 	.Litter = proc(e: ^simplify.Engine, id: ssa.Value_Id) {
-		if is_op(e.f, id, .And) do ssa.insert(e.f, id, .Not, e.f.values[id].bits, {simplify.arg(e, id, 0)})
+		if is_op(e.f, id, .And) do simplify.insert(e, .Not, e.f.values[id].bits, {simplify.arg(e, id, 0)})
 	},
 	.Deep = proc(e: ^simplify.Engine, id: ssa.Value_Id) {
 		if !is_op(e.f, id, .And) do return
@@ -108,6 +109,22 @@ toys := [Toy]simplify.Rule_Proc{
 	},
 	.Far = proc(e: ^simplify.Engine, id: ssa.Value_Id) {
 		if len(ssa.args(e.f, id)) == 0 do return
+		x := simplify.arg(e, id, 0)
+		if len(ssa.args(e.f, x)) > 0 do simplify.arg(e, x, 0)
+	},
+	.Not_Of_0 = proc(e: ^simplify.Engine, id: ssa.Value_Id) {
+		if !is_op(e.f, id, .Not) do return
+		phi := simplify.arg(e, id, 0)
+		if e.f.values[phi].kind != .Phi do return
+		for nth in 0 ..< len(ssa.args(e.f, phi)) {
+			x := simplify.arg(e, phi, nth)
+			if !is_zero(e.f, x) && !(is_op(e.f, x, .And) && is_zero(e.f, simplify.arg(e, x, 1))) do return
+		}
+		simplify.instead(e, id, ssa.constant(e.f, ~u64(0), e.f.values[id].bits))
+	},
+	.Trail = proc(e: ^simplify.Engine, id: ssa.Value_Id) {
+		if !is_op(e.f, id, .Neg) do return
+		append(&trail, id)
 		x := simplify.arg(e, id, 0)
 		if len(ssa.args(e.f, x)) > 0 do simplify.arg(e, x, 0)
 	},
@@ -135,8 +152,7 @@ negate :: proc(e: ^simplify.Engine, id: ssa.Value_Id, from, to: ir.Op_Code) {
 	x, y := simplify.arg(e, id, 0), simplify.arg(e, id, 1)
 	v := e.f.values[y]
 	if v.kind != .Const do return
-	new, _ := ssa.insert(e.f, id, to, v.bits, {x, ssa.constant(e.f, -v.imm, v.bits)})
-	simplify.instead(e, id, new)
+	simplify.instead(e, id, simplify.insert(e, to, v.bits, {x, ssa.constant(e.f, -v.imm, v.bits)}))
 }
 
 // --- the made-up architecture ------------------------------------------------------------------
@@ -165,66 +181,16 @@ fake_registers := [6]arch.Register{
 }
 
 @(private = "file")
-fake_spaces := [?]arch.Memory_Space{{name = "code", addr_bits = 16}, {name = "data", addr_bits = 16}}
+START :: MADE_UP_START
 
 @(private = "file")
-START :: u64(0x10)
-
+Case :: Made_Up
 @(private = "file")
-Case :: struct {
-	code: [][]ir.Op, // the instructions from START on, one per address
-	arch: arch.Architecture,
-	fe:   blocks.Frontend,
-	s:    blocks.Store,
-	fs:   facts.Store,
-	fn:   functions.Function,
-	f:    ^ssa.Function,
-}
-
+case_destroy :: proc(c: ^Case) { made_up_destroy(c) }
 @(private = "file")
-fake_lift :: proc(fe: ^blocks.Frontend, addr: u64, b: ^ir.Builder, text: ^strings.Builder) -> (size: u32, ok: bool) {
-	code := (^Case)(fe.user).code
-	if addr < START || addr >= START + u64(len(code)) do return 1, false
-	for op in code[addr - START] {
-		ir.emit(b, op)
-		if op.dst.kind == .Temp do b.next_temp = max(b.next_temp, op.dst.index + 1)
-	}
-	return 1, true
-}
-
-// Builds the form of the function at START. `c` must not move afterwards, and `code` must live as long.
+expect_valid :: proc(t: ^testing.T, c: ^Case, loc := #caller_location) -> bool { return made_up_valid(t, c, loc) }
 @(private = "file")
-case_init :: proc(t: ^testing.T, c: ^Case, code: [][]ir.Op, loc := #caller_location) -> bool {
-	c.code = code
-	c.arch = {name = "fake", registers = fake_registers[:], spaces = fake_spaces[:], code_bits = 16, stack_pointer = SP}
-	c.fe = {arch = &c.arch, lift = fake_lift, user = c}
-	blocks.store_init(&c.s, &c.fe)
-	facts.store_init(&c.fs)
-	entries := make(map[u64]bool, context.temp_allocator)
-	entries[START] = true
-	rs: facts.Read_Set
-	facts.read_set_init(&rs)
-	c.fn = functions.build(&c.s, &c.fs, START, entries, &rs)
-	c.fn.reads = rs
-	err: ssa.Build_Error
-	c.f, err = ssa.build(&c.s, &c.fn)
-	return testing.expectf(t, err.kind == .None, "%v", err, loc = loc) && expect_valid(t, c, loc)
-}
-
-@(private = "file")
-case_destroy :: proc(c: ^Case) {
-	ssa.destroy(c.f)
-	functions.function_destroy(&c.fn)
-	blocks.store_destroy(&c.s)
-	facts.store_destroy(&c.fs)
-}
-
-@(private = "file")
-expect_valid :: proc(t: ^testing.T, c: ^Case, loc := #caller_location) -> bool {
-	invalid := ssa.validate(c.f)
-	if invalid.kind == .None do invalid = ssa.validate_places(c.f, &c.s, &c.fn)
-	return testing.expectf(t, invalid.kind == .None, "%v", invalid, loc = loc)
-}
+case_init :: proc(t: ^testing.T, c: ^Case, code: [][]ir.Op, loc := #caller_location) -> bool { return made_up_init(t, c, fake_registers[:], SP, code, loc) }
 
 @(private = "file")
 r :: proc(id: arch.Reg_Id) -> ir.Operand { return ir.reg(id, fake_registers[id].bits) }
@@ -370,6 +336,126 @@ simplify_engine_looks_again_from_far :: proc(t: ^testing.T) {
 	// Once in each pass: there is one with all changes, one that finds nothing, and one for `apply_toys`.
 	testing.expect_value(t, looks[user], 3)
 	expect_valid(t, &c)
+	free_all(context.temp_allocator)
+}
+
+// What one answer wakes is looked at in the order in which it is computed: those that use what was replaced, and those that have read
+// the arguments of these. That is neither the order of the code here nor that of their numbers or of the lists of users.
+@(test)
+simplify_engine_wakes_in_order :: proc(t: ^testing.T) {
+	c: Case
+	defer case_destroy(&c)
+	T :: proc(i: u16, bits: u8 = 8) -> ir.Operand { return {kind = .Temp, bits = bits, index = i} }
+	store :: proc(v: ir.Operand) -> ir.Op { return {code = .Store, space = 1, a = r(SP), b = v} }
+	part := []ir.Op{
+		op(.Neg, T(0), r(B)), op(.Neg, T(1, 16), r(W)), op(.Neg, T(2), r(B)), op(.Neg, T(3, 16), r(W)),
+		store(T(0)), store(T(1, 16)), store(T(2)), store(T(3, 16)),
+	}
+	jump :: proc(to: u64) -> []ir.Op { return slice.clone([]ir.Op{{code = .Jump, a = k(to, 16)}}, context.temp_allocator) }
+	code := [][]ir.Op{
+		jump(0x15),
+		part, // the end of the loop
+		{op(.Add, r(B), r(B), k(0)), {code = .Branch, a = r(Z), b = k(0x15, 16)}},
+		{ret()},
+		{ret()},
+		{op(.Concat, r(W), r(B), r(C))}, // its head, where b is a phi until b + 0 is b
+		part,
+		jump(0x11),
+	}
+	if !case_init(t, &c, code) do return
+	// The first one of each part is made anew, so it has the highest number.
+	ssa.edit_begin(c.f)
+	for b in c.f.blocks do for id in b.values do if is_op(c.f, id, .Neg) {
+		new, _ := ssa.insert(c.f, id, .Neg, 8, {ssa.args(c.f, id)[0]})
+		testing.expect_value(t, ssa.replace(c.f, id, new), ssa.Replace_Error.None)
+		break
+	}
+	ssa.edit_end(c.f)
+	expect_valid(t, &c)
+	trail = make([dynamic]ssa.Value_Id, context.temp_allocator)
+	x := apply_toys(t, &c, {.Neutral, .Trail})
+	testing.expect_value(t, x.applied, #partial [Toy]int{.Neutral = 1})
+	expect_valid(t, &c)
+
+	expect_trail_in_order(t, c.f, 8)
+	free_all(context.temp_allocator)
+}
+
+// Whether `trail` has the `n` negations of a function in their order each time: before the only change, after it, in the pass that
+// finds nothing, and once more by `apply_toys`.
+@(private = "file")
+expect_trail_in_order :: proc(t: ^testing.T, f: ^ssa.Function, n: int, loc := #caller_location) {
+	doms := ssa.find_dominators(f)
+	defer ssa.dominators_destroy(&doms)
+	place_of :: proc(f: ^ssa.Function, doms: ^ssa.Dominators, id: ssa.Value_Id) -> int {
+		block := f.values[id].block
+		at, _ := slice.linear_search(f.blocks[block].values[:], id)
+		return int(doms.rank[block]) * 1000 + at
+	}
+	testing.expect_value(t, len(trail), 4 * n, loc = loc)
+	for id, i in trail do if i % n > 0 {
+		testing.expectf(t, place_of(f, &doms, trail[i - 1]) < place_of(f, &doms, id), "number %d of %v", i, trail, loc = loc)
+	}
+}
+
+// Also if there are only two, and in two branches and behind them, where none of the blocks dominates another one.
+@(test)
+simplify_engine_wakes_few_in_order :: proc(t: ^testing.T) {
+	T :: proc(i: u16) -> ir.Operand { return {kind = .Temp, bits = 8, index = i} }
+	store :: proc(v: ir.Operand) -> ir.Op { return {code = .Store, space = 1, a = r(SP), b = v} }
+	// b is a phi in the head of the loop until b + 0 is b.
+	last := []ir.Op{op(.Add, r(B), r(B), k(0)), {code = .Branch, a = r(Z), b = k(0x11, 16)}}
+	two := [][]ir.Op{
+		{op(.Not, r(B), r(B))},
+		{op(.Neg, T(0), r(B)), op(.Neg, T(1), r(B)), store(T(0)), store(T(1))},
+		last,
+		{ret()},
+	}
+	branches := [][]ir.Op{
+		{op(.Not, r(B), r(B))},
+		{op(.Extract, r(I), r(C), k(0)), {code = .Branch, a = r(I), b = k(0x13, 16)}},
+		{op(.Neg, T(0), r(B)), store(T(0)), {code = .Jump, a = k(0x14, 16)}},
+		{op(.Neg, T(0), r(B)), store(T(0))},
+		{op(.Neg, T(0), r(B)), store(T(0))},
+		last,
+		{ret()},
+	}
+	for code, i in ([][][]ir.Op{two, branches}) {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, code) do return
+		trail = make([dynamic]ssa.Value_Id, context.temp_allocator)
+		x := apply_toys(t, &c, {.Neutral, .Trail})
+		testing.expect_value(t, x.applied, #partial [Toy]int{.Neutral = 1})
+		expect_valid(t, &c)
+		expect_trail_in_order(t, c.f, 2 + i)
+	}
+	free_all(context.temp_allocator)
+}
+
+// A row of negations where each has read the argument of the one before. Only the first one gets a new argument, so that and the
+// second are looked at again, and not those that have read the argument of the second, as that is still the first.
+@(test)
+simplify_engine_does_not_wake_a_whole_row :: proc(t: ^testing.T) {
+	for n in ([]int{2, 3, 100}) {
+		row := make([dynamic]ir.Op, context.temp_allocator)
+		for i in 0 ..< n do append(&row, op(.Neg, r(C), i == 0 ? r(B) : r(C)))
+		append(&row, ir.Op{code = .Store, space = 1, a = r(SP), b = r(C)})
+		c: Case
+		defer case_destroy(&c)
+		code := [][]ir.Op{
+			{op(.Not, r(B), r(B))},
+			row[:],
+			{op(.Add, r(B), r(B), k(0)), {code = .Branch, a = r(Z), b = k(0x11, 16)}},
+			{ret()},
+		}
+		if !case_init(t, &c, code) do return
+		trail = make([dynamic]ssa.Value_Id, context.temp_allocator)
+		x := apply_toys(t, &c, {.Neutral, .Trail}, false)
+		testing.expect_value(t, x.applied, #partial [Toy]int{.Neutral = 1})
+		// All in the pass with the change and in the one that finds nothing. `apply_toys` looks at all once more.
+		testing.expect_value(t, len(trail) - n, 2 * n + 2)
+	}
 	free_all(context.temp_allocator)
 }
 
@@ -549,6 +635,41 @@ simplify_engine_looks_at_all_used_values :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+// No rule is called for a value of a loop that is cut off, where b is made from itself. But one can look at it through the phi
+// behind the loop, and what it finds there is right.
+@(test)
+simplify_engine_out_of_reach :: proc(t: ^testing.T) {
+	code := [][]ir.Op{
+		{{code = .Branch, a = r(Z), b = k(0x12, 16)}},
+		{op(.And, r(B), r(B), k(0)), {code = .Jump, a = k(0x14, 16)}},
+		{op(.And, r(B), r(B), k(0))},
+		{op(.Add, r(C), r(C), k(0)), {code = .Store, space = 1, a = r(SP), b = r(C)}, {code = .Branch, a = r(Z), b = k(0x12, 16)}},
+		{op(.Not, r(C), r(B))},
+		{ret()},
+	}
+	for group in ([]bit_set[Toy]{{.Not_Of_0, .Look}, {.Not_Of_0, .And_Zero, .Neutral, .Look}}) {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, code) do return
+		f := c.f
+		loop := f.values[place(f, .Write, 0x12, B)].block
+		slot, _ := slice.linear_search(f.blocks[0].term.succs[:], loop)
+		made_up_cut(f, 0, slot)
+		expect_valid(t, &c)
+		doms := ssa.find_dominators(f)
+		defer ssa.dominators_destroy(&doms)
+		testing.expect(t, !ssa.is_reachable(&doms, loop))
+		looks = make([]int, len(f.values), context.temp_allocator)
+		x := apply_toys(t, &c, group)
+		want := #partial [Toy]int{.Not_Of_0 = 1, .And_Zero = .And_Zero in group ? 1 : 0}
+		testing.expect(t, x.err == .None && !x.stopped && x.applied == want, fmt.tprint(x))
+		same := place(f, .Write, 0x12, B)
+		testing.expect(t, is_op(f, same, .And) && looks[same] == 0 && is_op(f, place(f, .Write, 0x13, C), .Add))
+		testing.expect_value(t, f.values[place(f, .Write, 0x14, C)].imm, 0xFF)
+	}
+	free_all(context.temp_allocator)
+}
+
 // After the limit nothing is done any more.
 @(test)
 simplify_engine_stays_stopped :: proc(t: ^testing.T) {
@@ -613,7 +734,8 @@ simplify_engine_random_code :: proc(t: ^testing.T) {
 		for &form, version in forms do form.built[START] = cases[version == .Plain ? 0 : 1].f
 		pair := Two_Forms{forms = &forms}
 		defer two_forms_destroy(&pair)
-		difference := walk_two_forms(&pair, &walk, START, 20, 30)
+		difference := compare_origins(cases[0].f, cases[1].f)
+		if difference == "" do difference = walk_two_forms(&pair, &walk, START, 20, 30)
 		if !testing.expectf(t, difference == "", "%d: %s", n, difference) do return
 	}
 	for rule in ([]Toy{.Neutral, .Double, .Low, .Same_Xor, .And_Zero, .Carry_Of_0}) do testing.expectf(t, total[rule] > 20, "%v", total)
@@ -820,6 +942,45 @@ simplify_engine_is_linear :: proc(t: ^testing.T) {
 	}
 	small, large := work_for(t, 1000), work_for(t, 4000)
 	testing.expectf(t, small > 1000 && large < 5 * small, "%d for 1000 instructions, %d for 4000", small, large)
+	free_all(context.temp_allocator)
+}
+
+// A value with many users is replaced once for each of the loops it is in. The users move each time, but once they were looked at as
+// often as they can be in one pass, the engine has nothing to do for them, and does not put them in order either.
+@(test)
+simplify_engine_sorts_only_what_it_looks_at :: proc(t: ^testing.T) {
+	USERS :: 200
+	work_for :: proc(t: ^testing.T, loops: int) -> (work: int) {
+		code := make([dynamic][]ir.Op, context.temp_allocator)
+		one :: proc(ops: ..ir.Op) -> []ir.Op { return slice.clone(ops, context.temp_allocator) }
+		append(&code, one(op(.Not, r(B), r(B))))
+		for _ in 0 ..< loops do append(&code, one(op(.Not, r(C), r(C)))) // the heads
+		row := make([dynamic]ir.Op, context.temp_allocator)
+		for i in 0 ..< USERS {
+			v := ir.Operand{kind = .Temp, bits = 8, index = u16(i)}
+			append(&row, op(.Xor, v, r(B), k(u64(i) + 1)), ir.Op{code = .Store, space = 1, a = r(SP), b = v})
+		}
+		append(&code, row[:])
+		// The ends, from the inside out. So a phi of b goes with each of them, and then the next one has all users.
+		for i in 0 ..< loops do append(&code, one(op(.Add, r(B), r(B), k(0)), {code = .Branch, a = r(Z), b = k(START + u64(loops - i), 16)}))
+		append(&code, one(ret()))
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, code[:]) do return
+		testing.expect_value(t, ssa.edit_begin(c.f), ssa.Edit_Error.None)
+		defer ssa.edit_end(c.f)
+		e: simplify.Engine
+		defer simplify.engine_destroy(&e)
+		testing.expect_value(t, simplify.engine_init(&e, c.f), ssa.Edit_Error.None)
+		applied: [Toy]int
+		testing.expect_value(t, simplify.run_group(&e, &toys, {.Neutral}, &applied), ssa.Edit_Error.None)
+		testing.expect_value(t, applied[.Neutral], loops)
+		return e.work
+	}
+	few, many := work_for(t, 50), work_for(t, 200)
+	log.infof("%d users in 50 loops: work %d, in 200: %d", USERS, few, many)
+	// So another loop costs less than one step for each user.
+	testing.expectf(t, few > USERS && many - few < (200 - 50) * USERS / 2, "%d for 50 loops, %d for 200", few, many)
 	free_all(context.temp_allocator)
 }
 

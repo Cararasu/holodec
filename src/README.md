@@ -31,8 +31,9 @@ L3  ssa      one function in SSA form: values, places in the program, printer,
              limits a table (limits.odin), whether somebody has chosen its end
              (chosen_end.odin), what has been calculated already (done.odin), and
              the loop that makes facts of that for layer 2 (update.odin)
-    simplify makes a form shorter that does the same in every run; so far it only
-             removes unused values, and only the tests use it
+    simplify makes a form shorter that does the same in every run: what applies
+             rules (engine.odin), and the rules (rules.odin, equal.odin). Only
+             the tests use it so far
 L3+          signatures, AST: not written yet
 ```
 
@@ -650,9 +651,14 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
     stays unless its divisor is a constant other than 0, as a run ends at a division by 0. Constants stay, too.
   * `remove_if_unused` does that for given values and then for what they were computed from, in the time of what goes.
     It does not find phis that only use each other.
+  * `edit_reserve` makes room for new values in the tables of the edit, for who wants to know that there is no memory.
 * **What nothing uses is gone, but not forgotten.** Such a value is `Removed`, and `resolve` gives `NO_VALUE` for it and
   for all that it had replaced, without a basis. Its places are gone with `Unused` as the reason, and its origins are in
-  the list of `values[0]`, which says which instructions left nothing.
+  the list of `values[0]`: an instruction that has none elsewhere left nothing. But a place or origin of only a part of
+  the value, where `replace` puts it with a piece, goes to what these bits come from (through `extract`, `concat` and
+  `zext`), if that stays. An origin of all bits, or of bits from several values, is cut: the parts that places of the
+  same instruction lead to go there, so a register still has a value that comes from the instruction that wrote it, and
+  the rest goes to `values[0]`. So an instruction can be an origin of several values, each with its bits.
 * **What a replacement rests on** (`basis`, see "Facts") is kept per use and per place (`Use.basis`, `Place.basis`), not
   per value: that a register after a call is still `x` can need an assumption, `x` itself does not. `replace` adds the
   given basis to every use and place that it moves; the caller has to put in that of each argument it has looked at
@@ -706,15 +712,33 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
   argument of that it names.
 
 **Simplifying it.** Package `simplify` (`simplify(f) -> Stats`) makes a form shorter that `build` has just made. It
-imports only `ssa` and `facts` and knows nothing about AVR.
+imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
 
 * It assumes nothing, so the simplified form does the same in every run, and it touches no effect and no edge: loads,
   also unused ones, stores, calls, intrinsics, ordered writes, their order, the memory they take, and all blocks stay.
   So a value that is left has the same id as in another form of the same function that stays as it was built.
-* There is no rule yet; it does only `remove_unused`. What rules will need is in `engine.odin`: a rule is a proc that
-  looks at one value and says what can take its place (`instead`). It may insert values, but only the engine calls
-  `replace`, removes the phis that become trivial, and counts. The arguments that a rule looks at it gets from `arg`, so
-  that what they rest on is in the basis of its answer. For now it cannot replace a phi.
+* The rules, for any width (x, y are values, K constants, `v[o:b]` are b bits of v from bit o on):
+
+  | Rule | |
+  |---|---|
+  | `Fold` | an operation on constants gives its result (`ir.eval`), but not a division by 0, which ends the run |
+  | `Neutral` | `x+0 x-0 x\|0 x^0 x&~0 x<<0 x&x x\|x` and `not not x` are x; `x&0 x-x x^x` are 0; `x\|~0` is ~0; a carry in of 0 goes; `x + K` and `x - K` with a carry in of 1 become `x + (K+1)` and `x - (K+1)` |
+  | `Order` | the constant of a commutative operation is the second operand |
+  | `Sums` | `(x + K1) - K2` and the like become one sum of x, also if something else uses the first one |
+  | `Small_Addend` | `x + K` becomes `x - (2^n - K)` if K is more than half of the range, and the other way round |
+  | `Piece` | a piece of a piece, a `concat`, a `zext` or a constant is a piece of what that is made from, unless it goes over the border between two parts |
+  | `Join_Pieces` | `concat(v[o:a], v[o+a:b])` is `v[o:a+b]`, also as the last two parts of a longer `concat`; `concat(x, 0)` is `zext x` |
+  | `Equal` | an operation on the same operands as one that is always computed before it is that one, with the operands swapped if it is commutative; not a load and not an `Undefined` |
+
+  They come to an end: why is at `GROUP_A` in `rules.odin`, and a new rule must fit there. What a carry or overflow asks
+  about is replaced only by the same operation, so `Order` and `Equal` can do that, and all others leave it as it is.
+* A rule is a proc that looks at one value and says what can take its place (`instead`). It may insert values, but only
+  the engine calls `replace`, removes the phis that become trivial, and counts. The arguments that a rule looks at it
+  gets from `arg`, so that what they rest on is in the basis of its answer. For now it cannot replace a phi.
+* Rules are called only for values of blocks that can be reached. In a loop that a pass has cut off, values can be made
+  from each other, and rules would go round in it for ever or find what makes no sense. No rule is applied there; only
+  what nothing uses is removed, and what is replaced elsewhere is replaced for its users there, too. A rule can come to
+  a value from there only through a phi, and may look at it, as no run takes that edge.
 * A group of rules is applied until none of them finds anything and nothing is unused. After each answer the engine
   looks again at the values with a new argument, at those from which a rule has read the arguments of one of these
   (`arg` notes that), however far away, and at what has lost a user. All of that at most 16 times per value; what is
@@ -1696,7 +1720,8 @@ Package `session` decides which file that is.
   effects in the same order, with the same memory. Then both go the same random paths through the graph, whatever the
   conditions say (`tests/two_forms_walk.odin`), and both run from the same random states. At the end of each block the
   arguments of the effects and of the terminator, what each place leads to, and what each value has become must have the
-  same bits. A place may be gone only for a reason that is checked.
+  same bits. A place may be gone only for a reason that is checked. No bit of an origin may be lost, and a place whose
+  value came from the instruction there must still lead to bits that do.
   * The paths must reach 95% of the blocks that the graph has a way to; the log says how many, per device for the
     corpus. Runs alone reach about half of those of `media_unit_fw.hex` and find fewer than half of the mistakes that
     can be made there.
@@ -1705,6 +1730,16 @@ Package `session` decides which file that is.
     paths.
   * `two_forms_*` (`tests/two_forms_test.odin`): that this comparison finds mistakes, each made in a right form on
     purpose.
+  * `simplify_rules_*` (`tests/simplify_rules_test.odin`): each rule alone on small functions of a made-up architecture
+    (`tests/made_up_code.odin`), at widths from 1 to 64 bits, with how often it must apply, also where it must not. A
+    rule without a case is an error. Both forms are computed with all inputs, or with random ones and those at the
+    edges. Each argument also gets a basis of its own: if it is another value, all that does not rest on it must stay
+    right.
+  * `simplify_random_functions_*` (there, too): 4000 random functions with all operations and all rules; a failure
+    prints the seed. 1000 more have registers that are parts of others, so that a value has the origins and places of
+    several.
+  * The log says for `media_unit_fw.hex` and each device of the corpus how much smaller the forms are and how often each
+    rule applied. There is a bound for the size.
   * `simplify_engine_*` (`tests/simplify_engine_test.odin`): the engine with made-up rules, also some that undo each
     other or are always refused, with the form validated after each application, on small functions and on random code.
     The time is checked by counted work.

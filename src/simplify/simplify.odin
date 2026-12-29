@@ -11,15 +11,25 @@ package simplify
 import "../ssa"
 
 Stats :: struct {
-	unused: int, // values removed as nothing needed them
+	applied: [Rule]int, // how often
+	unused:  int, // values removed as nothing needed them, also those that were made on the way
+	// The rules had not come to an end after ANSWERS_PER_VALUE for each value, which must not happen. The form is a right one.
+	stopped: bool,
+	work:    int, // how much was gone over; it says how the time grows with the size of a function without a clock
 }
 
 // `f` must have no open edit. After an error, which can only be that there was no memory, it is still a form
 // that does the same, but for `validate` a phi can be left that chooses between a value and itself.
 // Working memory comes from `allocator`, and is freed.
-simplify :: proc(f: ^ssa.Function, allocator := context.allocator) -> (stats: Stats, err: ssa.Edit_Error) {
+//
+// Tests can leave out rules, and look at the form after each application of one, see `After_Rule`.
+simplify :: proc(f: ^ssa.Function, allocator := context.allocator, rules := ~bit_set[Rule]{}, after := After_Rule{}) -> (stats: Stats, err: ssa.Edit_Error) {
 	ssa.edit_begin(f, allocator) or_return
 	defer ssa.edit_end(f)
-	stats.unused = ssa.remove_unused(f) or_return
+	e: Engine
+	defer engine_destroy(&e)
+	engine_init(&e, f, after, allocator) or_return
+	err = run_group(&e, &rule_procs, GROUP_A & rules, &stats.applied)
+	stats.unused, stats.stopped, stats.work = e.removed, e.stopped, e.work + f.edit.work
 	return
 }

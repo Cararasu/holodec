@@ -573,6 +573,272 @@ b2:  0x0013  from b1
 	free_all(context.temp_allocator)
 }
 
+// A place of some bits of a value that goes leads to where these come from, if that stays: through a piece, a zext and a concat.
+@(test)
+ssa_edit_bits_of_unused_values :: proc(t: ^testing.T) {
+	Way :: struct {
+		offset:  u8, // of the bit in `wide`
+		source:  arch.Reg_Id, // where it comes from
+		at:      u8,
+		bases:   []u64,
+	}
+	// wide is (zext (concat b, c))[4:24], and each step rests on something.
+	ways := []Way{{0, B, 4, {1, 2, 3, 4}}, {3, B, 7, {1, 2, 3, 4}}, {4, C, 0, {1, 2, 3, 5}}, {11, C, 7, {1, 2, 3, 5}}, {12, SP, 0, {1, 2, 3}}, {23, SP, 11, {1, 2, 3}}}
+	for way in ways do for given in ([]bool{false, true}) do for source_used in ([]bool{false, true}) {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, {{op(.Not, r(B), r(B))}, {op(.Neg, r(C), r(C))}, {op(.Extract, r(Z), r(D), k(2))}, {op(.Copy, r(D), r(D))}, {ret()}}) do return
+		f := c.f
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		b, neg, flag := place(f, .Write, 0x10, B), place(f, .Write, 0x11, C), place(f, .Write, 0x12, Z)
+		pair := insert(t, f, flag, .Concat, 16, {b, neg})
+		zeros := insert(t, f, flag, .ZExt, 32, {pair})
+		wide := insert(t, f, flag, .Extract, 24, {zeros}, 4)
+		f.uses[f.values[wide].first_use].basis = assume(f, 2)
+		f.uses[f.values[zeros].first_use].basis = assume(f, 3)
+		f.uses[f.values[pair].first_use].basis = assume(f, 4)
+		f.uses[f.values[pair].first_use + 1].basis = assume(f, 5)
+		testing.expect_value(t, ssa.replace(f, flag, wide, {way.offset, 1}, basis = assume(f, 1)), ssa.Replace_Error.None)
+		p, _ := ssa.find_place(f, .Write, 0x12, Z)
+		testing.expectf(t, p.value == wide && p.offset == way.offset, "%v", p^)
+		// Those who used it find it elsewhere.
+		testing.expect_value(t, ssa.replace(f, ssa.resolve(f, flag), ssa.constant(f, 1, 1)), ssa.Replace_Error.None)
+		if !source_used do for id in ([]ssa.Value_Id{b, neg}) do testing.expect_value(t, ssa.replace(f, id, ssa.constant(f, 7, 8)), ssa.Replace_Error.None)
+		// With 7 for both, the concat is made from constants, and these stay always.
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		append(&work, wide)
+		removed: int
+		err: ssa.Edit_Error
+		if given do removed, err = ssa.remove_if_unused(f, &work)
+		else do removed, err = ssa.remove_unused(f)
+		testing.expect(t, removed == 3 && err == .None, fmt.tprint(removed, err))
+		ssa.edit_end(f)
+		expect_valid(t, &c)
+
+		want, basis := ssa.constant(f, 0, 16), assume(f, 0) // the zext adds 16
+		if way.source != SP do want = !source_used ? ssa.constant(f, 7, 8) : way.source == B ? b : neg
+		for n in way.bases do basis = facts.basis_union(&f.bases, basis, assume(f, n))
+		testing.expectf(t, p.value == want && p.offset == way.at && p.bits == 1 && p.gone == .None && p.basis == basis, "%v: %v", way, p^)
+		found := false
+		for at := f.meta[want].origins; at != 0; at = f.origins[at].next do if o := f.origins[at]; o.addr == 0x12 do found = o.offset == way.at && o.bits == 1
+		testing.expectf(t, found, "%v: the instruction is not there", way)
+	}
+	free_all(context.temp_allocator)
+}
+
+// An instruction writes three parts of a. The first two lead to pieces of one value, and later nothing uses that. They then
+// lead to what has computed b and c, which must come from this instruction, too, each with its bits. The rest of it is gone.
+@(test)
+ssa_edit_origins_of_parts :: proc(t: ^testing.T) {
+	registers := make([]arch.Register, N_REGISTERS + 4, context.temp_allocator)
+	copy(registers, fake_registers[:])
+	AW, AL, AH, AT :: arch.Reg_Id(N_REGISTERS), arch.Reg_Id(N_REGISTERS + 1), arch.Reg_Id(N_REGISTERS + 2), arch.Reg_Id(N_REGISTERS + 3)
+	registers[AW], registers[AL], registers[AH] = {"aw", 16, A, 0, false, false}, {"al", 8, A, 0, false, false}, {"ah", 8, A, 8, false, false}
+	registers[AT] = {"at", 8, A, 16, false, false}
+	al, ah, at := ir.reg(AL, 8), ir.reg(AH, 8), ir.reg(AT, 8)
+	code := Code{
+		{op(.Not, r(B), r(B))},
+		{op(.Neg, r(C), r(C))},
+		{op(.Copy, al, r(B)), op(.Copy, ah, r(C)), op(.Copy, at, r(D))},
+		{op(.Copy, r(A), k(5, 32))},
+		{ret()},
+	}
+	Part :: struct { offset, bits: u8 }
+	parts_of :: proc(f: ^ssa.Function, id: ssa.Value_Id, addr: u64) -> []Part { // in the order of their offsets
+		parts := make([dynamic]Part, context.temp_allocator)
+		for at := f.meta[id].origins; at != 0; at = f.origins[at].next do if o := f.origins[at]; o.addr == addr do append(&parts, Part{o.offset, o.bits})
+		slice.sort_by(parts[:], proc(a, b: Part) -> bool { return a.offset < b.offset || (a.offset == b.offset && a.bits < b.bits) })
+		return parts[:]
+	}
+	for given in ([]bool{false, true}) {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, code, registers) do return
+		f := c.f
+		not, neg, whole := place(f, .Write, 0x10, B), place(f, .Write, 0x11, C), place(f, .Write, 0x12, A)
+		testing.expect(t, place(f, .Write, 0x12, AL) == whole && place(f, .Write, 0x12, AH) == whole && f.values[whole].users == 0)
+		before := 0
+		for o in f.origins do if o.addr == 0x12 do before += int(o.bits)
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		wide := insert(t, f, whole, .Concat, 32, {insert(t, f, whole, .Concat, 16, {not, neg}), place(f, .Entry, START, SP)})
+		testing.expect_value(t, ssa.replace(f, whole, wide), ssa.Replace_Error.None)
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		append(&work, wide)
+		if given do ssa.remove_if_unused(f, &work)
+		else do ssa.remove_unused(f)
+		ssa.edit_end(f)
+		expect_valid(t, &c)
+		expect_gone(t, f, .Write, 0x12, A)
+		testing.expect(t, place(f, .Write, 0x12, AL) == not && place(f, .Write, 0x12, AH) == neg)
+		for id in ([]ssa.Value_Id{not, neg}) do testing.expect(t, slice.equal(parts_of(f, id, 0x12), []Part{{0, 8}}), fmt.tprint(parts_of(f, id, 0x12)))
+		testing.expect(t, slice.contains(parts_of(f, ssa.NO_VALUE, 0x12), Part{16, 16}))
+		after := 0
+		for m in f.meta do for at := m.origins; at != 0; at = f.origins[at].next do if f.origins[at].addr == 0x12 do after += int(f.origins[at].bits)
+		testing.expect_value(t, after, before)
+	}
+
+	// In shared code each copy of the instruction has places of its own, which cut its own origin.
+	for given in ([]bool{false, true}) {
+		c: Case
+		defer case_destroy(&c)
+		wide := ir.Operand{kind = .Temp, index = 0, bits = 16}
+		shared := Code{
+			{branch(0x12)},
+			{{code = .Jump, a = k(0x13, 16)}},
+			{{code = .Jump, a = k(0x13, 16)}},
+			{op(.Copy, al, r(B)), op(.Copy, ah, r(C)), op(.Copy, at, r(D))},
+			{op(.Concat, wide, r(B), r(C)), op(.Copy, r(A), k(5, 32)), {code = .Jump, a = wide}},
+			{ret()},
+		}
+		if !case_init(t, &c, shared, registers, jump = 0x11, targets = {0x15}) do return
+		f := c.f
+		low, high := place(f, .Entry, START, B), place(f, .Entry, START, C)
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		for site in ([]u64{0x11, 0x13}) {
+			p, found := ssa.find_place(f, .Write, 0x13, A, site)
+			if !testing.expectf(t, found, "no copy for 0x%x", site) do return
+			whole := p.value
+			new := insert(t, f, whole, .Concat, 32, {insert(t, f, whole, .Concat, 16, {low, high}), place(f, .Entry, START, SP)})
+			testing.expect_value(t, ssa.replace(f, whole, new), ssa.Replace_Error.None)
+			append(&work, new)
+		}
+		if given do ssa.remove_if_unused(f, &work)
+		else do ssa.remove_unused(f)
+		ssa.edit_end(f)
+		expect_valid(t, &c)
+		for site in ([]u64{0x11, 0x13}) do for reg, i in ([]arch.Reg_Id{AL, AH}) {
+			from := i == 0 ? low : high
+			p, _ := ssa.find_place(f, .Write, 0x13, reg, site)
+			testing.expectf(t, p.value == from && p.offset == 0 && p.gone == .None, "%v", p^)
+			n := 0
+			for at := f.meta[from].origins; at != 0; at = f.origins[at].next do if o := f.origins[at]; o.addr == 0x13 && o.site == site && o.offset == 0 && o.bits == 8 do n += 1
+			testing.expectf(t, n == 1, "0x%x, register %d: %d origins", site, reg, n)
+		}
+	}
+
+	// Places with bits in common, over several steps: the origin goes on in as few parts as there are values.
+	for given in ([]bool{false, true}) do for zeros in ([]bool{false, true}) {
+		c: Case
+		defer case_destroy(&c)
+		whole := ir.Operand{kind = .Temp, index = 0, bits = 16}
+		if !case_init(t, &c, {{op(.Not, r(SP), r(SP))}, {op(.Copy, al, r(B)), op(.Not, whole, r(SP)), op(.Copy, ir.reg(AW, 16), whole), op(.Copy, at, r(D))}, {op(.Copy, r(A), k(5, 32))}, {ret()}}, registers) do return
+		f := c.f
+		all, source := place(f, .Write, 0x11, A), place(f, .Write, 0x10, SP)
+		testing.expect_value(t, place(f, .Write, 0x11, AL), all)
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		seven := ssa.constant(f, 7, 32)
+		// Bits 16 to 47 of `wide` stand for `all`. They are 0, or `source` and the constant 7.
+		wide := zeros ? insert(t, f, all, .ZExt, 64, {source}) : insert(t, f, all, .Concat, 64, {insert(t, f, all, .Concat, 32, {source, source}), seven})
+		testing.expect_value(t, ssa.replace(f, all, wide, {16, 32}), ssa.Replace_Error.None)
+		if given {
+			work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+			append(&work, ssa.resolve(f, all))
+			ssa.remove_if_unused(f, &work)
+		} else {
+			ssa.remove_unused(f)
+		}
+		ssa.edit_end(f)
+		expect_valid(t, &c)
+		want := zeros ? ssa.constant(f, 0, 48) : source
+		for reg in ([]arch.Reg_Id{AL, AW}) {
+			p, _ := ssa.find_place(f, .Write, 0x11, reg)
+			testing.expectf(t, p.value == want && p.offset == 0 && p.gone == .None, "%v", p^)
+		}
+		if zeros do testing.expect_value(t, place(f, .Write, 0x11, A), want)
+		else do expect_gone(t, f, .Write, 0x11, A)
+		parts := parts_of(f, want, 0x11)
+		testing.expect(t, slice.contains(parts, Part{0, zeros ? 32 : 16}), fmt.tprint(parts))
+		left := parts_of(f, ssa.NO_VALUE, 0x11)
+		if !zeros do testing.expect(t, slice.contains(left, Part{32, 16}), fmt.tprint(left))
+	}
+
+	// An origin that has only some bits in common with a place of its instruction, and no source as a whole: just these bits go
+	// with the place, and not the others of the place. The common bits are at the upper end of the place or at its lower one.
+	Overlap :: struct {
+		source_first: bool, // the low part of `wide` is `source`, else the high one
+		b:            ssa.Piece, // where B and SP are in `wide`
+		want:         []Part, // in `source`
+		rest:         Part,
+	}
+	overlaps := []Overlap{
+		{true, {0, 8}, {{0, 8}, {4, 4}}, {8, 12}},
+		{false, {16, 8}, {{0, 4}, {0, 8}}, {4, 12}},
+	}
+	for x in overlaps do for given in ([]bool{false, true}) {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, {{op(.Not, r(C), r(C))}, {op(.Not, r(B), r(B)), op(.Neg, r(SP), r(SP))}, {op(.Copy, r(B), k(5)), op(.Copy, r(SP), k(6, 16))}, {ret()}}, registers) do return
+		f := c.f
+		source, old, other := place(f, .Write, 0x10, C), place(f, .Write, 0x11, B), place(f, .Write, 0x11, SP)
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		start := place(f, .Entry, START, SP)
+		wide := insert(t, f, old, .Concat, 24, x.source_first ? {source, start} : {start, source})
+		testing.expect_value(t, ssa.replace(f, old, wide, x.b), ssa.Replace_Error.None)
+		testing.expect_value(t, ssa.replace(f, other, wide, {4, 16}), ssa.Replace_Error.None)
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		append(&work, ssa.resolve(f, old), ssa.resolve(f, other), wide)
+		if given do ssa.remove_if_unused(f, &work)
+		else do ssa.remove_unused(f)
+		ssa.edit_end(f)
+		expect_valid(t, &c)
+		p, _ := ssa.find_place(f, .Write, 0x11, B)
+		testing.expectf(t, p.value == source && p.offset == 0 && p.gone == .None, "%v", p^)
+		expect_gone(t, f, .Write, 0x11, SP)
+		parts, left := parts_of(f, source, 0x11), parts_of(f, ssa.NO_VALUE, 0x11)
+		testing.expect(t, slice.equal(parts, x.want), fmt.tprint(parts))
+		testing.expect(t, slice.equal(left, []Part{x.rest}), fmt.tprint(left))
+	}
+	free_all(context.temp_allocator)
+}
+
+// But not if it was all of the value, if the bits come from both sides of a concat, or if nothing uses their source, either.
+@(test)
+ssa_edit_bits_that_are_gone :: proc(t: ^testing.T) {
+	for given in ([]bool{false, true}) {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, {{op(.Extract, r(D), r(SP), k(3))}, {op(.Copy, r(D), r(B))}, {ret()}}) do return
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		append(&work, place(c.f, .Write, 0x10, D))
+		testing.expect_value(t, ssa.edit_begin(c.f), ssa.Edit_Error.None)
+		if given do ssa.remove_if_unused(c.f, &work)
+		else do ssa.remove_unused(c.f)
+		ssa.edit_end(c.f)
+		expect_valid(t, &c)
+		expect_gone(t, c.f, .Write, 0x10, D)
+	}
+	Way :: enum { Both_Sides, Partly_Zero, Source_Unused, Computed }
+	for way in Way do for given in ([]bool{false, true}) {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, {{op(.Not, r(D), r(D))}, {ret()}}) do return
+		f := c.f
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		b, x, old := place(f, .Entry, START, B), place(f, .Entry, START, SP), place(f, .Write, 0x10, D)
+		wide: ssa.Value_Id
+		offset: u8
+		gone := 1
+		switch way {
+		case .Both_Sides:    wide, offset = insert(t, f, old, .Concat, 24, {b, x}), 1
+		case .Partly_Zero:   wide, offset = insert(t, f, old, .ZExt, 24, {b}), 1
+		case .Source_Unused: wide, offset, gone = insert(t, f, old, .Extract, 14, {insert(t, f, old, .Neg, 16, {x})}, 1), 3, 2
+		case .Computed:      wide, offset = insert(t, f, old, .Neg, 16, {x}), 3
+		}
+		testing.expect_value(t, ssa.replace(f, old, wide, {offset, 8}), ssa.Replace_Error.None)
+		testing.expect_value(t, ssa.replace(f, ssa.resolve(f, old), b), ssa.Replace_Error.None)
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		append(&work, wide)
+		if given do ssa.remove_if_unused(f, &work)
+		else do ssa.remove_unused(f)
+		for v in f.values[wide - ssa.Value_Id(gone) + 1:wide + 1] do testing.expect_value(t, v.kind, ssa.Kind.Removed)
+		ssa.edit_end(f)
+		expect_valid(t, &c)
+		expect_gone(t, f, .Write, 0x10, D)
+	}
+	free_all(context.temp_allocator)
+}
+
 // A run ends at a division by 0, so only one by another constant can go.
 @(test)
 ssa_edit_unused_divisions :: proc(t: ^testing.T) {
@@ -964,29 +1230,97 @@ expect_unused_removed :: proc(t: ^testing.T, f: ^ssa.Function, loc := #caller_lo
 	live := make([]bool, len(f.values))
 	for v, i in f.values do live[i] = v.kind != .None && v.kind != .Removed
 	places := slice.clone(f.places[:])
-	origins := owners_of_origins(f)
+	origins := origin_bits(f)
+	for &o in origins do if o.value != ssa.NO_VALUE && !needed[o.value] {
+		// The whole origin goes where all its bits are, else each bit where a place of the instruction takes it, if one does.
+		p := moved_place(f, needed, {value = o.value, offset = o.first, bits = o.bits})
+		moved := ssa.NO_VALUE
+		if p.value != ssa.NO_VALUE do moved, o.at = p.value, o.at - o.first + p.offset
+		else do for q in places[1:] {
+			if q.addr != o.addr || q.site != o.site || q.value != o.value || o.at < q.offset || o.at >= q.offset + q.bits do continue
+			p = moved_place(f, needed, q)
+			if p.value == ssa.NO_VALUE do continue
+			moved, o.at = p.value, o.at - q.offset + p.offset
+			break
+		}
+		o.value = moved
+	}
+	for &p in places[1:] do if p.gone == .None && !needed[p.value] do p = moved_place(f, needed, p)
 
 	removed, _ = ssa.remove_unused(f)
 	same, gone := true, 0
-	for v, i in f.values[1:] {
+	for v, i in f.values[1:len(needed)] {
 		same &&= (v.kind != .Removed) == needed[i + 1]
 		if live[i + 1] && !needed[i + 1] do gone += 1
 	}
 	for p, i in f.places[1:] {
-		want := places[i + 1]
-		if want.gone == .None && !needed[want.value] do want.value, want.gone, want.next, want.basis = ssa.NO_VALUE, .Unused, 0, 0
-		same &&= p == want
+		p := p
+		if places[i + 1].next == MOVED do p.next = MOVED // to the front of a list, in any order
+		same &&= p == places[i + 1]
 	}
-	for owner, i in owners_of_origins(f) do same &&= owner == (needed[origins[i]] ? origins[i] : ssa.NO_VALUE)
+	now := origin_bits(f)
+	for list in ([][]Origin_Bit{now, origins}) {
+		for &o in list do o.first, o.bits = 0, 0
+		slice.sort_by(list, proc(a, b: Origin_Bit) -> bool {
+			if a.addr != b.addr do return a.addr < b.addr
+			if a.site != b.site do return a.site < b.site
+			if a.value != b.value do return a.value < b.value
+			return a.at != b.at ? a.at < b.at : a.reg < b.reg
+		})
+	}
+	same &&= slice.equal(now, origins)
 	testing.expectf(t, same && removed == gone, "0x%x: %d removed, not %d, or others", f.entry, removed, gone, loc = loc)
 	return
 }
 
 @(private = "file")
-owners_of_origins :: proc(f: ^ssa.Function) -> []ssa.Value_Id {
-	owners := make([]ssa.Value_Id, len(f.origins), context.temp_allocator)
-	for m, i in f.meta do for at := m.origins; at != 0; at = f.origins[at].next do owners[at] = ssa.Value_Id(i)
-	return owners
+MOVED :: max(u32)
+
+// Where a place of a value that goes must lead to: if it is only a part, the bits are looked for in what the value is made from.
+@(private = "file")
+moved_place :: proc(f: ^ssa.Function, needed: []bool, p: ssa.Place) -> ssa.Place {
+	Part :: struct { nth, start, bits, from: int } // argument nth has its bits from `from` on at `start` in the value; -1 are zeros
+	p := p
+	p.next = MOVED
+	for int(p.value) < len(needed) && !needed[p.value] {
+		v := f.values[p.value]
+		list := ssa.args(f, p.value)
+		parts: [2]Part
+		if v.kind == .Op && p.bits != v.bits do #partial switch v.code {
+		case .Extract: parts = {{0, 0, int(v.bits), int(v.imm)}, {}}
+		case .Concat:  parts = {{0, 0, int(f.values[list[0]].bits), 0}, {1, int(f.values[list[0]].bits), int(f.values[list[1]].bits), 0}}
+		case .ZExt:    parts = {{0, 0, int(f.values[list[0]].bits), 0}, {-1, int(f.values[list[0]].bits), int(v.bits - f.values[list[0]].bits), 0}}
+		}
+		found := false
+		for part in parts do if !found && int(p.offset) >= part.start && int(p.offset + p.bits) <= part.start + part.bits {
+			found = true
+			p.basis = facts.basis_union(&f.bases, p.basis, ssa.arg_basis(f, p.value, max(part.nth, 0)))
+			if part.nth < 0 do p.value, p.offset = ssa.constant(f, 0, u8(part.bits)), p.offset - u8(part.start)
+			else do p.value, p.offset = list[part.nth], u8(int(p.offset) - part.start + part.from)
+		}
+		if !found do return {addr = p.addr, site = p.site, reg = p.reg, kind = p.kind, offset = p.offset, bits = p.bits, gone = .Unused}
+	}
+	return p
+}
+
+@(private = "file")
+Origin_Bit :: struct {
+	addr, site:  u64,
+	reg:         arch.Reg_Id,
+	value:       ssa.Value_Id,
+	at:          u8, // the bit of `value`
+	first, bits: u8, // of the whole origin
+}
+
+// All bits of all origins that are in a list. One of a memory has none.
+@(private = "file")
+origin_bits :: proc(f: ^ssa.Function) -> []Origin_Bit {
+	list := make([dynamic]Origin_Bit, context.temp_allocator)
+	for m, i in f.meta do for at := m.origins; at != 0; at = f.origins[at].next {
+		o := f.origins[at]
+		for bit in 0 ..< o.bits do append(&list, Origin_Bit{o.addr, o.site, o.reg, ssa.Value_Id(i), o.offset + bit, o.offset, o.bits})
+	}
+	return list[:]
 }
 
 // `remove_if_unused` for all values leaves only what a look at the whole function is needed for, and says who has lost

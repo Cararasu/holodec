@@ -1,5 +1,6 @@
 package ssa
 
+import "core:mem"
 import "core:slice"
 
 // Which block is on every way from the first block to which other one. The algorithm is that of Cooper,
@@ -12,22 +13,31 @@ Dominators :: struct {
 	size:  []u32, // [first[r], first[r] + size[r])
 }
 
-// The edges must be in order. Allocates with context.allocator, and nothing is freed.
-find_dominators :: proc(f: ^Function) -> (d: Dominators) {
-	order := reverse_postorder(f)
+// The edges must be in order. Allocates with context.allocator, and only an arena can do without `dominators_destroy`. After an
+// error there is nothing to free.
+find_dominators :: proc(f: ^Function) -> (d: Dominators, err: mem.Allocator_Error) #optional_allocator_error {
+	ok := false
+	defer if !ok do dominators_destroy(&d)
+	order := reverse_postorder(f) or_return
+	defer delete(order)
 	n := u32(len(order))
-	d.rank = make([]u32, len(f.blocks))
+	d.rank = make([]u32, len(f.blocks)) or_return
 	for b, i in order do d.rank[b] = u32(i) + 1
 
 	// The closest dominator of each, as ranks, 0 as long as it is not known. It has the lower rank.
-	above := make([]u32, n + 1)
+	above := make([]u32, n + 1) or_return
+	defer delete(above)
 	above[1] = 1
 	// Per rank, those of its predecessors, the highest first, which mostly is the deepest. If every block
 	// of a long chain can go to one exit, any other order would walk up the whole chain for each. That still
 	// happens, so the time is quadratic, if a side block shares that exit (32000 blocks take 1.2 s), and
 	// in a ladder of irreducible loops.
-	preds := make([][dynamic]u32, n + 1)
-	for b, i in order do preds[i + 1] = make([dynamic]u32, 0, len(f.blocks[b].preds))
+	preds := make([][dynamic]u32, n + 1) or_return
+	defer {
+		for list in preds do delete(list)
+		delete(preds)
+	}
+	for b, i in order do preds[i + 1] = make([dynamic]u32, 0, len(f.blocks[b].preds)) or_return // room for all
 	#reverse for b, i in order {
 		for to in f.blocks[b].term.succs do append(&preds[d.rank[to]], u32(i) + 1)
 	}
@@ -52,9 +62,10 @@ find_dominators :: proc(f: ^Function) -> (d: Dominators) {
 	}
 
 	// Numbers for the tree, so that a question takes no walk: every subtree is one range.
-	d.first = make([]u32, n + 1)
-	d.size = make([]u32, n + 1)
-	next := make([]u32, n + 1)
+	d.first = make([]u32, n + 1) or_return
+	d.size = make([]u32, n + 1) or_return
+	next := make([]u32, n + 1) or_return
+	defer delete(next)
 	slice.fill(d.size, 1)
 	for r := n; r > 1; r -= 1 do d.size[above[r]] += d.size[r]
 	d.first[1] = 1
@@ -64,7 +75,16 @@ find_dominators :: proc(f: ^Function) -> (d: Dominators) {
 		next[above[r]] += d.size[r]
 		next[r] = d.first[r] + 1
 	}
+	ok = true
 	return
+}
+
+// `allocator` is the one it was made with.
+dominators_destroy :: proc(d: ^Dominators, allocator := context.allocator) {
+	delete(d.rank, allocator)
+	delete(d.first, allocator)
+	delete(d.size, allocator)
+	d^ = {}
 }
 
 // Whether every way from the first block to `b`, which must be reachable, goes through `a`. No if `a`
@@ -107,17 +127,19 @@ dominating_edges :: proc(f: ^Function, d: ^Dominators, b: Block_Id) -> []Pred {
 	return list
 }
 
-// The blocks that can be reached from the first one. Allocates with context.allocator, and nothing is
-// freed.
+// The blocks that can be reached from the first one. Allocated with context.allocator.
 @(private)
-reverse_postorder :: proc(f: ^Function) -> []Block_Id {
+reverse_postorder :: proc(f: ^Function) -> (order: [dynamic]Block_Id, err: mem.Allocator_Error) #optional_allocator_error {
 	Frame :: struct {
 		block: Block_Id,
 		next:  int,
 	}
-	order := make([dynamic]Block_Id, 0, len(f.blocks))
-	seen := make([]bool, len(f.blocks))
-	stack := make([dynamic]Frame)
+	// There is room for all, as each block is in the two lists only once.
+	seen := make([]bool, len(f.blocks)) or_return
+	defer delete(seen)
+	stack := make([dynamic]Frame, 0, len(f.blocks)) or_return
+	defer delete(stack)
+	order = make([dynamic]Block_Id, 0, len(f.blocks)) or_return
 	append(&stack, Frame{})
 	seen[0] = true
 	for len(stack) > 0 {
@@ -135,5 +157,5 @@ reverse_postorder :: proc(f: ^Function) -> []Block_Id {
 		append(&stack, Frame{block = to})
 	}
 	slice.reverse(order[:])
-	return order[:]
+	return
 }

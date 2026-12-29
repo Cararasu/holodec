@@ -32,6 +32,7 @@ Ssa_Functions :: struct {
 	built:  map[u64]^ssa.Function,
 	failed: int, // functions that could not be built, which then run from the flat IR
 	version: Ssa_Version, // of those that are built from now on
+	stats:   simplify.Stats, // of all that were simplified
 }
 
 ssa_functions_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
@@ -43,7 +44,10 @@ ssa_functions_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
 	f, err := ssa.build(x.s, &x.fns.list[at])
 	if err.kind != .None do x.failed += 1
 	else if x.version == .Simplified {
-		if _, no_memory := simplify.simplify(f); no_memory != .None do x.failed += 1
+		stats, no_memory := simplify.simplify(f)
+		if no_memory != .None || stats.stopped do x.failed += 1
+		for n, rule in stats.applied do x.stats.applied[rule] += n
+		x.stats.unused += stats.unused
 	}
 	x.built[entry] = f
 	return f
@@ -306,7 +310,7 @@ world_destroy :: proc(w: ^World) {
 
 // Makes the functions at `entries`. Those in `flat` are functions, too, but have no SSA form to run.
 @(private = "file")
-add_functions :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = nil, loc := #caller_location) -> bool {
+add_functions :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = nil, version := Ssa_Version.Plain, loc := #caller_location) -> bool {
 	known := make(map[u64]bool, context.temp_allocator)
 	for e in entries do known[e] = true
 	for e in flat do known[e] = true
@@ -324,6 +328,10 @@ add_functions :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = ni
 		if invalid.kind == .None do invalid = ssa.validate_places(f, &w.s, &fn)
 		if invalid.kind == .None do invalid = ssa.validate_built(f)
 		if !testing.expectf(t, invalid.kind == .None, "0x%x: %v", e, invalid, loc = loc) do return false
+		if version == .Plain do continue
+		simplify_form(t, f, loc) or_return
+		invalid = ssa.validate_places(f, &w.s, &fn)
+		if !testing.expectf(t, invalid.kind == .None, "0x%x, simplified: %v", e, invalid, loc = loc) do return false
 	}
 	return true
 }
@@ -331,7 +339,7 @@ add_functions :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = ni
 // Runs the first of `entries` until it returns, and compares it with the flat IR.
 @(private = "file")
 run_world :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = nil, max_steps := 10000, loc := #caller_location) -> (r: ssa.Run_Result, x: ^Copy) {
-	if !add_functions(t, w, entries, flat, loc) do return {}, copy_machine(&w.m)
+	if !add_functions(t, w, entries, flat, loc = loc) do return {}, copy_machine(&w.m)
 	r, x, _ = run_versions(t, w, entries[0], {DONE, STACK_TOP}, max_steps, loc)
 	return
 }
@@ -959,7 +967,7 @@ run_kept :: proc(t: ^testing.T, code: []Instr, entries, flat: []u64, a, top: u64
 	ir.write_reg(&w.m, A, a)
 	ir.write_reg(&w.m, B, 1)
 	ir.write_reg(&w.m, Q, q)
-	if !add_functions(t, &w, entries, flat, loc) do return
+	if !add_functions(t, &w, entries, flat, loc = loc) do return
 	for _, f in w.fns.built {
 		for v in f.values do if v.kind == .Call {
 			keep_over_calls(t, f, B, loc)
@@ -1552,8 +1560,7 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 		defer for &x in forms do ssa_functions_destroy(&x)
 		for &x, version in forms {
 			w.fns = {s = &w.s}
-			ok := add_functions(t, &w, entries[:], flat[:])
-			if version == .Simplified do ok &&= simplify_functions(t, &w.fns)
+			ok := add_functions(t, &w, entries[:], flat[:], version)
 			x, w.fns = w.fns, {}
 			if !ok {
 				log.errorf("seed %d", seed)
@@ -1599,7 +1606,8 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 		}
 		for visit in pair.reached do if forms[.Plain].built[visit.entry].blocks[visit.block].term.kind == .No_Return do returned += 1
 		for entry in entries do if forms[.Plain].built[entry] != nil {
-			difference := walk_two_forms(&pair, &walk, entry, 10, 50)
+			difference := compare_origins(forms[.Plain].built[entry], forms[.Simplified].built[entry])
+			if difference == "" do difference = walk_two_forms(&pair, &walk, entry, 10, 50)
 			if !testing.expectf(t, difference == "", "seed %d: %s", seed, difference) do return
 		}
 	}

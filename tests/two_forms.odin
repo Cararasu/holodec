@@ -16,6 +16,7 @@ import "../src/ssa"
 // - It leaves a list of the pairs of values that must have the same bits: what the effects and terminators take, what the
 //   places lead to, and each value of the plain form with what it is now. `run_two_forms` runs both forms from the same
 //   state and compares these at the end of each block. `walk_two_forms` does so along random paths, see two_forms_walk.odin.
+// - `compare_origins` compares the origins, which nothing of the above looks at: no run shows them. A test asks for it itself.
 //
 // That holds for every rule of package simplify, so a new one needs nothing here.
 
@@ -29,6 +30,7 @@ simplify_form :: proc(t: ^testing.T, f: ^ssa.Function, loc := #caller_location) 
 	err: ssa.Edit_Error
 	stats, err = simplify.simplify(f)
 	testing.expectf(t, err == .None, "0x%x: %v", f.entry, err, loc = loc) or_return
+	testing.expectf(t, !stats.stopped, "0x%x: the rules do not come to an end: %v", f.entry, stats, loc = loc) or_return
 	invalid := ssa.validate(f)
 	return stats, testing.expectf(t, invalid.kind == .None, "0x%x, simplified: %v", f.entry, invalid, loc = loc)
 }
@@ -181,6 +183,30 @@ compare_values :: proc(lists: [][dynamic]Form_Check, plain, simplified: ^ssa.Fun
 		if w.type != .Bits || w.bits != v.bits do return fmt.tprintf("value %d has become one of another type or width", i)
 		if !is_there(doms, w, v.block) do return fmt.tprintf("value %d has become one that is not computed on every way to it", i)
 		append(&lists[v.block], Form_Check{kind = .Value, bits = v.bits, at = u32(i), value = {.Plain = ssa.Value_Id(i), .Simplified = now}})
+	}
+	return ""
+}
+
+// The first difference between the origins of two forms, in the temporary allocator, or "". Origins can move and be cut, but each
+// bit of each stays in one, also of what is gone (at values[0]). And a place whose value came from the instruction at the place
+// still leads to bits that do.
+compare_origins :: proc(plain, simplified: ^ssa.Function) -> string {
+	left := make(map[ssa.Origin]int, context.temp_allocator)
+	of :: proc(o: ssa.Origin) -> ssa.Origin { return {addr = o.addr, site = o.site, reg = o.reg} }
+	for m in simplified.meta do for at := m.origins; at != 0; at = simplified.origins[at].next do left[of(simplified.origins[at])] += int(simplified.origins[at].bits)
+	for m in plain.meta do for at := m.origins; at != 0; at = plain.origins[at].next do left[of(plain.origins[at])] -= int(plain.origins[at].bits)
+	for o in plain.origins[1:] do if n := left[of(o)]; n != 0 do return fmt.tprintf("the origin 0x%x: %d bits too many or, below 0, lost", o.addr, n)
+	comes_from_there :: proc(f: ^ssa.Function, p: ssa.Place) -> bool {
+		for at := f.meta[p.value].origins; at != 0; at = f.origins[at].next {
+			o := f.origins[at]
+			if o.addr == p.addr && o.site == p.site && o.offset <= p.offset && int(o.offset) + int(o.bits) >= int(p.offset) + int(p.bits) do return true
+		}
+		return false
+	}
+	for p, i in plain.places[1:] {
+		s := simplified.places[i + 1]
+		if p.gone != .None || s.gone != .None || !comes_from_there(plain, p) do continue
+		if !comes_from_there(simplified, s) do return fmt.tprintf("%s: its bits do not come from there any more", place_text(plain, p))
 	}
 	return ""
 }

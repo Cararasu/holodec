@@ -1,6 +1,9 @@
 package ssa
 
+import "core:math/bits"
 import "core:mem"
+import "core:slice"
+import "../facts"
 import "../ir"
 
 // Adding and removing values, for passes. All of it is done inside of an edit:
@@ -107,6 +110,16 @@ edit_begin :: proc(f: ^Function, allocator := context.allocator) -> Edit_Error {
 		}
 	}
 	return .None
+}
+
+// Makes room for `n` more values in the tables of the edit. Without that, memory for the next value is not checked for.
+edit_reserve :: proc(f: ^Function, n: int) -> Edit_Error {
+	e := f.edit
+	want := len(f.values) + n
+	if want <= cap(e.label) do return .None
+	want = max(want, 2 * cap(e.label))
+	if reserve(&e.next, want) != nil || reserve(&e.prev, want) != nil || reserve(&e.alike, want) != nil do return .Out_Of_Memory
+	return reserve(&e.label, want) == nil ? .None : .Out_Of_Memory // the last one, as it says how much room there is
 }
 
 // Writes the order back and ends the edit. Nothing happens if none is open.
@@ -353,7 +366,11 @@ insert_op :: proc(f: ^Function, block: Block_Id, after: Value_Id, addr, site: u6
 // the run ends there. Constants are in no block and stay, too.
 //
 // `resolve` gives NO_VALUE for what is removed, and for what it had replaced. Its places are gone, with `Unused` as
-// the reason. Its origins go to the list of values[0], so one can still say which instructions left nothing.
+// the reason. Its origins go to the list of values[0], so an instruction that has none elsewhere left nothing.
+//
+// But a place or an origin of only some of its bits is not lost if these come from a value that stays, see `source_of_bits`.
+// `replace` has put it here with a piece, and those who used that can have found the same bits further down since then.
+// An origin of all bits is cut into parts if places of the same instruction go on with only some of them.
 //
 // Without an open edit it makes one of its own.
 remove_unused :: proc(f: ^Function) -> (removed: int, err: Edit_Error) {
@@ -363,6 +380,7 @@ remove_unused :: proc(f: ^Function) -> (removed: int, err: Edit_Error) {
 		return remove_unused(f)
 	}
 	e := f.edit
+	edit_reserve(f, ZEROS) or_return
 	used, used_err := make([]bool, len(f.values), e.allocator)
 	if used_err != nil do return 0, .Out_Of_Memory
 	defer delete(used, e.allocator)
@@ -385,11 +403,11 @@ remove_unused :: proc(f: ^Function) -> (removed: int, err: Edit_Error) {
 	}
 	e.work += len(f.values)
 
-	for i in 1 ..< len(f.values) {
+	// All are still there to be looked through. New ones can only be constants.
+	for i in 1 ..< len(used) do if !used[i] && is_live(f, Value_Id(i)) do leave_bits(f, Value_Id(i), used)
+	for i in 1 ..< len(used) {
 		id := Value_Id(i)
 		if used[i] || !is_live(f, id) do continue
-		drop_places(f, id)
-		drop_origins(f, id)
 		// Each of its users is removed as well, before it or after it, so its list of users ends empty.
 		remove(f, id, NO_VALUE)
 		removed += 1
@@ -406,6 +424,7 @@ remove_unused :: proc(f: ^Function) -> (removed: int, err: Edit_Error) {
 // the values that have lost a user here; some can be there several times, or be removed since then. Only inside of
 // an edit. An error says that one of the two lists could not grow; then unused values can be left.
 remove_if_unused :: proc(f: ^Function, work: ^[dynamic]Value_Id, lost: ^[dynamic]Value_Id = nil) -> (removed: int, err: Edit_Error) {
+	edit_reserve(f, ZEROS) or_return
 	for len(work) > 0 {
 		id := pop(work)
 		count_work(f)
@@ -415,8 +434,7 @@ remove_if_unused :: proc(f: ^Function, work: ^[dynamic]Value_Id, lost: ^[dynamic
 			if lost == nil do continue
 			if _, no_memory := append(lost, arg); no_memory != nil do return removed, .Out_Of_Memory
 		}
-		drop_places(f, id)
-		drop_origins(f, id)
+		leave_bits(f, id, nil)
 		remove(f, id, NO_VALUE)
 		removed += 1
 	}
@@ -436,26 +454,153 @@ must_stay :: proc(f: ^Function, v: Value) -> bool {
 	return false
 }
 
+// So many constants can be made by removing values: 0 in every width.
 @(private = "file")
-drop_places :: proc(f: ^Function, id: Value_Id) {
+ZEROS :: 64
+
+// Where some bits of a value come from if it only takes others apart or puts them together: which bits of an argument they are,
+// and what that rests on. Not ok for all bits: they are the value itself, not a part of it. Zeros come from a constant, which
+// has all that the ZExt has added, so that a part of them comes from the same one.
+@(private = "file")
+source_of_bits :: proc(f: ^Function, id: Value_Id, offset, bits: u8) -> (from: Value_Id, at: u8, basis: facts.Basis_Id, ok: bool) {
+	v := f.values[id]
+	if v.kind != .Op || bits == v.bits do return
+	nth := 0
+	#partial switch v.code {
+	case .Extract:
+		at = u8(v.imm) + offset
+	case .Concat, .ZExt:
+		border := f.values[v.args[0]].bits
+		if offset + bits <= border {
+			at = offset
+		} else {
+			if offset < border do return
+			if v.code == .ZExt do return constant(f, 0, v.bits - border), offset - border, arg_basis(f, id, 0), true
+			nth, at = 1, offset - border
+		}
+	case:
+		return
+	}
+	return v.args[nth], at, arg_basis(f, id, nth), true
+}
+
+// The same, and on from there to a value that stays, which `used` says. Without it, that is not known yet, and one step is
+// all. NO_VALUE if there is none. Bits that are among others which have a source come from the same value as those.
+@(private = "file")
+find_source :: proc(f: ^Function, id: Value_Id, used: []bool, offset, bits: u8) -> (from: Value_Id, at: u8, basis: facts.Basis_Id) {
+	from, at = id, offset
+	for _ in 0 ..< len(f.values) { // in a block that cannot be reached, a value can be made from itself
+		count_work(f)
+		more: facts.Basis_Id
+		ok: bool
+		from, at, more, ok = source_of_bits(f, from, at, bits)
+		if !ok do break
+		basis = facts.basis_union(&f.bases, basis, more)
+		if int(from) >= len(used) || used[from] do return // also every new constant
+	}
+	return NO_VALUE, 0, 0
+}
+
+// What becomes of the places and origins of a value that is removed as nothing uses it: they go to where their bits come
+// from, see `find_source`, and on from there if that is removed, too.
+@(private = "file")
+leave_bits :: proc(f: ^Function, id: Value_Id, used: []bool) {
+	// These first, as they look at the places.
+	for at := f.meta[id].origins; at != 0; {
+		next := f.origins[at].next
+		leave_origin(f, id, used, at)
+		at = next
+	}
+	f.meta[id].origins = 0
 	for at := f.meta[id].places; at != 0; {
 		p := &f.places[at]
-		at = p.next
-		p.value, p.next, p.gone, p.basis = NO_VALUE, 0, .Unused, 0
-		count_work(f)
+		next := p.next
+		from, offset, basis := find_source(f, id, used, p.offset, p.bits)
+		if from == NO_VALUE {
+			p.value, p.next, p.gone, p.basis = NO_VALUE, 0, .Unused, 0
+		} else {
+			p.value, p.offset, p.basis = from, offset, facts.basis_union(&f.bases, p.basis, basis)
+			p.next = f.meta[from].places
+			f.meta[from].places = at
+		}
+		at = next
 	}
 	f.meta[id].places = 0
 }
 
+// If the bits of an origin have no source together, the places of its instruction say which parts of it go on: where a
+// register is after that instruction, there must be the instruction, too. What no place takes along goes to values[0]. So
+// each bit is in one origin, before and after, and one is cut into no more parts than there are bits.
 @(private = "file")
-drop_origins :: proc(f: ^Function, id: Value_Id) {
-	for at := f.meta[id].origins; at != 0; {
-		o := &f.origins[at]
-		next := o.next
-		o.next = f.meta[NO_VALUE].origins
-		f.meta[NO_VALUE].origins = at
-		at = next
-		count_work(f)
+leave_origin :: proc(f: ^Function, id: Value_Id, used: []bool, at: u32) {
+	o := f.origins[at]
+	if from, offset, _ := find_source(f, id, used, o.offset, o.bits); from != NO_VALUE {
+		o.offset = offset
+		put_origin(f, from, o, at)
+		return
 	}
-	f.meta[id].origins = 0
+	Part :: struct {
+		bits:   u64, // of the value that goes
+		from:   Value_Id,
+		offset: int, // of bit 0 of that value in `from`, if it had it
+	}
+	parts: [64]Part // two parts have no bit in common
+	n := 0
+	rest := ir.mask(o.bits) << o.offset
+	#partial switch f.values[id].code {
+	case .Extract, .Concat, .ZExt:
+		first, _ := slice.binary_search_by(f.places[1:], Place{addr = o.addr, site = o.site}, proc(p, first: Place) -> slice.Ordering {
+			return place_less(p, first) ? .Less : .Greater
+		})
+		for p in f.places[1 + first:] {
+			if p.addr != o.addr || p.site != o.site do break
+			count_work(f)
+			if p.value != id do continue
+			bits := (ir.mask(o.bits) << o.offset) & (ir.mask(p.bits) << p.offset)
+			if bits == 0 do continue
+			from, offset, _ := find_source(f, id, used, p.offset, p.bits)
+			if from == NO_VALUE do continue
+			rest &~= bits
+			part := Part{bits, from, int(offset) - int(p.offset)}
+			known := false
+			for &other in parts[:n] do if other.from == part.from && other.offset == part.offset {
+				other.bits |= bits
+				known = true
+			}
+			if known do continue
+			parts[n] = part
+			n += 1
+		}
+	}
+	if n == 0 { // also an origin of a memory, which has no bits
+		put_origin(f, NO_VALUE, o, at)
+		return
+	}
+	at := at // the first part takes the place of the origin
+	put_parts :: proc(f: ^Function, o: Origin, part: Part, at: ^u32) {
+		for left := part.bits; left != 0; {
+			first := bits.trailing_zeros(left)
+			n := bits.trailing_zeros(~(left >> first))
+			left &~= ir.mask(u8(n)) << first
+			o := o
+			o.offset, o.bits = u8(int(first) + part.offset), u8(n)
+			put_origin(f, part.from, o, at^)
+			at^ = 0
+		}
+	}
+	for part in parts[:n] do put_parts(f, o, part, &at)
+	put_parts(f, o, {bits = rest}, &at)
+}
+
+// Puts an origin that is in no list into that of a value. `at` is where it is in Function.origins, 0 if it is a new one.
+@(private = "file")
+put_origin :: proc(f: ^Function, id: Value_Id, o: Origin, at: u32) {
+	count_work(f)
+	if at == 0 {
+		add_origin(f, id, o)
+		return
+	}
+	f.origins[at] = o
+	f.origins[at].next = f.meta[id].origins
+	f.meta[id].origins = at
 }

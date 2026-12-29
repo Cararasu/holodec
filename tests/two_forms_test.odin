@@ -29,6 +29,8 @@ Mistake :: enum {
 	Through,         // a jump that has run through shared code
 	Effect_Site,     // a store that runs for another instruction
 	Place_Site,      // the same for a write to a register
+	Origin_Moved,    // to another value, though a place leads to this one
+	Origin_Lost,     // of an instruction that left nothing
 	Unequal_Value,   // `x | y` has been replaced by y
 	Unequal_Hidden,  // the same for a value that has no place
 }
@@ -51,17 +53,30 @@ two_forms_find_mistakes :: proc(t: ^testing.T) {
 		.Through         = "another block, edge or terminator",
 		.Effect_Site     = "is another effect",
 		.Place_Site      = "another place",
+		.Origin_Moved    = "",
+		.Origin_Lost     = "",
 		.Unequal_Value   = "is 0x",
 		.Unequal_Hidden  = "is 0x",
+	}
+	// What `compare_origins` says, where that is all that finds the mistake.
+	want_origins := #partial [Mistake]string{
+		.Origin_Moved = "its bits do not come from there any more",
+		.Origin_Lost  = "the origin 0x",
 	}
 	x: Fixture
 	defer fixture_destroy(&x)
 	if !testing.expect(t, fixture_init_hex(&x, FIBSEQ_HEX)) do return
 	for mistake in Mistake {
+		sound := want[mistake] == ""
 		forms: [Ssa_Version]Ssa_Functions
 		defer for &form in forms do ssa_functions_destroy(&form)
 		if !build_two(t, &x, FIB_ENTRY, &forms) do return
 		if !testing.expectf(t, make_mistake(forms[.Simplified].built[FIB_ENTRY], mistake), "%v: nothing to damage", mistake) do return
+
+		if sound {
+			found := compare_origins(forms[.Plain].built[FIB_ENTRY], forms[.Simplified].built[FIB_ENTRY])
+			testing.expectf(t, (found == "") == (mistake == .None) && strings.contains(found, want_origins[mistake]), "%v: found in the origins %q", mistake, found)
+		}
 
 		pair := Two_Forms{forms = &forms}
 		defer two_forms_destroy(&pair)
@@ -74,10 +89,10 @@ two_forms_find_mistakes :: proc(t: ^testing.T) {
 			_, found = run_two_forms(&pair, &x.m, FIB_ENTRY, stop, 2000)
 			if found != "" do break
 		}
-		testing.expectf(t, (found == "") == (mistake == .None) && strings.contains(found, want[mistake]), "%v: found %q", mistake, found)
+		testing.expectf(t, (found == "") == sound && strings.contains(found, want[mistake]), "%v: found %q", mistake, found)
 		walk: Two_Forms_Walk
 		found = walk_two_forms(&pair, &walk, FIB_ENTRY, 20, 50)
-		testing.expectf(t, (found == "") == (mistake == .None), "%v: found on random paths %q", mistake, found)
+		testing.expectf(t, (found == "") == sound, "%v: found on random paths %q", mistake, found)
 		if mistake == .None do testing.expect(t, walk.reached == walk.reachable && walk.reached > 5, fmt.tprint(walk))
 	}
 	free_all(context.temp_allocator)
@@ -256,6 +271,13 @@ make_mistake :: proc(f: ^ssa.Function, mistake: Mistake) -> bool {
 		f.values[nth(f, .Store, 0)].site = exit.addr
 	case .Place_Site:
 		place.site = exit.addr
+	case .Origin_Moved:
+		other := nth(f, .Add, 1)
+		if f.meta[sum].origins == 0 || other == ssa.NO_VALUE do return false
+		f.meta[sum].origins, f.meta[other].origins = f.meta[other].origins, f.meta[sum].origins
+	case .Origin_Lost:
+		if f.meta[ssa.NO_VALUE].origins == 0 do return false
+		f.meta[ssa.NO_VALUE].origins = f.origins[f.meta[ssa.NO_VALUE].origins].next
 	case .Unequal_Value:
 		id := nth(f, .Or, 0)
 		return ssa.replace(f, id, ssa.args(f, id)[1]) == .None

@@ -190,7 +190,7 @@ Place :: struct {
 
 // The side tables of one value.
 Meta :: struct {
-	origins: u32, // first in Function.origins. Those of values[0] are of the instructions whose values were `Unused`
+	origins: u32, // first in Function.origins. Those of values[0] are what is left of the instructions whose values were `Unused`
 	places:  u32, // first in Function.places
 	basis:   facts.Basis_Id, // of a Removed value with an args[0]: what it rests on that it is that; else 0
 }
