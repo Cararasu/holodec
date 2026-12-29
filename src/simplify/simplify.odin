@@ -12,7 +12,7 @@ import "../ssa"
 
 Stats :: struct {
 	applied:    [Rule]int, // how often
-	not_joined: [Not_Joined]int, // how many parts of sums are apart at the end, and why
+	not_joined: [Not_Joined]int, // how many parts of sums are apart once all are joined that can be, and why
 	unused:     int, // values removed as nothing needed them, also those that were made on the way
 	// The rules had not come to an end after ANSWERS_PER_VALUE for each value, which must not happen. The form is a right one.
 	stopped:    bool,
@@ -33,14 +33,16 @@ simplify :: proc(f: ^ssa.Function, allocator := context.allocator, rules := ~bit
 	last: bit_set[Rule]
 	for stage, i in STAGES {
 		group := stage & rules
+		// Before the borrow between two parts becomes a comparison.
+		if i == len(STAGES) - 1 {
+			stats.not_joined = count_not_joined(&e)
+			if e.no_memory do err = .Out_Of_Memory
+			if err != .None do break
+		}
 		if i > 0 && group == last do continue // all is done already
 		err = run_group(&e, &rule_procs, group, &stats.applied)
 		if err != .None do break
 		last = group
-	}
-	if err == .None {
-		stats.not_joined = count_not_joined(&e)
-		if e.no_memory do err = .Out_Of_Memory
 	}
 	stats.unused, stats.stopped, stats.work = e.removed, e.stopped, e.work + f.edit.work
 	return

@@ -7,7 +7,7 @@ import "../ssa"
 // from bit o on. What a rule needs is in its line; if something else is there, it does not apply.
 Rule :: enum {
 	Fold,               // an operation on constants -> its result
-	Neutral,            // an operand that changes nothing, or that alone gives the result: x + 0 -> x, x & 0 -> 0, x - x -> 0
+	Neutral,            // an operand that changes nothing, or that alone gives the result: x + 0 -> x, x & 0 -> 0, x - x -> 0, x < x -> 0
 	Order,              // the constant of a commutative operation is the second operand
 	Sums,               // (x + K1) - K2 -> x + K
 	Small_Addend,       // x + K -> x - -K if that is the smaller number, and the other way round
@@ -19,6 +19,11 @@ Rule :: enum {
 	Chain,              // x0 + y0 and x1 + y1 + its carry -> pieces of concat(x0, x1) + concat(y0, y1), same for -
 	Join_Phis,          // concat of two phis of a block, if they are parts of one number -> the phi of the concats of their arguments
 	Carry_Of_Zeros,     // a carry or overflow of x + K or x - K, out of bits that are all 0 in K -> 0
+	Equal_Difference,   // x - y == 0 -> x == y, x + K == 0 -> x == -K, same for !=
+	Unsigned_Less,      // the borrow out of all bits of x - y -> x < y
+	Signed_Less,        // the last bit of x - y ^ its overflow -> x < y, signed
+	Not_Compare,        // not(x < y) -> y <= x, not(x == y) -> x != y, and so on
+	Less_Or_Equal,      // x < y | x == y -> x <= y, unsigned or signed
 }
 
 @(private, rodata)
@@ -36,6 +41,11 @@ rule_procs := [Rule]Rule_Proc {
 	.Chain              = chain,
 	.Join_Phis          = join_phis,
 	.Carry_Of_Zeros     = carry_of_zeros,
+	.Equal_Difference   = equal_difference,
+	.Unsigned_Less      = unsigned_less,
+	.Signed_Less        = signed_less,
+	.Not_Compare        = not_compare,
+	.Less_Or_Equal      = less_or_equal,
 }
 
 // The rules are applied in these stages, each until none of its rules finds anything. A stage has all rules of the one before it, so at the end
@@ -47,9 +57,11 @@ rule_procs := [Rule]Rule_Proc {
 //   function for one step.
 // - Then phis. Only what is a sum of whole numbers by then says that the phis of its bytes belong together. And of two phis that are one, a part
 //   that turns out to be the same on all ways is not found any more.
-// - Carry_Of_Zeros is last. In x + 0x100, byte by byte, the lowest part is x0 + 0, and its carry is 0. If it was replaced before
+// - Then Carry_Of_Zeros. In x + 0x100, byte by byte, the lowest part is x0 + 0, and its carry is 0. If it was replaced before
 //   the parts are joined, what is left would be x0 and a sum of the other bytes. A part of constants alone, as Carry_Of_Constants has it, is
 //   better left out of the sum: then its result is known.
+// - The rules that make comparisons are last. That of two low parts would hide the borrow that the high parts need to be joined with them. And
+//   of x - 0 it is known by then that nothing is borrowed.
 //
 // They come to an end, as each application makes one of these smaller, and none before it larger:
 // 1. the number of phis, and of additions and subtractions with a carry in, in all blocks,
@@ -68,15 +80,20 @@ rule_procs := [Rule]Rule_Proc {
 // place can be long to write, so they come first. Two rules need this: with Chain a high part and its carry in are gone, and with Join_Phis there is
 // one phi less, however many operations it takes to put the arguments together. No other rule makes a phi. Order and
 // Small_Addend are the only rules that leave 2 and 3 as they are, and both put one operation into the place of another. Equal
-// leaves 2 as it is, and with swapped operands can make 4 larger, but 3 gets smaller. All others write less. A new rule
-// must do so, too. That is why some things are not done here that would do no harm by themselves, see `piece`.
+// leaves 2 as it is, and with swapped operands can make 4 larger, but 3 gets smaller. All others write less, also those that make
+// comparisons: each puts one operation on x and y into the place of two or more. A new rule must do so, too. That is why some things
+// are not done here that would do no harm by themselves, see `piece`.
 @(private, rodata)
-STAGES := [4]bit_set[Rule]{
-	~{.Chain, .Join_Phis, .Carry_Of_Zeros},
-	~{.Join_Phis, .Carry_Of_Zeros},
-	~{.Carry_Of_Zeros},
+STAGES := [5]bit_set[Rule]{
+	~({.Chain, .Join_Phis, .Carry_Of_Zeros} + COMPARISONS),
+	~({.Join_Phis, .Carry_Of_Zeros} + COMPARISONS),
+	~({.Carry_Of_Zeros} + COMPARISONS),
+	~COMPARISONS,
 	~{},
 }
+
+@(private)
+COMPARISONS :: bit_set[Rule]{.Equal_Difference, .Unsigned_Less, .Signed_Less, .Not_Compare, .Less_Or_Equal}
 
 // What a Carry or Overflow asks about can only be replaced by the same operation, which `ssa.replace` makes sure of. So a rule
 // need not think of that to be right. Those that make a value for their answer ask first (`asked_for`), as it
@@ -108,6 +125,10 @@ neutral :: proc(e: ^Engine, id: ssa.Value_Id) {
 	code, bits := op_of(f, id), f.values[id].bits
 	#partial switch code {
 	case .Add, .Sub, .And, .Or, .Xor, .Shl:
+	case .Eq, .Ne, .ULt, .ULe, .SLt, .SLe:
+		// To clear a register and the carry, some code subtracts a value from itself: x < x is that carry.
+		if arg(e, id, 0) == arg(e, id, 1) do instead(e, id, ssa.constant(f, code == .Eq || code == .ULe || code == .SLe ? 1 : 0, 1))
+		return
 	case .Not:
 		if x := arg(e, id, 0); op_of(f, x) == .Not do instead(e, id, arg(e, x, 0))
 		return
@@ -294,7 +315,7 @@ is_commutative :: proc(code: ir.Op_Code) -> bool {
 }
 
 // Whether `id` is x + k, where k is -K for x - K, with any bits above the width. Not with a carry in.
-@(private = "file")
+@(private)
 constant_addend :: proc(e: ^Engine, id: ssa.Value_Id) -> (x: ssa.Value_Id, k: u64, ok: bool) {
 	code := op_of(e.f, id)
 	if (code != .Add && code != .Sub) || e.f.values[id].n_args != 2 do return

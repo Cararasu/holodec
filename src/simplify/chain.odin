@@ -105,7 +105,7 @@ low_part_of :: proc(e: ^Engine, high: ssa.Value_Id) -> (low: ssa.Value_Id, parts
 	return low, .Fit, nil
 }
 
-// How many parts stay apart, once the rules have come to an end.
+// How many parts stay apart, once the rules that join them have come to an end.
 @(private)
 count_not_joined :: proc(e: ^Engine) -> (count: [Not_Joined]int) {
 	for block in e.order {

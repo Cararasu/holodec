@@ -219,6 +219,8 @@ twice :: proc(g: ^Graph) -> int { return 2 }
 TWO_OPERANDS := []ir.Op_Code{.Add, .Sub, .Mul, .UDiv, .URem, .SDiv, .SRem, .And, .Or, .Xor, .Shl, .LShr, .AShr, .Eq, .Ne, .ULt, .ULe, .SLt, .SLe}
 @(private = "file")
 SUMS := []ir.Op_Code{.Add, .Sub}
+@(private = "file")
+COMPARISONS := []ir.Op_Code{.Eq, .Ne, .ULt, .ULe, .SLt, .SLe}
 
 @(private = "file")
 can_swap :: proc(g: ^Graph) -> int {
@@ -293,7 +295,10 @@ cases := [simplify.Rule][]Case{
 		{name = "x | ~0", want = "0xff", make = proc(g: ^Graph) { out(g, do_(g, .Or, x_(g), num(~u64(0), g.n))) }},
 		{name = "x << 0 of another width", make = proc(g: ^Graph) { out(g, do_(g, .Shl, x_(g), num(0, 9))) }},
 		{name = "x op x", codes = TWO_OPERANDS, make = proc(g: ^Graph) { out(g, do_(g, g.op, x_(g), x_(g))) },
-			fires = proc(g: ^Graph) -> int { return g.op == .Sub || g.op == .Xor || g.op == .And || g.op == .Or ? 1 : 0 }},
+			fires = proc(g: ^Graph) -> int { return g.op == .Sub || g.op == .Xor || g.op == .And || g.op == .Or || ir.is_compare(g.op) ? 1 : 0 }},
+		{name = "x compared with x", want = "0x1, 0x0, 0x0, 0x1, 0x0, 0x1", fires = proc(g: ^Graph) -> int { return 6 }, make = proc(g: ^Graph) {
+			for code in COMPARISONS do out(g, do_(g, code, x_(g), x_(g)))
+		}},
 		{name = "x - x", want = "0x0", make = proc(g: ^Graph) { out(g, sub(g, x_(g), x_(g))) }},
 		{name = "x | x", want = "x", make = proc(g: ^Graph) { out(g, do_(g, .Or, x_(g), x_(g))) }},
 		{name = "x - x of an Undefined", make = proc(g: ^Graph) {
@@ -1039,6 +1044,217 @@ cases := [simplify.Rule][]Case{
 		{name = "not of K +- x or x +- y", codes = SUMS, constants = 1, fires = never, make = proc(g: ^Graph) {
 			ask_all(g, do_(g, g.op, k_(g), x_(g)))
 			ask_all(g, do_(g, g.op, x_(g), y_(g)))
+		}},
+	},
+	.Equal_Difference = {
+		{name = "x - y op 0", codes = {.Eq, .Ne}, make = proc(g: ^Graph) { out(g, do_(g, g.op, sub(g, x_(g), y_(g)), num(0, g.n))) }},
+		{name = "x - y == 0 and x - y != 0", want = "eq(x, y), ne(x, y)", fires = twice, make = proc(g: ^Graph) {
+			for code in COMPARISONS[:2] do out(g, do_(g, code, sub(g, x_(g), y_(g)), num(0, g.n)))
+		}},
+		{name = "x - K op 0", codes = {.Eq, .Ne}, constants = 1, make = proc(g: ^Graph) { out(g, do_(g, g.op, sub(g, x_(g), k_(g)), num(0, g.n))) }},
+		{name = "x + K op 0", codes = {.Eq, .Ne}, constants = 1, make = proc(g: ^Graph) { out(g, do_(g, g.op, add(g, x_(g), k_(g)), num(0, g.n))) }},
+		{name = "K - y op 0", codes = {.Eq, .Ne}, constants = 1, make = proc(g: ^Graph) { out(g, do_(g, g.op, sub(g, k_(g), y_(g)), num(0, g.n))) }},
+		{name = "with a constant", constants = 1, want = "eq(x, 0x3), eq(x, 0xfd), eq(0x3, x)",
+			fires = proc(g: ^Graph) -> int { return 3 }, make = proc(g: ^Graph) {
+			for v in ([]V{sub(g, x_(g), k_(g)), add(g, x_(g), k_(g)), sub(g, k_(g), x_(g))}) do out(g, is_zero(g, v))
+		}},
+		{name = "the difference is used, too", want = "eq(x, y), sub(x, y)", make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			out(g, is_zero(g, difference))
+			out(g, difference)
+		}},
+		{name = "all other questions stay", codes = {.Eq, .Ne}, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			ask_all(g, difference)
+			out(g, do_(g, g.op, difference, num(0, g.n)))
+			if g.n > 1 do out(g, piece(g, difference, u64(g.n) - 1, 1))
+		}},
+		{name = "of an Undefined", make = proc(g: ^Graph) {
+			u := do_(g, .Undefined, bits = g.n)
+			out(g, u)
+			out(g, is_zero(g, sub(g, u, y_(g))))
+		}},
+		{name = "in a later block, where x and y are others", make = proc(g: ^Graph) {
+			set(g, p_(g), sub(g, x_(g), y_(g)))
+			set(g, x_(g), do_(g, .Not, x_(g)))
+			set(g, y_(g), x_(g))
+			branch(g, 2, c_(g))
+			set(g, y_(g), num(1, g.n))
+			next_instruction(g)
+			out(g, is_zero(g, p_(g)))
+		}},
+		{name = "not with a borrow in", codes = {.Eq, .Ne}, constants = 1, fires = never, make = proc(g: ^Graph) {
+			for c in ([]V{c_(g), num(0), num(1)}) {
+				for sum in ([]V{sub(g, x_(g), y_(g), c), sub(g, x_(g), k_(g), c), add(g, x_(g), k_(g), c)}) do out(g, do_(g, g.op, sum, num(0, g.n)))
+			}
+		}},
+		{name = "x - y == K only for 0", codes = {.Eq, .Ne}, constants = 1,
+			fires = proc(g: ^Graph) -> int { return g.k[0] == 0 ? 2 : 0 }, make = proc(g: ^Graph) {
+			out(g, do_(g, g.op, sub(g, x_(g), y_(g)), k_(g)))
+			out(g, do_(g, g.op, add(g, x_(g), num(1, g.n)), k_(g)))
+		}},
+		{name = "not x + y == 0", codes = {.Eq, .Ne}, fires = never, make = proc(g: ^Graph) { out(g, do_(g, g.op, add(g, x_(g), y_(g)), num(0, g.n))) }},
+		{name = "not K + x == 0", codes = {.Eq, .Ne}, constants = 1, fires = never, make = proc(g: ^Graph) { // before Order
+			out(g, do_(g, g.op, add(g, k_(g), x_(g)), num(0, g.n)))
+		}},
+		{name = "not x - y == z", codes = {.Eq, .Ne}, fires = never, make = proc(g: ^Graph) { out(g, do_(g, g.op, sub(g, x_(g), y_(g)), p_(g))) }},
+		{name = "not less than 0", codes = {.ULt, .ULe, .SLt, .SLe, .Xor, .Or}, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, g.op, sub(g, x_(g), y_(g)), num(0, g.n)))
+		}},
+		{name = "not x op y == 0", codes = {.Xor, .And, .Or, .Mul}, constants = 1, fires = never, make = proc(g: ^Graph) {
+			for y in ([]V{y_(g), k_(g)}) do out(g, is_zero(g, do_(g, g.op, x_(g), y)))
+		}},
+		{name = "not a piece of the difference", least = 2, fires = never, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			out(g, is_zero(g, piece(g, difference, 0, g.n - 1)))
+			out(g, is_zero(g, piece(g, difference, 1, g.n - 1)))
+		}},
+	},
+	.Unsigned_Less = {
+		{name = "the borrow of x - y", want = "ult(x, y)", make = proc(g: ^Graph) { out(g, carry_of(g, sub(g, x_(g), y_(g)))) }},
+		{name = "with a constant", constants = 1, want = "ult(x, 0x3), ult(0x3, x)", fires = twice, make = proc(g: ^Graph) {
+			out(g, carry_of(g, sub(g, x_(g), k_(g))))
+			out(g, carry_of(g, sub(g, k_(g), x_(g))))
+		}},
+		{name = "all that asks", make = proc(g: ^Graph) { // but only one is out of all bits
+			difference := sub(g, x_(g), y_(g))
+			out(g, difference)
+			ask_all(g, difference)
+			out(g, is_zero(g, difference))
+		}},
+		{name = "x - x", make = proc(g: ^Graph) { out(g, carry_of(g, sub(g, x_(g), x_(g)))) }},
+		{name = "of an Undefined", make = proc(g: ^Graph) {
+			u := do_(g, .Undefined, bits = g.n)
+			out(g, u)
+			out(g, carry_of(g, sub(g, u, y_(g))))
+		}},
+		{name = "not a borrow from inside", least = 2, fires = never, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			for i in 1 ..< u64(g.n) do if is_asked(g.n, i) do out(g, do_(g, .Carry, difference, imm = i))
+			out(g, do_(g, .Overflow, difference))
+		}},
+		{name = "not with a borrow in", constants = 1, fires = never, make = proc(g: ^Graph) {
+			for c in ([]V{c_(g), num(0), num(1)}) do for y in ([]V{y_(g), k_(g)}) do out(g, carry_of(g, sub(g, x_(g), y, c)))
+		}},
+		{name = "not the carry of a sum", constants = 1, fires = never, make = proc(g: ^Graph) {
+			for y in ([]V{y_(g), k_(g)}) do out(g, carry_of(g, add(g, x_(g), y)))
+		}},
+	},
+	.Signed_Less = {
+		{name = "the sign of x - y ^ its overflow", least = 2, want = "slt(x, y), slt(x, y)", fires = twice, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			sign, overflow := piece(g, difference, u64(g.n) - 1, 1), do_(g, .Overflow, difference)
+			out(g, do_(g, .Xor, sign, overflow))
+			out(g, do_(g, .Xor, overflow, sign))
+		}},
+		{name = "with a constant", least = 2, constants = 1, want = "slt(x, 0x3), slt(0x3, x)", fires = twice, make = proc(g: ^Graph) {
+			for v in ([]V{sub(g, x_(g), k_(g)), sub(g, k_(g), x_(g))}) do out(g, do_(g, .Xor, piece(g, v, u64(g.n) - 1, 1), do_(g, .Overflow, v)))
+		}},
+		{name = "all that asks", least = 2, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			sign, overflow := piece(g, difference, u64(g.n) - 1, 1), do_(g, .Overflow, difference)
+			for v in ([]V{difference, sign, overflow, do_(g, .Xor, sign, overflow), is_zero(g, difference)}) do out(g, v)
+			ask_all(g, difference)
+		}},
+		{name = "not of a sum", least = 2, constants = 1, fires = never, make = proc(g: ^Graph) {
+			for y in ([]V{y_(g), k_(g)}) {
+				sum := add(g, x_(g), y)
+				out(g, do_(g, .Xor, piece(g, sum, u64(g.n) - 1, 1), do_(g, .Overflow, sum)))
+			}
+		}},
+		{name = "not with a borrow in", least = 2, constants = 1, fires = never, make = proc(g: ^Graph) {
+			for c in ([]V{c_(g), num(0), num(1)}) do for y in ([]V{y_(g), k_(g)}) {
+				difference := sub(g, x_(g), y, c)
+				out(g, do_(g, .Xor, piece(g, difference, u64(g.n) - 1, 1), do_(g, .Overflow, difference)))
+			}
+		}},
+		{name = "not with another bit", least = 2, fires = never, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			for i in 0 ..< u64(g.n) - 1 do if i < 2 || i + 3 > u64(g.n) do out(g, do_(g, .Xor, piece(g, difference, i, 1), do_(g, .Overflow, difference)))
+		}},
+		{name = "not of two differences", least = 2, fires = never, make = proc(g: ^Graph) {
+			a, b := sub(g, x_(g), y_(g)), sub(g, y_(g), x_(g))
+			out(g, do_(g, .Xor, piece(g, a, u64(g.n) - 1, 1), do_(g, .Overflow, b)))
+			out(g, do_(g, .Xor, do_(g, .Overflow, a), piece(g, b, u64(g.n) - 1, 1)))
+			out(g, do_(g, .Xor, piece(g, x_(g), u64(g.n) - 1, 1), do_(g, .Overflow, a)))
+		}},
+		{name = "not something else for one of them", least = 2, fires = never, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			sign, overflow := piece(g, difference, u64(g.n) - 1, 1), do_(g, .Overflow, difference)
+			for v in ([]V{c_(g), carry_of(g, difference), is_zero(g, difference), sign}) do out(g, do_(g, .Xor, v, sign))
+			for v in ([]V{c_(g), carry_of(g, difference), is_zero(g, difference), overflow}) do out(g, do_(g, .Xor, overflow, v))
+		}},
+		{name = "not another operation on them", least = 2, codes = {.And, .Or, .Eq, .Ne, .Add}, fires = never, make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g))
+			out(g, do_(g, g.op, piece(g, difference, u64(g.n) - 1, 1), do_(g, .Overflow, difference)))
+		}},
+	},
+	.Not_Compare = {
+		{name = "not(x op y)", codes = COMPARISONS, make = proc(g: ^Graph) { out(g, do_(g, .Not, do_(g, g.op, x_(g), y_(g)))) }},
+		{name = "not(x op K) and not(K op x)", codes = COMPARISONS, constants = 1, fires = twice, make = proc(g: ^Graph) {
+			out(g, do_(g, .Not, do_(g, g.op, x_(g), k_(g))))
+			out(g, do_(g, .Not, do_(g, g.op, k_(g), x_(g))))
+		}},
+		{name = "each of them", want = "ne(x, y), eq(x, y), ule(y, x), ult(y, x), sle(y, x), slt(y, x)",
+			fires = proc(g: ^Graph) -> int { return 6 }, make = proc(g: ^Graph) {
+			for code in COMPARISONS do out(g, do_(g, .Not, do_(g, code, x_(g), y_(g))))
+		}},
+		{name = "the comparison is used, too", want = "ult(x, y), ule(y, x)", make = proc(g: ^Graph) {
+			less := do_(g, .ULt, x_(g), y_(g))
+			out(g, less)
+			out(g, do_(g, .Not, less))
+		}},
+		{name = "not not (x op y)", codes = COMPARISONS, fires = twice, make = proc(g: ^Graph) {
+			out(g, do_(g, .Not, do_(g, .Not, do_(g, g.op, x_(g), y_(g)))))
+		}},
+		{name = "not of something else", codes = {.And, .Or, .Xor, .Add, .Sub}, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .Not, do_(g, g.op, x_(g), y_(g))))
+			out(g, do_(g, .Not, c_(g)))
+			out(g, do_(g, .Not, piece(g, x_(g), 0, 1)))
+			out(g, do_(g, .Not, do_(g, .Carry, do_(g, .Sub, x_(g), y_(g)), imm = 1)))
+			out(g, do_(g, .Not, do_(g, g.op, c_(g), do_(g, .ULt, x_(g), y_(g)))))
+		}},
+		{name = "not another operation on it", codes = COMPARISONS, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .Neg, do_(g, g.op, x_(g), y_(g))))
+		}},
+	},
+	.Less_Or_Equal = {
+		{name = "in any order", codes = {.ULt, .SLt}, fires = proc(g: ^Graph) -> int { return 4 }, make = proc(g: ^Graph) {
+			for i in 0 ..< 4 {
+				less := do_(g, g.op, x_(g), y_(g))
+				equal := i & 1 == 0 ? do_(g, .Eq, x_(g), y_(g)) : do_(g, .Eq, y_(g), x_(g))
+				out(g, i & 2 == 0 ? do_(g, .Or, less, equal) : do_(g, .Or, equal, less))
+			}
+		}},
+		{name = "both of them", want = "ule(x, y), sle(x, y)", fires = twice, make = proc(g: ^Graph) {
+			for code in ([]ir.Op_Code{.ULt, .SLt}) do out(g, do_(g, .Or, do_(g, .Eq, y_(g), x_(g)), do_(g, code, x_(g), y_(g))))
+		}},
+		{name = "with a constant", codes = {.ULt, .SLt}, constants = 1, fires = twice, make = proc(g: ^Graph) {
+			out(g, do_(g, .Or, do_(g, g.op, x_(g), k_(g)), do_(g, .Eq, x_(g), k_(g))))
+			out(g, do_(g, .Or, do_(g, g.op, k_(g), x_(g)), do_(g, .Eq, x_(g), k_(g))))
+		}},
+		{name = "each result is used", want = "ult(x, y), eq(x, y), ule(x, y)", make = proc(g: ^Graph) {
+			less, equal := do_(g, .ULt, x_(g), y_(g)), do_(g, .Eq, x_(g), y_(g))
+			for v in ([]V{less, equal, do_(g, .Or, less, equal)}) do out(g, v)
+		}},
+		{name = "not of other values", codes = {.ULt, .SLt}, constants = 1, fires = never, make = proc(g: ^Graph) {
+			less := do_(g, g.op, x_(g), y_(g))
+			x, y, p, k := x_(g), y_(g), p_(g), k_(g)
+			for pair in ([][2]V{{x, p}, {p, y}, {y, p}, {p, x}, {x, x}, {y, y}, {x, k}, {k, y}}) {
+				out(g, do_(g, .Or, less, do_(g, .Eq, pair[0], pair[1])))
+				out(g, do_(g, .Or, do_(g, .Eq, pair[0], pair[1]), less))
+			}
+		}},
+		{name = "not another comparison for the first", codes = {.ULe, .SLe, .Ne, .Eq}, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .Or, do_(g, g.op, x_(g), y_(g)), do_(g, .Eq, x_(g), y_(g))))
+			out(g, do_(g, .Or, do_(g, .Eq, x_(g), y_(g)), do_(g, g.op, x_(g), y_(g))))
+		}},
+		{name = "not another comparison for the second", codes = {.ULe, .SLe, .Ne, .ULt, .SLt}, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .Or, do_(g, .ULt, x_(g), y_(g)), do_(g, g.op, x_(g), y_(g))))
+			out(g, do_(g, .Or, do_(g, .SLt, x_(g), y_(g)), c_(g)))
+		}},
+		{name = "not another operation on them", codes = {.And, .Xor, .Eq}, fires = never, make = proc(g: ^Graph) {
+			for less in ([]ir.Op_Code{.ULt, .SLt}) do out(g, do_(g, g.op, do_(g, less, x_(g), y_(g)), do_(g, .Eq, x_(g), y_(g))))
 		}},
 	},
 }
@@ -2059,7 +2275,7 @@ simplify_rules_chain_with_others :: proc(t: ^testing.T) {
 			out(g, zero)
 			out(g, carry_of(g, v[3]))
 			out(g, do_(g, .Xor, piece(g, v[3], 7, 1), do_(g, .Overflow, v[3])))
-		}, want = "eq(sub(long, 0x12345678), 0x0), carry32(sub(long, 0x12345678)), xor(sub(long, 0x12345678)[31:1], overflow(sub(long, 0x12345678)))"},
+		}, want = "eq(long, 0x12345678), ult(long, 0x12345678), slt(long, 0x12345678)"},
 		{make = proc(g: ^Graph) { // adiw, adc, adc
 			x := of(g, long(g))
 			low := add(g, do_(g, .Concat, x[0], x[1]), num(0x3F, 16))
@@ -2156,13 +2372,15 @@ simplify_rules_none :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// To count the parts that stay apart needs memory, too, after all rules are done. Here the last piece of it is for that.
+// To count the parts that stay apart needs memory, too: here as many high parts look at one carry once more. Without the rules for comparisons
+// nothing comes after it, so the last piece of memory is for that.
 @(test)
 simplify_rules_count_without_memory :: proc(t: ^testing.T) {
 	g := Graph{n = 8}
 	graph_init(&g)
 	low := add(&g, x_(&g), y_(&g))
-	for i in 0 ..< 200 do out(&g, add(&g, p_(&g), num(u64(i), 8), carry_of(&g, low)))
+	carry := carry_of(&g, low)
+	for i in 0 ..< 100 do out(&g, add(&g, do_(&g, .Xor, low, num(u64(i), 8)), p_(&g), carry))
 	finish(&g)
 	calls := 0
 	for i in 0 ..< 2 {
@@ -2170,10 +2388,11 @@ simplify_rules_count_without_memory :: proc(t: ^testing.T) {
 		defer made_up_destroy(&m)
 		if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
 		failing := Failing_Allocator{backing = context.allocator, fail_at = i == 0 ? max(int) : calls}
-		stats, err := simplify.simplify(m.f, {failing_allocator_proc, &failing})
+		stats, err := simplify.simplify(m.f, {failing_allocator_proc, &failing}, rules = {.Chain})
 		calls = failing.calls
 		testing.expect_value(t, err, i == 0 ? ssa.Edit_Error.None : .Out_Of_Memory)
-		testing.expect(t, stats.applied[.Chain] == 1 && made_up_valid(t, &m) && failing.alive == 0)
+		if i == 0 do testing.expect_value(t, stats.not_joined, #partial [simplify.Not_Joined]int{.Late_Operand = 100})
+		testing.expect(t, stats.applied == {} && made_up_valid(t, &m) && failing.alive == 0)
 	}
 	free_all(context.temp_allocator)
 }
@@ -2254,6 +2473,286 @@ simplify_rules_chain_is_linear :: proc(t: ^testing.T) {
 		large := work_for(t, way, 4 * n)
 		log.infof("chains, %v: work %d and %d for %d and %d steps, with the building %v and %v", way, small, large, n, 4 * n, time.tick_diff(since, between), time.tick_since(between))
 		testing.expectf(t, small > n && large < 5 * small, "%v: %d for %d steps, %d for %d", way, small, n, large, 4 * n)
+		free_all(context.temp_allocator)
+	}
+}
+
+// --- comparisons --------------------------------------------------------------------------------
+
+// What the rules rest on, with numbers that have no end: a borrow comes out of all bits if the difference is below 0, and it overflows if it is no
+// number of n bits with a sign. That has nothing to do with how `ir.eval` and `ir.carries` find these.
+@(test)
+simplify_rules_flags_of_differences :: proc(t: ^testing.T) {
+	random := rand.create(20261229)
+	context.random_generator = rand.default_random_generator(&random)
+	check :: proc(t: ^testing.T, x, y: u64, n: u8) -> bool {
+		compare :: proc(code: ir.Op_Code, x, y: u64, n: u8) -> bool { return (ir.eval(code, x, y, 0, n) or_else 2) == 1 }
+		signed :: proc(v: u64, n: u8) -> i128 { return v >> (n - 1) & 1 == 1 ? i128(v) - i128(1) << n : i128(v) }
+		difference, signed_difference := i128(x) - i128(y), signed(x, n) - signed(y, n)
+		half := i128(1) << (n - 1)
+		borrow, overflow := difference < 0, signed_difference < -half || signed_difference >= half
+		bits := u64(difference & (i128(1) << n - 1))
+		sign := bits >> (n - 1) & 1 == 1
+
+		c := ir.carries(.Sub, x, y, (ir.eval(.Sub, x, y, 0, n) or_else 0) & ir.mask(n))
+		ok := (ir.eval_carry(c, u64(n)) == 1) == borrow
+		if n > 1 do ok &&= (ir.eval_overflow(c, n) == 1) == overflow
+		ok &&= compare(.Eq, x, y, n) == (bits == 0) && compare(.Ne, x, y, n) == (bits != 0)
+		ok &&= compare(.ULt, x, y, n) == borrow && compare(.SLt, x, y, n) == (sign != overflow)
+		// x + K is 0 for x = -K.
+		sum := (i128(x) + i128(y)) % (i128(1) << n)
+		ok &&= compare(.Eq, x, -y & ir.mask(n), n) == (sum == 0)
+		ok &&= compare(.ULe, x, y, n) == (borrow || bits == 0) && compare(.SLe, x, y, n) == (sign != overflow || bits == 0)
+		for pair in ([][2]ir.Op_Code{{.ULt, .ULe}, {.SLt, .SLe}}) do ok &&= compare(pair[0], x, y, n) != compare(pair[1], y, x, n)
+		return testing.expectf(t, ok, "0x%x and 0x%x of %d bits", x, y, n)
+	}
+	for n in u8(1) ..= 6 do for x in 0 ..< u64(1) << n do for y in 0 ..< u64(1) << n do if !check(t, x, y, n) do return
+	for n in ([]u8{8, 16, 32, 33, 63, 64}) do for _ in 0 ..< 20000 {
+		x := random_value(n)
+		y := rand.int_max(4) == 0 ? (x + rand.uint64() % 3 - 1) & ir.mask(n) : random_value(n)
+		if !check(t, x, y, n) do return
+	}
+}
+
+// The flags of a comparison of two numbers in parts, as cp and cpc set them.
+@(private = "file")
+Flags_Of :: struct {
+	borrow, zero, less: V, // `less` is with signs
+	last:               V,
+}
+
+@(private = "file")
+compare_parts :: proc(g: ^Graph, a, b: []V) -> (f: Flags_Of) {
+	for x, i in a {
+		f.last = sub(g, x, b[i], f.borrow)
+		f.borrow = carry_of(g, f.last)
+		f.zero = i == 0 ? is_zero(g, f.last) : do_(g, .And, is_zero(g, f.last), f.zero)
+	}
+	if n := f.last.bits; n > 1 do f.less = do_(g, .Xor, piece(g, f.last, u64(n) - 1, 1), do_(g, .Overflow, f.last))
+	return
+}
+
+// All rules on the flags of numbers of one and more parts.
+@(test)
+simplify_rules_comparisons_with_others :: proc(t: ^testing.T) {
+	Example :: struct {
+		make:       proc(g: ^Graph),
+		want:       string,
+		not_joined: [simplify.Not_Joined]int,
+	}
+	no :: proc(g: ^Graph, v: V) -> V { return do_(g, .Not, v) }
+	any_of :: proc(g: ^Graph, a, b: V) -> V { return do_(g, .Or, a, b) }
+	K :: proc(v: u64) -> V { return num(v, 8) }
+	for x, i in ([]Example{
+		// The borrow of the low part must not become a comparison before the parts are joined.
+		{make = proc(g: ^Graph) {
+			f := compare_parts(g, {x_(g), p_(g)}, {y_(g), q_(g)})
+			for v in ([]V{f.borrow, no(g, f.borrow), f.zero, no(g, f.zero), f.less, no(g, f.less)}) do out(g, v)
+		}, want = "ult(concat(x, p), concat(y, q)), ule(concat(y, q), concat(x, p)), " +
+			"eq(concat(x, p), concat(y, q)), ne(concat(x, p), concat(y, q)), " +
+			"slt(concat(x, p), concat(y, q)), sle(concat(y, q), concat(x, p))"},
+		// As other machines have it: jbe, ja, jle, jg.
+		{make = proc(g: ^Graph) {
+			f := compare_parts(g, {x_(g)}, {y_(g)})
+			for pair in ([][2]V{{f.borrow, f.zero}, {f.zero, f.less}}) {
+				out(g, any_of(g, pair[0], pair[1]))
+				out(g, no(g, any_of(g, pair[0], pair[1])))
+			}
+		}, want = "ule(x, y), ult(y, x), sle(x, y), slt(y, x)"},
+		// More than half of the range: once nothing asks for the borrow any more, x - 0x90 is x + 0x70.
+		{make = proc(g: ^Graph) {
+			f := compare_parts(g, {x_(g)}, {K(0x90)})
+			for v in ([]V{f.zero, f.borrow, f.less, any_of(g, f.zero, f.borrow), any_of(g, f.less, f.zero), f.last}) do out(g, v)
+		}, want = "eq(x, 0x90), ult(x, 0x90), slt(x, 0x90), ule(x, 0x90), sle(x, 0x90), add(x, 0x70)"},
+		{make = proc(g: ^Graph) {
+			out(g, is_zero(g, sub(g, x_(g), K(0x90))))
+			out(g, is_zero(g, add(g, x_(g), K(0x90))))
+			out(g, no(g, is_zero(g, add(g, K(1), x_(g)))))
+		}, want = "eq(x, 0x90), eq(x, 0x70), ne(x, 0xff)"},
+		// The constant on the other side.
+		{make = proc(g: ^Graph) {
+			f := compare_parts(g, {K(5)}, {x_(g)})
+			for v in ([]V{f.zero, no(g, f.zero), f.borrow, no(g, f.borrow), any_of(g, f.borrow, f.zero), do_(g, .Eq, K(0), sub(g, x_(g), y_(g)))}) do out(g, v)
+		}, want = "eq(x, 0x5), ne(x, 0x5), ult(0x5, x), ule(x, 0x5), ule(0x5, x), eq(x, y)"},
+		// Nothing is borrowed by x - 0 and x - x, and x - 0 does not overflow.
+		{make = proc(g: ^Graph) {
+			for y in ([]V{K(0), x_(g)}) {
+				f := compare_parts(g, {x_(g)}, {y})
+				for v in ([]V{f.zero, f.borrow, f.less}) do out(g, v)
+			}
+		}, want = "eq(x, 0x0), 0x0, x[7:1], 0x1, 0x0, 0x0"},
+		// A single bit.
+		{make = proc(g: ^Graph) {
+			f := compare_parts(g, {c_(g)}, {register(g, "d", 1)})
+			for v in ([]V{f.zero, f.borrow, no(g, f.borrow)}) do out(g, v)
+		}, want = "eq(c, d), ult(c, d), ule(d, c)"},
+		// All else that asks about the difference stays, and so does the difference.
+		{make = proc(g: ^Graph) {
+			f := compare_parts(g, {x_(g)}, {y_(g)})
+			for v in ([]V{do_(g, .Carry, f.last, imm = 4), f.borrow, do_(g, .Overflow, f.last), f.less, f.last}) do out(g, v)
+		}, want = "carry4(sub(x, y)), ult(x, y), overflow(sub(x, y)), slt(x, y), sub(x, y)"},
+		// Nor is there a comparison with a borrow in, or of another number than 0.
+		{make = proc(g: ^Graph) {
+			difference := sub(g, x_(g), y_(g), c_(g))
+			for v in ([]V{carry_of(g, difference), is_zero(g, difference), do_(g, .Eq, sub(g, x_(g), y_(g)), K(1))}) do out(g, v)
+		}, want = "carry8(sub(x, y, c)), eq(sub(x, y, c), 0x0), eq(sub(x, y), 0x1)"},
+		// Parts that stay apart are counted, though the borrow between them is a comparison in the end.
+		{make = proc(g: ^Graph) {
+			low := sub(g, x_(g), y_(g))
+			out(g, sub(g, do_(g, .Mul, low, x_(g)), y_(g), carry_of(g, low)))
+		}, want = "sub(mul(sub(x, y), x), y, ult(x, y))", not_joined = #partial {.Late_Operand = 1}},
+		// But not if it is known that nothing is borrowed: then they are no parts.
+		{make = proc(g: ^Graph) {
+			low := sub(g, x_(g), K(0))
+			out(g, sub(g, do_(g, .Mul, low, x_(g)), y_(g), carry_of(g, low)))
+		}, want = "sub(mul(x, x), y)"},
+	}) {
+		g := Graph{n = 8}
+		graph_init(&g)
+		x.make(&g)
+		finish(&g)
+		forms: [Ssa_Version]Made_Up
+		defer for &m in forms do made_up_destroy(&m)
+		for &m in forms do if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		f := forms[.Simplified].f
+		stats, err := simplify.simplify(f)
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &forms[.Simplified]))
+		testing.expectf(t, outputs_text(f) == x.want, "%d: %s", i, outputs_text(f))
+		testing.expectf(t, stats.not_joined == x.not_joined, "%d: %v", i, stats.not_joined)
+		walk: Two_Forms_Walk
+		difference := walk_made_up(&forms[.Plain], &forms[.Simplified], &walk, 200, 10)
+		testing.expectf(t, difference == "", "%d: %s", i, difference)
+	}
+	free_all(context.temp_allocator)
+}
+
+// A flag is the comparison then, by its name and with the address of the instruction that has set it, or it is gone if nothing has used it.
+@(test)
+simplify_rules_comparison_places :: proc(t: ^testing.T) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	names := [?]string{"zf", "cf", "sf", "vf"}
+	flags: [4]V
+	for &v, i in flags do v = register(&g, names[i], 1)
+	next_instruction(&g)
+	compare := compare_parts(&g, {x_(&g)}, {y_(&g)})
+	for v, i in ([]V{compare.zero, compare.borrow, compare.less, do_(&g, .Overflow, compare.last)}) do set(&g, flags[i], v)
+	next_instruction(&g)
+	branch(&g, 4, do_(&g, .Not, flags[0]))
+	branch(&g, 4, do_(&g, .Or, flags[1], flags[2]))
+	for v in flags do set(&g, v, num(0))
+	finish(&g)
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	f := m.f
+	stats, err := simplify.simplify(f)
+	testing.expect(t, err == .None && made_up_valid(t, &m))
+	testing.expect_value(t, stats.applied, #partial [simplify.Rule]int{.Equal_Difference = 1, .Unsigned_Less = 1, .Signed_Less = 1, .Not_Compare = 1})
+	for want, i in ([]string{"", "ult(x, y)", "slt(x, y)", ""}) {
+		place, found := ssa.find_place(f, .Write, MADE_UP_START + 1, flags[i].reg)
+		testing.expect(t, found)
+		if want == "" { // the branch has a comparison of its own
+			testing.expect_value(t, place.gone, ssa.Pass.Unused)
+			continue
+		}
+		v := f.values[place.value]
+		testing.expect(t, place.gone == .None && place.offset == 0 && place.bits == 1)
+		testing.expect_value(t, value_text(f, place.value), want)
+		testing.expect(t, v.addr == MADE_UP_START + 1 && v.reg == flags[i].reg)
+	}
+	conditions := 0
+	for &b in f.blocks do if b.term.kind == .Branch && b.term.addr == MADE_UP_START + 2 {
+		conditions += 1
+		testing.expect_value(t, value_text(f, b.term.args[0]), "ne(x, y)")
+		testing.expect_value(t, f.values[b.term.args[0]].addr, MADE_UP_START + 2)
+	}
+	testing.expect_value(t, conditions, 1)
+	free_all(context.temp_allocator)
+}
+
+// Of numbers in parts, the difference of the whole ones is where that of the low parts was, in the first instruction. The
+// flags are set by the last one, and so are the comparisons that they become.
+@(test)
+simplify_rules_comparison_places_of_parts :: proc(t: ^testing.T) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	names := [?]string{"zf", "cf", "sf"}
+	flags: [3]V
+	for &v, i in flags do v = register(&g, names[i], 1)
+	low, high := register(&g, "low", 8), register(&g, "high", 8)
+
+	difference := sub(&g, x_(&g), y_(&g)) // cp
+	zero, borrow := is_zero(&g, difference), carry_of(&g, difference)
+	set(&g, low, difference)
+	set(&g, flags[0], zero)
+	set(&g, flags[1], borrow)
+	next_instruction(&g)
+
+	difference = sub(&g, p_(&g), q_(&g), flags[1]) // cpc
+	zero, borrow = do_(&g, .And, is_zero(&g, difference), flags[0]), carry_of(&g, difference)
+	less := do_(&g, .Xor, piece(&g, difference, 7, 1), do_(&g, .Overflow, difference))
+	set(&g, high, difference)
+	for v, i in ([]V{zero, borrow, less}) do set(&g, flags[i], v)
+	next_instruction(&g)
+	finish(&g)
+
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	f := m.f
+	_, err := simplify.simplify(f)
+	testing.expect(t, err == .None && made_up_valid(t, &m))
+	Expected :: struct {
+		reg:  V,
+		set:  u64, // by which instruction
+		at:   u64, // where the value is computed
+		want: string,
+	}
+	for x in ([]Expected{
+		{low, 0, 0, "sub(concat(x, p), concat(y, q))"},
+		{high, 1, 0, "sub(concat(x, p), concat(y, q))"},
+		{flags[0], 1, 1, "eq(concat(x, p), concat(y, q))"},
+		{flags[1], 1, 1, "ult(concat(x, p), concat(y, q))"},
+		{flags[2], 1, 1, "slt(concat(x, p), concat(y, q))"},
+	}) {
+		place, found := ssa.find_place(f, .Write, MADE_UP_START + x.set, x.reg.reg)
+		if !testing.expect(t, found && place.gone == .None) do continue
+		testing.expect_value(t, value_text(f, place.value), x.want)
+		testing.expect_value(t, f.values[place.value].addr, MADE_UP_START + x.at)
+	}
+	free_all(context.temp_allocator)
+}
+
+// The time grows with the length of the code: for comparisons one after the other, and for one value that is compared with many.
+@(test)
+simplify_rules_comparisons_are_linear :: proc(t: ^testing.T) {
+	work_for :: proc(t: ^testing.T, one_value: bool, n: int) -> (work: int) {
+		g := Graph{n = 32}
+		graph_init(&g)
+		x, y, less, all := x_(&g), y_(&g), register(&g, "less", 1), register(&g, "all", 1)
+		for i in 0 ..< n {
+			f := compare_parts(&g, {x}, {one_value ? num(u64(i) + 1, 32) : y})
+			set(&g, less, do_(&g, .Not, do_(&g, .Or, i % 2 == 0 ? f.borrow : f.less, f.zero)))
+			set(&g, all, do_(&g, .Xor, all, less))
+			if !one_value do set(&g, x, do_(&g, .Mul, x, y))
+			next_instruction(&g)
+		}
+		finish(&g)
+		m: Made_Up
+		defer made_up_destroy(&m)
+		if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		stats, err := simplify.simplify(m.f)
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &m))
+		testing.expect_value(t, stats.applied, #partial [simplify.Rule]int{
+			.Equal_Difference = n, .Unsigned_Less = (n + 1) / 2, .Signed_Less = n / 2, .Less_Or_Equal = n, .Not_Compare = n,
+		})
+		return stats.work
+	}
+	for one_value in ([]bool{false, true}) {
+		small, large := work_for(t, one_value, 500), work_for(t, one_value, 2000)
+		log.infof("comparisons, one value %v: work %d and %d", one_value, small, large)
+		testing.expectf(t, small > 500 && large < 5 * small, "%d for 500, %d for 2000", small, large)
 		free_all(context.temp_allocator)
 	}
 }
@@ -3364,6 +3863,16 @@ random_function :: proc(g: ^Graph, several: bool, parts := false) {
 	finish(g)
 }
 
+// Only registers are still there in the next instruction, so some of the values get one.
+@(private = "file")
+keep_some :: proc(g: ^Graph, made: ^[dynamic]V) {
+	for v in made do for r, i in g.regs do if i > 0 && r.bits == v.bits && rand.int_max(2) == 0 {
+		append(&g.now, ir.Op{code = .Copy, dst = ir.reg(arch.Reg_Id(i), r.bits), a = v})
+		break
+	}
+	clear(made)
+}
+
 // Sums in parts of any widths, most of them with the carry of the part below them, with questions about any carries, operands that are
 // computed too late, two high parts with one low part, and the sums of one chain in the next one. With `several`, also over several
 // instructions, with stores and branches in between.
@@ -3378,13 +3887,6 @@ random_chains :: proc(g: ^Graph, several: bool) {
 	last, parts: int
 	bits: [MOST]u8
 	before, sums: [MOST]V // those of the chain before this one
-	keep :: proc(g: ^Graph, made: ^[dynamic]V) {
-		for v in made do for r, i in g.regs do if i > 0 && r.bits == v.bits && rand.int_max(2) == 0 {
-			append(&g.now, ir.Op{code = .Copy, dst = ir.reg(arch.Reg_Id(i), r.bits), a = v})
-			break
-		}
-		clear(made)
-	}
 	for _ in 0 ..< (several ? 1 + rand.int_max(3) : 1 + rand.int_max(2)) {
 		last = parts
 		again := last > 0 && rand.int_max(2) == 0 // on the results of the one before it
@@ -3418,7 +3920,7 @@ random_chains :: proc(g: ^Graph, several: bool) {
 			carry = do_(g, .Carry, sum, imm = rand.int_max(20) == 0 ? 1 + u64(rand.int_max(int(bits[i]))) : u64(bits[i]))
 			if several && rand.int_max(3) == 0 && i + 1 < parts {
 				// Only registers are still there in the next instruction.
-				keep(g, &made)
+				keep_some(g, &made)
 				set(g, ir.reg(1, 1), carry)
 				carry = ir.reg(1, 1)
 				if zero.kind != .None {
@@ -3437,11 +3939,11 @@ random_chains :: proc(g: ^Graph, several: bool) {
 		before = sums
 		if several {
 			before = {}
-			keep(g, &made)
+			keep_some(g, &made)
 			next_instruction(g)
 		}
 	}
-	keep(g, &made)
+	keep_some(g, &made)
 	// A branch can lead up to two instructions further than there were.
 	next_instruction(g)
 	next_instruction(g)
@@ -3516,6 +4018,72 @@ random_loops :: proc(g: ^Graph) {
 	finish(g)
 }
 
+// Comparisons as machines do them: a difference in one or more parts, whose flags say what there is to know, and conditions made of these
+// flags, the usual ones and any others. With `several`, also over several instructions, and branches go by the conditions.
+@(private = "file")
+random_comparisons :: proc(g: ^Graph, several: bool) {
+	graph_init(g)
+	widths := [?]u8{1, 1, 1, 3, 8, 8, 8, 16, 32, 64}
+	names := [?]string{"c", "d", "e", "f", "a", "b", "h", "v", "l", "q"}
+	for bits, i in widths do register(g, names[i], bits)
+	made := make([dynamic]V, context.temp_allocator)
+	length := several ? 2 + rand.int_max(4) : 1
+	for _ in 0 ..< length {
+		conditions := make([dynamic]V, context.temp_allocator)
+		for _ in 0 ..< 1 + rand.int_max(3) {
+			Flags :: struct {
+				borrow, zero, less: V,
+			}
+			flags: Flags
+			parts, width := rand.choice([]int{1, 1, 2, 2, 3, 4}), rand.choice([]u8{8, 8, 8, 1, 2, 3, 16, 32})
+			code: ir.Op_Code = rand.int_max(8) == 0 ? .Add : .Sub
+			constant := code == .Add || rand.int_max(3) == 0
+			carry := rand.int_max(8) == 0 ? rand.choice([]V{num(0), num(1), register(g, "c", 1)}) : V{}
+			x, y := make([]V, parts, context.temp_allocator), make([]V, parts, context.temp_allocator)
+			for i in 0 ..< parts {
+				x[i] = random_operand(g, &made, width)
+				y[i] = constant ? num(rand.int_max(2) == 0 ? 0 : random_value(width), width) : rand.int_max(8) == 0 ? x[i] : random_operand(g, &made, width)
+			}
+			last: V
+			for i in 0 ..< parts {
+				last = do_(g, code, x[i], y[i], carry)
+				carry = carry_of(g, last)
+				now := rand.int_max(8) == 0 ? do_(g, .Eq, num(0, width), last) : is_zero(g, last)
+				flags.zero = i == 0 ? now : rand.int_max(2) == 0 ? do_(g, .And, now, flags.zero) : do_(g, .And, flags.zero, now)
+				if rand.int_max(6) == 0 do append(&made, last)
+				if width > 3 && rand.int_max(6) == 0 do append(&made, do_(g, .Carry, last, imm = 4))
+			}
+			flags.borrow = carry
+			sign := piece(g, last, u64(width) - 1 - (width > 1 && rand.int_max(10) == 0 ? 1 : 0), 1)
+			if width > 1 {
+				overflow := do_(g, .Overflow, last)
+				flags.less = rand.int_max(2) == 0 ? do_(g, .Xor, sign, overflow) : do_(g, .Xor, overflow, sign)
+				if rand.int_max(6) == 0 do append(&made, overflow)
+			} else {
+				flags.less = sign
+			}
+			if rand.int_max(6) == 0 do append(&made, sign)
+			// x < y, x <= y, the opposite of these, and the same with other conditions.
+			for _ in 0 ..< 1 + rand.int_max(3) {
+				v := rand.choice([]V{flags.borrow, flags.less, flags.zero})
+				if rand.int_max(5) == 0 do v = do_(g, rand.choice(COMPARISONS), x[0], y[0])
+				if rand.int_max(3) == 0 {
+					equal := len(conditions) > 0 && rand.int_max(6) == 0 ? rand.choice(conditions[:]) : flags.zero
+					v = rand.int_max(2) == 0 ? do_(g, .Or, v, equal) : do_(g, .Or, equal, v)
+				}
+				if rand.int_max(8) == 0 do v = do_(g, rand.choice([]ir.Op_Code{.And, .Or, .Xor, .Eq}), v, random_operand(g, &made, 1))
+				if rand.int_max(2) == 0 do v = do_(g, .Not, v)
+				append(&conditions, v)
+			}
+		}
+		append(&made, ..conditions[:])
+		keep_some(g, &made)
+		if several && rand.int_max(4) > 0 do branch(g, rand.int_max(length + 1), rand.choice(conditions[:]))
+		else do next_instruction(g)
+	}
+	finish(g)
+}
+
 // Random functions with all rules together. Four parts, so that they run beside each other.
 @(test)
 simplify_random_functions_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_1) }
@@ -3549,12 +4117,21 @@ simplify_random_loops_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_9,
 @(test)
 simplify_random_loops_cut :: proc(t: ^testing.T) { random_functions(t, 20261230_0, true, of = .Loops) }
 
+// Of comparisons by flags.
+@(test)
+simplify_random_comparisons_1 :: proc(t: ^testing.T) { random_functions(t, 20261230_1, of = .Comparisons) }
+@(test)
+simplify_random_comparisons_2 :: proc(t: ^testing.T) { random_functions(t, 20261230_2, of = .Comparisons) }
+@(test)
+simplify_random_comparisons_cut :: proc(t: ^testing.T) { random_functions(t, 20261230_3, true, of = .Comparisons) }
+
 @(private = "file")
 Random_Kind :: enum {
 	All, // operations
 	Parts, // the same, and some registers are parts of others
 	Chains,
 	Loops,
+	Comparisons,
 }
 
 // Cuts up to three branches. How many blocks cannot be reached then?
@@ -3591,6 +4168,7 @@ random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, of := Ran
 		case .Parts:  random_function(&g, several, parts = true)
 		case .Chains: random_chains(&g, several)
 		case .Loops:  random_loops(&g)
+		case .Comparisons: random_comparisons(&g, several)
 		}
 
 		forms: [3]Made_Up
@@ -3632,6 +4210,8 @@ random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, of := Ran
 		rare = {.Sums, .Small_Addend, .Join_Phis}
 		for k, why in not_joined do testing.expectf(t, k > 20, "%v only %d times", why, k)
 	}
+	if of != .Comparisons do rare += {.Equal_Difference, .Unsigned_Less, .Signed_Less, .Not_Compare, .Less_Or_Equal}
+	else do rare = {.Join_Phis, .Sums, .Join_Pieces}
 	for k, rule in applied do if rule not_in rare do testing.expectf(t, k > 60, "%v was applied only %d times", rule, k)
 	if cut do testing.expectf(t, lost > (of == .All ? 500 : 100), "only %d blocks cannot be reached", lost)
 	log.infof("random functions: rules applied %v, not joined %v, %d blocks with phis, %d out of reach, %v, %d times with another argument", applied, not_joined, loops, lost, walk, tally.bases)

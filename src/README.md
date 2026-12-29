@@ -33,7 +33,7 @@ L3  ssa      one function in SSA form: values, places in the program, printer,
              the loop that makes facts of that for layer 2 (update.odin)
     simplify makes a form shorter that does the same in every run: what applies
              rules (engine.odin), and the rules (rules.odin, equal.odin, chain.odin,
-             phis.odin). Only the tests use it so far
+             phis.odin, compare.odin). Only the tests use it so far
 L3+          signatures, AST: not written yet
 ```
 
@@ -733,7 +733,7 @@ imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
   | Rule | |
   |---|---|
   | `Fold` | an operation on constants gives its result (`ir.eval`), but not a division by 0, which ends the run |
-  | `Neutral` | `x+0 x-0 x\|0 x^0 x&~0 x<<0 x&x x\|x` and `not not x` are x; `x&0 x-x x^x` are 0; `x\|~0` is ~0; a carry in of 0 goes; `x + K` and `x - K` with a carry in of 1 become `x + (K+1)` and `x - (K+1)` |
+  | `Neutral` | `x+0 x-0 x\|0 x^0 x&~0 x<<0 x&x x\|x` and `not not x` are x; `x&0 x-x x^x` are 0; `x\|~0` is ~0; x compared with itself is 0 or 1; a carry in of 0 goes; `x + K` and `x - K` with a carry in of 1 become `x + (K+1)` and `x - (K+1)` |
   | `Order` | the constant of a commutative operation is the second operand |
   | `Sums` | `(x + K1) - K2` and the like become one sum of x, also if something else uses the first one |
   | `Small_Addend` | `x + K` becomes `x - (2^n - K)` if K is more than half of the range, and the other way round |
@@ -745,14 +745,20 @@ imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
   | `Chain` | `x0 + y0` and `x1 + y1 + its carry` are pieces of `concat(x0, x1) + concat(y0, y1)`, the same for `-` |
   | `Join_Phis` | `concat(p, q)` of two phis of a block that are parts of one number is one phi of the concats of their arguments; p and q are pieces of it |
   | `Carry_Of_Zeros` | a carry or overflow of `x + K` or `x - K` is 0, if K has only zeros up to there |
+  | `Equal_Difference` | `x - y == 0` is `x == y` and `x + K == 0` is `x == -K`, the same for `!=`; not with a borrow in |
+  | `Unsigned_Less` | the borrow out of all bits of `x - y` is `x < y`, unsigned; not with a borrow in |
+  | `Signed_Less` | the last bit of `x - y` `^` the overflow of `x - y` is `x < y`, signed; not with a borrow in |
+  | `Not_Compare` | `not(x < y)` is `y <= x`, `not(x == y)` is `x != y`, and so on for all six comparisons |
+  | `Less_Or_Equal` | `x < y \| x == y` is `x <= y`, unsigned or signed |
 
   They come to an end: why is at `STAGES` in `rules.odin`, and a new rule must fit there. What a carry or overflow asks
   about is replaced only by the same operation, so `Order` and `Equal` can do that, and `Neutral` if the carry in is 0,
   and all others leave it as it is. Only `Chain` gives another answer to those questions first.
-* The rules come in four stages, each with all rules of the one before it: first without `Chain`, `Join_Phis` and
-  `Carry_Of_Zeros`, then with `Chain`, then with `Join_Phis`, and last with all. So the parts are simple when they are
-  joined, the concats of a sum say which phis belong together, and the low byte of `x + 0x100`, which adds 0 and carries
-  nothing, still belongs to the sum.
+* The rules come in five stages, each with all rules of the one before it: first without `Chain` and all that are behind
+  it in the table, then with `Chain`, then with `Join_Phis`, then with `Carry_Of_Zeros`, and last with those that make
+  comparisons. So the parts are simple when they are joined, the concats of a sum say which phis belong together, and
+  the low byte of `x + 0x100`, which adds 0 and carries nothing, still belongs to the sum. The borrow of a low part
+  becomes a comparison only when no high part can take it any more.
 * `Chain` joins two parts at a time, from the lowest one on, so three and more are a longer sum and take no longer. The
   parts can have any widths, up to 64 bits together; what is above that is a new sum with `carry(T, 64)` as its carry
   in. The sum T is put before the low part.
@@ -762,7 +768,7 @@ imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
     T.
   * Parts stay apart if they are in different blocks or an operand of the high part is computed only after the low one:
     nothing is moved up. Also if the low part is already joined with another high part. `Stats.not_joined` counts all of
-    these.
+    these, before the borrow between them can become a comparison.
 * `Join_Phis` would be right for any two phis, but would make code longer that has two numbers. So on at least one of
   the edges the arguments must be neighbouring pieces of one value, or two other phis of one block that are in a
   `concat` themselves, as in loops inside of each other. Two constants say nothing. Nor do p and q themselves, as in a
@@ -772,6 +778,12 @@ imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
     itself, as what is computed there still has the values of this round.
   * It joins two phis at a time. The phi for the first two parts and the third part are the next pair, up to 64 bits.
   * A phi can be in two pairs. Then only one of them is joined, and the other one stays a `concat` with a piece of it.
+* A comparison takes the place of one flag, with its name and the address of its instruction. The difference itself and
+  all that others ask about it stay as long as something uses them; else they are gone. These stay flags:
+  * a borrow out of the low k bits (the half carry), a carry and the overflow of a sum, and all flags of a difference
+    with a borrow in;
+  * the last bit of a value alone, which says that it is below 0. That is also what is left of `x < 0` with signs, as
+    `x - 0` does not overflow.
 * A rule is a proc that looks at one value and says what can take its place (`instead`). It may insert values, but only
   the engine calls `replace`, removes the phis that become trivial, and counts. The arguments that a rule looks at it
   gets from `arg`, so that what they rest on is in the basis of its answer. It can replace a phi only by one of no
@@ -1788,9 +1800,14 @@ Package `session` decides which file that is.
   * `simplify_rules_phis_*`, `simplify_rules_phi_places`, `simplify_fibonacci_text` (`tests/simplify_test.odin`): the
     same for phis, with the loop of `fibonacci` in `fibseq.elf` as text. `simplify_rules_phis_untouched*` (at random
     also against a definition of its own, bit by bit), `simplify_untouched_*`: calls and exits list the same registers
-    as without the joined phis.
+    as without the joined phis. The time that takes is checked by the counted work of a text that is written in an edit.
+  * `simplify_rules_comparison*`, `simplify_comparisons_text` (`tests/simplify_test.odin`): the same for comparisons,
+    also as machines with other flags than AVR make them, with `a16_cmp_signed` and `a16_cmp_unsigned` of the corpus as
+    text. `simplify_rules_flags_of_differences`: that flags say this, with numbers that have no end.
+    `simplify_random_comparisons_*`: 3000 random functions with differences in parts and conditions made of their flags.
   * The log says for `media_unit_fw.hex` and each device of the corpus how much smaller the forms are, how often each
-    rule applied, and how many parts of sums were not joined and why. There is a bound for the size.
+    rule applied, how many parts of sums were not joined and why, and what the branches go by. There are bounds for the
+    size and for how many of the branches go by a comparison.
   * `simplify_engine_*` (`tests/simplify_engine_test.odin`): the engine with made-up rules, also some that undo each
     other or are always refused, with the form validated after each application, on small functions and on random code.
     The time is checked by counted work.
