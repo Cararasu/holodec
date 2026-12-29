@@ -2900,7 +2900,7 @@ OUT :: START + 0x40
 // without anything that limits the index there must be none. A refusal is always allowed.
 @(test)
 tables_with_a_known_end :: proc(t: ^testing.T) {
-	SEEDS :: u64(#config(TABLES_END_SEEDS, 2500))
+	SEEDS :: u64(#config(TABLES_KNOWN_END_SEEDS, 2500))
 	REAL :: OUT + 0x10 // 8 targets
 	BEHIND :: OUT + 0x18
 	with_limit, without, lists, lists_of_two, lists_with_loaded: int
