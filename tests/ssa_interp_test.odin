@@ -16,6 +16,7 @@ import "../src/functions"
 import "../src/ir"
 import "../src/loader"
 import "../src/session"
+import "../src/simplify"
 import "../src/ssa"
 import "../src/tables"
 
@@ -30,6 +31,7 @@ Ssa_Functions :: struct {
 	fns:    ^functions.Program,
 	built:  map[u64]^ssa.Function,
 	failed: int, // functions that could not be built, which then run from the flat IR
+	version: Ssa_Version, // of those that are built from now on
 }
 
 ssa_functions_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
@@ -40,8 +42,19 @@ ssa_functions_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
 	if !ok do return nil
 	f, err := ssa.build(x.s, &x.fns.list[at])
 	if err.kind != .None do x.failed += 1
+	else if x.version == .Simplified {
+		if _, no_memory := simplify.simplify(f); no_memory != .None do x.failed += 1
+	}
 	x.built[entry] = f
 	return f
+}
+
+// Simplifies all forms that there are, and those that are built later.
+@(private = "file")
+simplify_functions :: proc(t: ^testing.T, x: ^Ssa_Functions, loc := #caller_location) -> bool {
+	x.version = .Simplified
+	for _, f in x.built do if f != nil do simplify_form(t, f, loc) or_return
+	return true
 }
 
 ssa_functions_destroy :: proc(x: ^Ssa_Functions) {
@@ -319,7 +332,21 @@ add_functions :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = ni
 @(private = "file")
 run_world :: proc(t: ^testing.T, w: ^World, entries: []u64, flat: []u64 = nil, max_steps := 10000, loc := #caller_location) -> (r: ssa.Run_Result, x: ^Copy) {
 	if !add_functions(t, w, entries, flat, loc) do return {}, copy_machine(&w.m)
-	r, x, _ = run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, entries[0], {DONE, STACK_TOP}, max_steps, loc)
+	r, x, _ = run_versions(t, w, entries[0], {DONE, STACK_TOP}, max_steps, loc)
+	return
+}
+
+// `run_both` for the forms as they are and once more after they are simplified, which they stay. Nothing but the
+// steps may differ. The result is that of the first.
+@(private = "file")
+run_versions :: proc(t: ^testing.T, w: ^World, entry: u64, stop: ssa.Stop, max_steps: int, loc := #caller_location) -> (r: ssa.Run_Result, x: ^Copy, same: bool) {
+	r, x, same = run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, entry, stop, max_steps, loc)
+	if !same || !simplify_functions(t, &w.fns, loc) do return r, x, false
+	s, y, ok := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, entry, stop, max_steps, loc)
+	if !ok do return r, x, false
+	if r.end == .Step_Limit do return // the simplified forms are further then
+	same = r.end == s.end && r.pc == s.pc && r.flat_steps == s.flat_steps && slice.equal(x.m.regs, y.m.regs)
+	testing.expectf(t, same, "0x%x: %v, simplified %v, or other registers", entry, r, s, loc = loc)
 	return
 }
 
@@ -569,7 +596,7 @@ ssa_run_calls :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.steps, 8)
 	// Only the caller has no form: the callee is found from the flat IR.
 	testing.expect(t, add_functions(t, &w, {0x14}, {0x10}))
-	r, _, _ = run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, 0x10, {DONE, STACK_TOP}, 100)
+	r, _, _ = run_versions(t, &w, 0x10, {DONE, STACK_TOP}, 100)
 	expect_end(t, r, .Reached_Stop, DONE, 4)
 }
 
@@ -650,7 +677,7 @@ ssa_run_until_an_address_in_the_program :: proc(t: ^testing.T) {
 		expect_reg(t, x, Q, 0)
 	}
 	// It has ended before it has begun.
-	r, _, _ := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, 0x10, {addr = 0x10}, 1000)
+	r, _, _ := run_versions(t, &w, 0x10, {addr = 0x10}, 1000)
 	expect_end(t, r, .Reached_Stop, 0x10, 0)
 	testing.expect_value(t, r.steps, 0)
 	// In the flat IR also if it only runs into the address.
@@ -663,13 +690,18 @@ ssa_run_until_an_address_in_the_program :: proc(t: ^testing.T) {
 @(private = "file")
 keep_over_calls :: proc(t: ^testing.T, f: ^ssa.Function, id: arch.Reg_Id, loc := #caller_location) {
 	kept := 0
+	phis := make([dynamic]ssa.Value_Id, context.temp_allocator)
 	for i in 0 ..< len(f.values) {
 		v := f.values[i]
 		if v.kind != .Result || v.reg != id do continue
 		before := ssa.args(f, v.args[0])[1 + v.imm]
+		for use := v.users; use != 0; use = f.uses[use].next {
+			if user, _, ok := ssa.user_value(f.uses[use].user); ok && f.values[user].kind == .Phi do append(&phis, user)
+		}
 		testing.expect_value(t, ssa.replace(f, ssa.Value_Id(i), before), ssa.Replace_Error.None, loc = loc)
 		kept += 1
 	}
+	ssa.remove_trivial_phis(f, &phis) // so that it is a right form again
 	testing.expect(t, kept > 0, "there is no call", loc = loc)
 }
 
@@ -696,7 +728,7 @@ ssa_run_values_kept_over_calls :: proc(t: ^testing.T) {
 		if !add_functions(t, &w, entries[:with_form ? 2 : 1], {0x11}) do return
 		for _, f in w.fns.built do keep_over_calls(t, f, B)
 		// If a deeper return went on in the frame of the outermost call, that would use the b it had.
-		r, x, _ := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, 0x10, {DONE, STACK_TOP}, 10000)
+		r, x, _ := run_versions(t, &w, 0x10, {DONE, STACK_TOP}, 10000)
 		testing.expect_value(t, r.end, ssa.Run_End.Reached_Stop)
 		testing.expect(t, (r.flat_steps == 0) == with_form)
 		expect_reg(t, x, B, 1)
@@ -718,7 +750,7 @@ ssa_run_values_kept_over_calls :: proc(t: ^testing.T) {
 	defer world_destroy(&w)
 	if !add_functions(t, &w, {0x10, 0x12, 0x16}) do return
 	keep_over_calls(t, w.fns.built[0x12], B)
-	r, x, _ := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, 0x10, {DONE, STACK_TOP}, 10000)
+	r, x, _ := run_versions(t, &w, 0x10, {DONE, STACK_TOP}, 10000)
 	expect_end(t, r, .Reached_Stop, DONE, 0)
 	expect_reg(t, x, C, 5)
 }
@@ -911,7 +943,7 @@ ssa_run_calls_through_a_register :: proc(t: ^testing.T) {
 		ir.write_reg(&w.m, A, 4)
 		if !add_functions(t, &w, entries, {0x16}) do return
 		// It returns with the stack as it was at its entry.
-		r, x, _ := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, 0x10, {DONE, STACK_TOP - 2}, 1000)
+		r, x, _ := run_versions(t, &w, 0x10, {DONE, STACK_TOP - 2}, 1000)
 		expect_end(t, r, .Reached_Stop, DONE, i == 0 ? 0 : 8)
 		expect_reg(t, x, C, 4)
 	}
@@ -934,7 +966,7 @@ run_kept :: proc(t: ^testing.T, code: []Instr, entries, flat: []u64, a, top: u64
 			break
 		}
 	}
-	r, x, _ := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, entries[0], {DONE, top}, 100000, loc)
+	r, x, _ := run_versions(t, &w, entries[0], {DONE, top}, 100000, loc)
 	if max_values != ssa.MAX_VALUES {
 		want := x.m.regs
 		x = copy_machine(&w.m)
@@ -1489,6 +1521,8 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 	ends: [ssa.Run_End]int
 	all_ssa, mixed, called := 0, 0, 0
 	own, unlisted_own := 0, 0 // jumps through shared code
+	walk: Two_Forms_Walk
+	returned := 0 // blocks that end with a call that does not return, where one has returned all the same
 	for seed in FIRST ..< FIRST + SEEDS {
 		defer free_all(context.temp_allocator)
 		state := rand.create(u64(seed))
@@ -1514,15 +1548,30 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 				testing.expect_value(t, err, facts.Error.None)
 			}
 		}
-		if !add_functions(t, &w, entries[:], flat[:]) {
-			log.errorf("seed %d", seed)
-			return
+		forms: [Ssa_Version]Ssa_Functions
+		defer for &x in forms do ssa_functions_destroy(&x)
+		for &x, version in forms {
+			w.fns = {s = &w.s}
+			ok := add_functions(t, &w, entries[:], flat[:])
+			if version == .Simplified do ok &&= simplify_functions(t, &w.fns)
+			x, w.fns = w.fns, {}
+			if !ok {
+				log.errorf("seed %d", seed)
+				return
+			}
 		}
+		pair := Two_Forms{forms = &forms}
+		defer two_forms_destroy(&pair)
 		for _ in 0 ..< 4 {
 			for x, i in fake_registers do if x.parent == arch.REG_NONE && arch.Reg_Id(i) != SP {
 				w.m.regs[i] = (rnd(3) == 0 ? u64(rnd(4)) : rand.uint64()) & ir.mask(x.bits)
 			}
-			r, x, same := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, START, {DONE, STACK_TOP}, 400)
+			r, x, same := run_both(t, &w.s, ssa_functions_lookup, &forms[.Plain], &w.m, START, {DONE, STACK_TOP}, 400)
+			if same do _, _, same = run_both(t, &w.s, ssa_functions_lookup, &forms[.Simplified], &w.m, START, {DONE, STACK_TOP}, 400)
+			if same {
+				_, difference := run_two_forms(&pair, &w.m, START, {DONE, STACK_TOP}, 400)
+				same = testing.expect(t, difference == "", difference)
+			}
 			if !same {
 				sb := strings.builder_make(context.temp_allocator)
 				for i, at in code {
@@ -1548,8 +1597,16 @@ ssa_run_random_programs :: proc(t: ^testing.T) {
 				break
 			}
 		}
+		for visit in pair.reached do if forms[.Plain].built[visit.entry].blocks[visit.block].term.kind == .No_Return do returned += 1
+		for entry in entries do if forms[.Plain].built[entry] != nil {
+			difference := walk_two_forms(&pair, &walk, entry, 10, 50)
+			if !testing.expectf(t, difference == "", "seed %d: %s", seed, difference) do return
+		}
 	}
 	log.infof("%v, %d returned without the flat IR and %d with it, %d after calls, %d jumps with targets of their own, %d of them went elsewhere", ends, all_ssa, mixed, called, own, unlisted_own)
+	log.infof("random paths through both forms: %v", walk)
+	testing.expect(t, 100 * walk.reached >= 95 * walk.reachable)
+	when SEEDS >= 500 do testing.expect(t, returned > 0)
 	// It is no use if the programs do not get far.
 	when SEEDS >= 500 {
 		testing.expect(t, own > SEEDS / 5 && unlisted_own > 5)
@@ -1635,7 +1692,7 @@ ssa_run_random_calls_that_keep_a_register :: proc(t: ^testing.T) {
 			break
 		}
 		top := STACK_TOP - (styles[0].linked ? 2 : 0) + styles[0].args
-		r, x, same := run_both(t, &w.s, ssa_functions_lookup, &w.fns, &w.m, entries[0], {DONE, top}, 100000)
+		r, x, same := run_versions(t, &w, entries[0], {DONE, top}, 100000)
 		// Every return finds its frame, so nothing is left to the flat IR if all have a form.
 		if !same || r.end != .Reached_Stop || (len(flat) == 0 && r.flat_steps > 0) {
 			log.errorf("seed %d: %v, %v, entries %x, without a form %x", seed, r, styles, entries, flat)
@@ -1651,13 +1708,11 @@ ssa_run_random_calls_that_keep_a_register :: proc(t: ^testing.T) {
 
 // Data memory that nothing was written to: any contents, but always the same, and with many zeros, which
 // loops can end at.
-@(private = "file")
 Avr_Memory :: struct {
 	program: ^loader.Memory_Map,
 	seed:    u64,
 }
 
-@(private = "file")
 avr_memory :: proc(user: rawptr, space: arch.Space_Id, addr: u64) -> (u8, bool) {
 	x := (^Avr_Memory)(user)
 	if space == avr.PMEM {
@@ -1666,6 +1721,21 @@ avr_memory :: proc(user: rawptr, space: arch.Space_Id, addr: u64) -> (u8, bool) 
 	}
 	v := oracle_mix(x.seed ~ addr)
 	return v >> 62 == 0 ? u8(v) : 0, true
+}
+
+// Makes the machine one that has just called a function, with random registers and memory, which `memory` is from then
+// on. The function returns to `stop`.
+random_avr_call :: proc(f: ^Fixture, memory: ^Avr_Memory) -> (stop: ssa.Stop) {
+	clear(&f.m.written)
+	f.m.backing, f.m.backing_user = avr_memory, memory
+	memory.program, memory.seed = &f.bin.memory, rand.uint64()
+	for x, i in f.m.arch.registers do if x.parent == arch.REG_NONE do ir.write_reg(&f.m, arch.Reg_Id(i), rnd(2) == 0 ? rand.uint64() : u64(rnd(3)))
+	sp := u64(0x200 + rnd(0x400))
+	set_sp(f, sp)
+	set_r(f, 1, 0)
+	for i in 0 ..< u64(f.cfg.profile.pc_bytes) do poke(f, sp - i, u8(RETURN_SENTINEL / 2 >> (8 * i)))
+	set_sp(f, sp - u64(f.cfg.profile.pc_bytes))
+	return {RETURN_SENTINEL, sp}
 }
 
 // Calls every function of a program from random machine states; from one only if it does not return, as
@@ -1686,36 +1756,31 @@ run_avr_program :: proc(t: ^testing.T, f: ^Fixture, name: string, states: int, e
 	rs: facts.Read_Set
 	facts.read_set_init(&rs)
 	defer facts.read_set_destroy(&rs)
-	forms := Ssa_Functions{s = &f.store, fns = &a.fns}
-	defer ssa_functions_destroy(&forms)
+	forms: [Ssa_Version]Ssa_Functions
+	for &x, version in forms do x = {s = &f.store, fns = &a.fns, version = version}
+	defer for &x in forms do ssa_functions_destroy(&x)
 
-	memory := Avr_Memory{program = &f.bin.memory}
-	f.m.backing, f.m.backing_user = avr_memory, &memory
+	memory: Avr_Memory
 	defer f.m.backing_user = nil
 	for &fn in a.fns.list {
 		no_return := blocks.callee_no_return(&fs, &rs, fn.entry)
 		if no_return && fn.entry != 0 && rnd(8) > 0 do continue
 		for _ in 0 ..< (no_return ? 1 : states) {
 			free_all(context.temp_allocator)
-			clear(&f.m.written)
-			memory.seed = rand.uint64()
-			for x, i in f.m.arch.registers do if x.parent == arch.REG_NONE do ir.write_reg(&f.m, arch.Reg_Id(i), rnd(2) == 0 ? rand.uint64() : u64(rnd(3)))
-			sp := u64(0x200 + rnd(0x400))
-			set_sp(f, sp)
-			set_r(f, 1, 0)
-			for i in 0 ..< u64(f.cfg.profile.pc_bytes) do poke(f, sp - i, u8(RETURN_SENTINEL / 2 >> (8 * i)))
-			set_sp(f, sp - u64(f.cfg.profile.pc_bytes))
-			r, _, same := run_both(t, &f.store, ssa_functions_lookup, &forms, &f.m, fn.entry, {RETURN_SENTINEL, sp}, 5000)
-			if !same {
-				log.errorf("%s", name)
-				return
+			stop := random_avr_call(f, &memory)
+			for &x, version in forms {
+				r, _, same := run_both(t, &f.store, ssa_functions_lookup, &x, &f.m, fn.entry, stop, 5000)
+				if !same {
+					log.errorf("%s, %v", name, version)
+					return
+				}
+				ends[r.end] += 1
+				flat^ += r.flat_steps
+				steps^ += r.steps
 			}
-			ends[r.end] += 1
-			flat^ += r.flat_steps
-			steps^ += r.steps
 		}
 	}
-	testing.expect_value(t, forms.failed, 0)
+	for x in forms do testing.expect_value(t, x.failed, 0)
 }
 
 @(test)
@@ -1819,8 +1884,8 @@ ssa_run_avr_rampz_and_eind :: proc(t: ^testing.T) {
 	SP_TOP :: u64(0x21FF)
 	for i in 0 ..< u64(3) do poke(&f, SP_TOP - i, u8(RETURN_SENTINEL / 2 >> (8 * i)))
 	set_sp(&f, SP_TOP - 3)
-	for from_flat in 0 ..< 1 << len(entries) {
-		forms := Ssa_Functions{s = &f.store, fns = &a.fns}
+	for version in Ssa_Version do for from_flat in 0 ..< 1 << len(entries) {
+		forms := Ssa_Functions{s = &f.store, fns = &a.fns, version = version}
 		defer ssa_functions_destroy(&forms)
 		for entry, i in entries do if from_flat >> uint(i) & 1 != 0 do forms.built[entry] = nil
 		r, x, _ := run_both(t, &f.store, ssa_functions_lookup, &forms, &f.m, MAIN, {RETURN_SENTINEL, SP_TOP}, 1000)
@@ -1856,8 +1921,12 @@ run_fib :: proc(t: ^testing.T, f: ^Fixture, bytes: u8, last: u32, loc := #caller
 	forms.built[FIB_ENTRY] = form
 	defer ssa_functions_destroy(&forms)
 
-	a, b: u32 = 0, 1
-	for n in 0 ..= last {
+	a, b: u32
+	for version in Ssa_Version do for n in 0 ..= last {
+		if n == 0 {
+			a, b = 0, 1
+			if version == .Simplified && !simplify_functions(t, &forms, loc) do return
+		}
 		SP_TOP :: 0x045F
 		set_sp(f, SP_TOP - 2)
 		set_r(f, 1, 0)
@@ -1866,10 +1935,10 @@ run_fib :: proc(t: ^testing.T, f: ^Fixture, bytes: u8, last: u32, loc := #caller
 		poke(f, SP_TOP - 1, u8(word >> 8))
 		for i in 0 ..< bytes do set_r(f, 26 - bytes + i, u64(n >> (8 * i)) & 0xFF)
 		r := ssa.run(&f.store, &f.m, ssa_functions_lookup, &forms, FIB_ENTRY, {RETURN_SENTINEL, SP_TOP}, 50_000_000)
-		testing.expectf(t, r.end == .Reached_Stop && r.flat_steps == 0, "fib(%d): %v", n, r, loc = loc)
+		testing.expectf(t, r.end == .Reached_Stop && r.flat_steps == 0, "%v, fib(%d): %v", version, n, r, loc = loc)
 		got: u32
 		for i in 0 ..< bytes do got |= u32(get_r(f, 26 - bytes + i)) << (8 * i)
-		testing.expectf(t, got == a, "fib(%d): got %d, want %d", n, got, a, loc = loc)
+		testing.expectf(t, got == a, "%v, fib(%d): got %d, want %d", version, n, got, a, loc = loc)
 		a, b = b, a + b
 	}
 }

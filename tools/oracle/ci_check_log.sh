@@ -62,7 +62,11 @@ for mcu in atmega328p atmega2560; do
 done
 for mcu in atmega328p atmega2560 attiny85; do
 	need "call mode $mcu" "$mcu: [0-9]+ functions in [1-9][0-9]* binaries .*, [1-9][0-9]* calls compared"
-	need "calls in SSA form $mcu" "$mcu in SSA form: .* calls compared with the flat IR, [1-9][0-9]* with simavr, 0 differ"
+	for version in Plain Simplified; do
+		need "calls in SSA form $mcu $version" "$mcu in SSA form: $version: .* calls compared with the flat IR, [1-9][0-9]* with simavr, 0 differ"
+	done
+	# tests/simplify_test.odin
+	need "random paths $mcu" "$mcu: random paths through both SSA forms: [1-9][0-9]* of [1-9][0-9]* blocks reached"
 done
 # tests/objdump_test.odin and tests/corpus_test.odin: every built file checked.
 need "objdump" "objdump: $listings listings, [1-9][0-9]* instructions"

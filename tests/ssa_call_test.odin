@@ -3,6 +3,8 @@
 // same address with the same registers and memory, after the same loads and stores in the same order. With
 // simavr running, the oracle test compares the same runs with simavr, too.
 //
+// Every run is made twice, in the plain forms and in the simplified ones, and both are compared with the one flat run.
+//
 // The forms are built from the analysis that a session makes for the .elf, symbols included. What runs is the
 // program of the .hex, as in the oracle test.
 package tests
@@ -59,11 +61,12 @@ Ssa_Call_Counts :: struct {
 Ssa_Calls :: struct {
 	t:       ^testing.T,
 	b:       ^Oracle_Call_Build,
-	counts:  ^Ssa_Call_Counts,
+	counts:  ^[Ssa_Version]Ssa_Call_Counts,
+	version: Ssa_Version, // of the current run
 	elf:     loader.Binary,
 	fs:      facts.Store,
 	a:       functions.Analysis,
-	forms:   map[u64]^ssa.Function,
+	forms:   [Ssa_Version]map[u64]^ssa.Function,
 	unknown: [dynamic]u64, // where the current run came to that is no function
 	bad:     bool, // a form of the current run is not valid
 	m:       ir.Machine,
@@ -85,7 +88,7 @@ Ssa_Byte :: struct {
 @(private = "file")
 ssa_calls_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
 	c := (^Ssa_Calls)(user)
-	if f, ok := c.forms[entry]; ok do return f
+	if f, ok := c.forms[c.version][entry]; ok do return f
 	at, known := c.a.fns.index[entry]
 	if !known {
 		append(&c.unknown, entry)
@@ -93,16 +96,19 @@ ssa_calls_lookup :: proc(user: rawptr, entry: u64) -> ^ssa.Function {
 	}
 	fn := &c.a.fns.list[at]
 	f, err := ssa.build(&c.b.x.store, fn)
-	c.forms[entry] = f
-	c.counts.forms += 1
+	c.forms[c.version][entry] = f
+	c.counts[c.version].forms += 1
 	if !testing.expectf(c.t, err.kind == .None, "%s, 0x%x: %v", c.b.elf_path, entry, err) {
 		c.bad = true
 		return nil
 	}
+	if c.version == .Simplified {
+		if _, ok := simplify_form(c.t, f); !ok do c.bad = true
+	}
 	invalid := ssa.validate(f)
 	if invalid.kind == .None do invalid = ssa.validate_places(f, &c.b.x.store, fn)
-	if invalid.kind == .None do invalid = ssa.validate_built(f)
-	if !testing.expectf(c.t, invalid.kind == .None, "%s, 0x%x: %v", c.b.elf_path, entry, invalid) do c.bad = true
+	if invalid.kind == .None && c.version == .Plain do invalid = ssa.validate_built(f)
+	if !testing.expectf(c.t, invalid.kind == .None, "%s, 0x%x, %v: %v", c.b.elf_path, entry, c.version, invalid) do c.bad = true
 	return f
 }
 
@@ -178,7 +184,7 @@ ssa_calls_may_fall_back :: proc(c: ^Ssa_Calls, function: string) -> bool {
 // Analyses the program and runs it from reset to main in both forms, and with `whole` also until main returns.
 // Allocates with context.allocator, an arena, but needs ssa_calls_destroy, also on failure. `b` must stay where
 // it is.
-ssa_calls_init :: proc(t: ^testing.T, c: ^Ssa_Calls, b: ^Oracle_Call_Build, counts: ^Ssa_Call_Counts, whole: bool) -> bool {
+ssa_calls_init :: proc(t: ^testing.T, c: ^Ssa_Calls, b: ^Oracle_Call_Build, counts: ^[Ssa_Version]Ssa_Call_Counts, whole: bool) -> bool {
 	c.t, c.b, c.counts = t, b, counts
 	x := b.x
 	data := corpus_read(t, b.elf_path) or_return
@@ -207,21 +213,24 @@ ssa_calls_init :: proc(t: ^testing.T, c: ^Ssa_Calls, b: ^Oracle_Call_Build, coun
 		pc, steps, res := oracle_call_run(x, 0, stop, ORACLE_CALL_INIT_MAX_STEPS)
 		x.m.observer, x.m.observer_user = nil, nil
 		testing.expectf(t, res == .Reached_Stop, "%s: the flat run from reset ended with %v at 0x%x", b.elf_path, res, pc) or_return
-		oracle_call_reset(x, &c.m)
-		r := ssa_calls_run(c, 0, stop, steps)
-		sb := strings.builder_make()
-		ssa_calls_differences(c, &sb, r, stop)
-		if r.flat_steps > 0 && !(part == 1 && ssa_calls_may_fall_back(c, SSA_FLAT_FUNCTION)) {
-			fmt.sbprintf(&sb, "  %d instructions ran from the flat IR, from %x on\n", r.flat_steps, c.unknown[:min(len(c.unknown), 8)])
+		for version in Ssa_Version {
+			c.version = version
+			oracle_call_reset(x, &c.m)
+			r := ssa_calls_run(c, 0, stop, steps)
+			sb := strings.builder_make()
+			ssa_calls_differences(c, &sb, r, stop)
+			if r.flat_steps > 0 && !(part == 1 && ssa_calls_may_fall_back(c, SSA_FLAT_FUNCTION)) {
+				fmt.sbprintf(&sb, "  %d instructions ran from the flat IR, from %x on\n", r.flat_steps, c.unknown[:min(len(c.unknown), 8)])
+			}
+			text := strings.to_string(sb)
+			testing.expectf(t, text == "", "%s: from reset to 0x%x the SSA form (%v) differs from the flat IR:\n%s", b.elf_path, stop, version, text) or_return
+			if part == 0 do continue
+			n := &counts[version]
+			n.programs += 1
+			n.programs_flat_steps += r.flat_steps
+			if r.flat_steps > 0 do n.programs_fell_back += 1
 		}
-		text := strings.to_string(sb)
-		testing.expectf(t, text == "", "%s: from reset to 0x%x the SSA form differs from the flat IR:\n%s", b.elf_path, stop, text) or_return
-		if part == 1 {
-			counts.programs += 1
-			counts.programs_flat_steps += r.flat_steps
-			if r.flat_steps > 0 do counts.programs_fell_back += 1
-			break
-		}
+		if part == 1 do break
 
 		c.regs = slice.clone(c.m.regs)
 		c.written = make([]Ssa_Byte, len(c.m.written))
@@ -244,8 +253,10 @@ ssa_calls_init :: proc(t: ^testing.T, c: ^Ssa_Calls, b: ^Oracle_Call_Build, coun
 }
 
 ssa_calls_destroy :: proc(c: ^Ssa_Calls) {
-	for _, f in c.forms do ssa.destroy(f)
-	delete(c.forms)
+	for forms in c.forms {
+		for _, f in forms do ssa.destroy(f)
+		delete(forms)
+	}
 	delete(c.unknown)
 	delete(c.flat)
 	delete(c.regs)
@@ -256,10 +267,19 @@ ssa_calls_destroy :: proc(c: ^Ssa_Calls) {
 	loader.binary_destroy(&c.elf)
 }
 
-// Makes the request `i` in SSA form and compares it with the flat run `r`, which must be the last thing that
+// Makes the request `i` in both SSA forms and compares each with the flat run `r`, which must be the last thing that
 // has run on c.b.x.m, with its accesses in c.flat; and with the answer of simavr, if given.
 ssa_calls_check :: proc(c: ^Ssa_Calls, p: ^Oracle_Call_Plan, i: int, r: ^Oracle_Call_Response, simavr: ^Oracle_Call_Response = nil) {
 	if r.result != "returned" do return // the caller reports it, and the count of calls is too low
+	for version in Ssa_Version {
+		c.version = version
+		ssa_calls_check_version(c, p, i, r, simavr)
+	}
+}
+
+@(private = "file")
+ssa_calls_check_version :: proc(c: ^Ssa_Calls, p: ^Oracle_Call_Plan, i: int, r: ^Oracle_Call_Response, simavr: ^Oracle_Call_Response) {
+	counts := &c.counts[c.version]
 	req := c.b.reqs[i]
 	copy(c.m.regs, c.regs)
 	clear(&c.m.written)
@@ -271,7 +291,7 @@ ssa_calls_check :: proc(c: ^Ssa_Calls, p: ^Oracle_Call_Plan, i: int, r: ^Oracle_
 	sb := strings.builder_make()
 	ssa_calls_differences(c, &sb, end, u64(req.sentinel))
 	if end.flat_steps > 0 {
-		c.counts.fell_back += 1
+		counts.fell_back += 1
 		if !ssa_calls_may_fall_back(c, p.fns[c.b.owner[i]].name) {
 			fmt.sbprintf(&sb, "  %d instructions ran from the flat IR, from %x on\n", end.flat_steps, c.unknown[:min(len(c.unknown), 8)])
 		}
@@ -286,36 +306,41 @@ ssa_calls_check :: proc(c: ^Ssa_Calls, p: ^Oracle_Call_Plan, i: int, r: ^Oracle_
 		if oracle_call_diffs(&table, c.b.x.cfg, simavr, &s, true) > 0 {
 			fmt.sbprintf(&sb, "  %-14s %-16s %s\n%s", "field", "oracle", "ssa", strings.to_string(table))
 		}
-		c.counts.with_simavr += 1
+		counts.with_simavr += 1
 	}
-	c.counts.calls += 1
-	c.counts.accesses += c.done
-	c.counts.instrs += r.steps
-	c.counts.flat_steps += end.flat_steps
+	counts.calls += 1
+	counts.accesses += c.done
+	counts.instrs += r.steps
+	counts.flat_steps += end.flat_steps
 	if text := strings.to_string(sb); text != "" {
-		c.counts.failed += 1
-		if c.counts.failed > p.max_report do return
+		counts.failed += 1
+		if counts.failed > p.max_report do return
 		title := strings.builder_make()
 		oracle_call_title(&title, p, c.b, i)
-		testing.expectf(c.t, false, "in SSA form %s\n%s", strings.to_string(title), text)
+		testing.expectf(c.t, false, "in SSA form (%v) %s\n%s", c.version, strings.to_string(title), text)
 	}
 }
 
 // For the end of a device: that everything in the plan was run in SSA form, the programs as a whole only with
 // `whole`, and a line about it.
-ssa_calls_expect :: proc(t: ^testing.T, p: ^Oracle_Call_Plan, dev: Corpus_Device, n: ^Ssa_Call_Counts, whole: bool) {
+ssa_calls_expect :: proc(t: ^testing.T, p: ^Oracle_Call_Plan, dev: Corpus_Device, all: ^[Ssa_Version]Ssa_Call_Counts, whole: bool) {
+	for &n, version in all do ssa_calls_expect_version(t, p, dev, version, &n, whole)
+}
+
+@(private = "file")
+ssa_calls_expect_version :: proc(t: ^testing.T, p: ^Oracle_Call_Plan, dev: Corpus_Device, version: Ssa_Version, n: ^Ssa_Call_Counts, whole: bool) {
 	mcu := corpus_device_names[dev]
-	log.infof("%s in SSA form: %d programs from reset to the return of main (%d instructions in %d of them ran from the flat IR), " +
+	log.infof("%s in SSA form: %v: %d programs from reset to the return of main (%d instructions in %d of them ran from the flat IR), " +
 		"%d calls compared with the flat IR, %d with simavr, %d differ; %d loads and stores compared; " +
 		"%d functions built and validated; %d of %d instructions (%.3f%%) in %d calls ran from the flat IR",
-		mcu, n.programs, n.programs_flat_steps, n.programs_fell_back, n.calls, n.with_simavr, n.failed, n.accesses, n.forms,
+		mcu, version, n.programs, n.programs_flat_steps, n.programs_fell_back, n.calls, n.with_simavr, n.failed, n.accesses, n.forms,
 		n.flat_steps, n.instrs, 100 * f64(n.flat_steps) / f64(max(n.instrs, 1)), n.fell_back)
 	programs, calls := 0, 0
 	if whole do for program in p.programs do if !corpus_is_skipped(p.skips, dev, program) do programs += len(corpus_levels)
 	for f in p.fns do if dev in f.devices && !corpus_is_skipped(p.skips, dev, f.program) do calls += len(corpus_levels) * p.calls
-	testing.expectf(t, n.failed == 0, "%s: %d calls differ in SSA form", mcu, n.failed)
-	testing.expectf(t, n.programs == programs, "%s: %d of %d programs were run in SSA form", mcu, n.programs, programs)
-	testing.expectf(t, calls > 0 && n.calls == calls, "%s: %d of %d calls were made in SSA form", mcu, n.calls, calls)
+	testing.expectf(t, n.failed == 0, "%s: %d calls differ in SSA form (%v)", mcu, n.failed, version)
+	testing.expectf(t, n.programs == programs, "%s: %d of %d programs were run in SSA form (%v)", mcu, n.programs, programs, version)
+	testing.expectf(t, calls > 0 && n.calls == calls, "%s: %d of %d calls were made in SSA form (%v)", mcu, n.calls, calls, version)
 	// An exception that explains nothing must go.
 	if dev == SSA_FLAT_DEVICE && oracle_call_is_default(p) && !corpus_is_skipped(p.skips, dev, SSA_FLAT_PROGRAM) do testing.expectf(t, n.fell_back > 0, "%s: no call needed the flat IR: SSA_FLAT_FUNCTION is out of date", mcu)
 }
@@ -347,7 +372,7 @@ ssa_corpus_calls :: proc(t: ^testing.T, dev: Corpus_Device) {
 	mcu := corpus_device_names[dev]
 	cfg, known := oracle_device_config(mcu)
 	if !testing.expectf(t, known, "%s: no avr.Config", mcu) do return
-	counts: Ssa_Call_Counts
+	counts: [Ssa_Version]Ssa_Call_Counts
 	for program in plan.programs {
 		if corpus_is_skipped(plan.skips, dev, program) do continue
 		for level in corpus_levels {
@@ -360,7 +385,7 @@ ssa_corpus_calls :: proc(t: ^testing.T, dev: Corpus_Device) {
 }
 
 @(private = "file")
-ssa_corpus_build :: proc(t: ^testing.T, p: ^Oracle_Call_Plan, dev: Corpus_Device, cfg: avr.Config, program, level: string, counts: ^Ssa_Call_Counts, allocator: runtime.Allocator) {
+ssa_corpus_build :: proc(t: ^testing.T, p: ^Oracle_Call_Plan, dev: Corpus_Device, cfg: avr.Config, program, level: string, counts: ^[Ssa_Version]Ssa_Call_Counts, allocator: runtime.Allocator) {
 	context.allocator = allocator
 	// The oracle test checks that simavr has the same bounds.
 	profile := cfg.profile

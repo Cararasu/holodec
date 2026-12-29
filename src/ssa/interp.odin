@@ -42,6 +42,11 @@ import "../ir"
 // store that is being run.
 Lookup :: #type proc(user: rawptr, entry: u64) -> ^Function
 
+// Called when control comes to the end of a block, before it goes on, so for tests that compare the values of two forms.
+// `values` are those of the running function by Value_Id, but not of constants. Only what was computed on the
+// way to here is up to date. They are not to be kept after the call.
+At_Block_End :: #type proc(user: rawptr, f: ^Function, block: Block_Id, values: []u64)
+
 // Where a run ends: when control comes to `addr`, and to `sp` if that is given. It is looked at when a function
 // is left or called and after every instruction of the flat IR, but not between the blocks of a function.
 Stop :: struct {
@@ -98,6 +103,8 @@ Runner :: struct {
 	stop:       Stop,
 	max_steps:  int,
 	max_values: int,
+	at_end:     At_Block_End,
+	at_end_user: rawptr,
 	waiting:    [dynamic]Frame,
 	values:     [dynamic]u64, // of the waiting frames, then of the running one, by Value_Id
 	phis:       [dynamic]u64,
@@ -111,8 +118,12 @@ Runner :: struct {
 //
 // The step limit is looked at once per block, before it, so up to a block's steps may be left. The program's
 // calls do not use the native stack. `s` lifts instructions if the flat IR comes to new ones.
-run :: proc(s: ^blocks.Store, m: ^ir.Machine, lookup: Lookup, user: rawptr, entry: u64, stop: Stop, max_steps: int, max_values := MAX_VALUES) -> Run_Result {
-	x := Runner{s = s, m = m, lookup = lookup, user = user, stop = stop, max_steps = max_steps, max_values = max_values}
+run :: proc(s: ^blocks.Store, m: ^ir.Machine, lookup: Lookup, user: rawptr, entry: u64, stop: Stop, max_steps: int,
+	max_values := MAX_VALUES, at_block_end: At_Block_End = nil, at_block_end_user: rawptr = nil) -> Run_Result {
+	x := Runner{
+		s = s, m = m, lookup = lookup, user = user, stop = stop, max_steps = max_steps, max_values = max_values,
+		at_end = at_block_end, at_end_user = at_block_end_user,
+	}
 	defer {
 		delete(x.waiting)
 		delete(x.values)
@@ -271,6 +282,7 @@ run_block :: proc(x: ^Runner) {
 		}
 	}
 
+	if x.at_end != nil do x.at_end(x.at_end_user, f, x.running.block, env[:len(f.values)])
 	t := &b.term
 	switch t.kind {
 	case .Goto:

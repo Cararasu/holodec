@@ -2442,6 +2442,12 @@ ssa_builds_the_corpus_attiny85 :: proc(t: ^testing.T) { build_corpus(t, .Attiny8
 // Every function of every build for a device.
 @(private = "file")
 build_corpus :: proc(t: ^testing.T, dev: Corpus_Device) {
+	for_each_corpus_build(t, dev, proc(t: ^testing.T, x: ^Fixture, name: string) -> int { return build_all(t, x, name) })
+}
+
+// Calls `check` with every build for a device, whose name is that of the file. It returns the number of functions.
+// The temporary allocator is cleared after each. Without the corpus there is nothing to do.
+for_each_corpus_build :: proc(t: ^testing.T, dev: Corpus_Device, check: proc(t: ^testing.T, x: ^Fixture, name: string) -> int) {
 	if !os.is_dir(CORPUS_OUT) {
 		log.infof("skipped: %s is absent; build it with corpus/build.sh (Linux or WSL)", CORPUS_OUT)
 		return
@@ -2469,7 +2475,7 @@ build_corpus :: proc(t: ^testing.T, dev: Corpus_Device) {
 			x: Fixture
 			defer fixture_destroy(&x)
 			if !testing.expectf(t, fixture_init_elf(&x, transmute([]u8)data, avr.config_for(profile)), "%s does not load", path) do continue
-			n := build_all(t, &x, path)
+			n := check(t, &x, path)
 			testing.expectf(t, n > 5, "%s: hardly any functions", path)
 			builds += 1
 			count += n

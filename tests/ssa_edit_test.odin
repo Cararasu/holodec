@@ -584,9 +584,14 @@ ssa_edit_unused_divisions :: proc(t: ^testing.T) {
 	zero, three := ssa.constant(f, 0, 8), ssa.constant(f, 3, 8)
 	testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
 	for code in ([]ir.Op_Code{.UDiv, .URem, .SDiv, .SRem}) do for by in ([]ssa.Value_Id{unknown, zero, three}) {
-		id := insert_at_end(t, f, 0, code, 8, {unknown, by})
-		ssa.remove_unused(f)
-		testing.expectf(t, (f.values[id].kind == .Op) == (by != three), "%v by %v", code, f.values[by])
+		for given in ([]bool{false, true}) {
+			id := insert_at_end(t, f, 0, code, 8, {unknown, by})
+			work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+			append(&work, id)
+			if given do ssa.remove_if_unused(f, &work)
+			else do ssa.remove_unused(f)
+			testing.expectf(t, (f.values[id].kind == .Op) == (by != three), "%v by %v", code, f.values[by])
+		}
 	}
 	ssa.edit_end(f)
 	expect_valid(t, &c)
@@ -982,6 +987,124 @@ owners_of_origins :: proc(f: ^ssa.Function) -> []ssa.Value_Id {
 	owners := make([]ssa.Value_Id, len(f.origins), context.temp_allocator)
 	for m, i in f.meta do for at := m.origins; at != 0; at = f.origins[at].next do owners[at] = ssa.Value_Id(i)
 	return owners
+}
+
+// `remove_if_unused` for all values leaves only what a look at the whole function is needed for, and says who has lost
+// a user.
+@(test)
+ssa_edit_remove_if_unused :: proc(t: ^testing.T) {
+	p: Program
+	defer program_destroy(&p)
+	if !program_init(t, &p) do return
+	count_users :: proc(f: ^ssa.Function) -> []int {
+		n := make([]int, len(f.values), context.temp_allocator)
+		for v, i in f.values do for use := v.users; use != 0; use = f.uses[use].next do n[i] += 1
+		return n
+	}
+	total, in_cycles := 0, 0
+	for &fn in p.a.fns.list {
+		free_all(context.temp_allocator)
+		whole, whole_err := ssa.build(&p.x.store, &fn)
+		defer ssa.destroy(whole)
+		f, err := ssa.build(&p.x.store, &fn)
+		defer ssa.destroy(f)
+		if !testing.expect(t, whole_err.kind == .None && err.kind == .None) do return
+		// Some values become 0, so that phis are left that only use each other.
+		for form in ([2]^ssa.Function{whole, f}) {
+			for i in 1 ..< len(form.values) do if v := form.values[i]; i % 3 == 0 && v.kind == .Op && v.type == .Bits && ssa.is_pure(&v) {
+				ssa.replace(form, ssa.Value_Id(i), ssa.constant(form, 0, v.bits))
+			}
+			phis := make([dynamic]ssa.Value_Id, context.temp_allocator)
+			for v, i in form.values do if v.kind == .Phi do append(&phis, ssa.Value_Id(i))
+			ssa.remove_trivial_phis(form, &phis)
+		}
+		all, _ := ssa.remove_unused(whole)
+
+		before := count_users(f)
+		work := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		lost := make([dynamic]ssa.Value_Id, context.temp_allocator)
+		for i in 0 ..< len(f.values) do append(&work, ssa.Value_Id(i), ssa.Value_Id(i))
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		removed, _ := ssa.remove_if_unused(f, &work, &lost)
+		ssa.edit_end(f)
+		testing.expect_value(t, len(work), 0)
+		has_lost := make([]bool, len(f.values), context.temp_allocator)
+		for id in lost do has_lost[id] = true
+		same := true
+		for n, i in count_users(f) {
+			same &&= (n != before[i]) == has_lost[i]
+			if n == 0 && f.values[i].kind == .Phi do same = false
+		}
+		testing.expectf(t, same, "0x%x: others have lost a user", fn.entry)
+		invalid := ssa.validate(f)
+		testing.expectf(t, invalid.kind == .None, "0x%x: %v", fn.entry, invalid)
+
+		rest := expect_unused_removed(t, f)
+		testing.expect_value(t, removed + rest, all)
+		for v, i in f.values do same &&= v.kind == whole.values[i].kind
+		testing.expectf(t, same && slice.equal(f.places[:], whole.places[:]), "0x%x: another function", fn.entry)
+		total += removed
+		in_cycles += rest
+	}
+	testing.expect(t, total > 1000 && in_cycles > 0, fmt.tprint(total, in_cycles))
+	free_all(context.temp_allocator)
+}
+
+// Each list of `remove_if_unused` and of `remove_trivial_phis` that cannot grow is an error, and the form is a right one, but
+// for trivial phis that are left.
+@(test)
+ssa_edit_removes_without_memory :: proc(t: ^testing.T) {
+	// The phis of the second loop, where b and c change nothing, are both made from the one of the first loop.
+	code := Code{
+		{op(.Not, r(B), r(B))},
+		{op(.Add, r(B), r(B), k(0)), branch(0x11)},
+		{set(C, r(B)), op(.And, tmp(0), r(B), r(D))},
+		{op(.Add, r(B), r(B), k(0)), op(.Add, r(C), r(C), k(0)), branch(0x13)},
+		{ret()},
+	}
+	// Nothing uses b in the loop, so nothing uses what its phi stands for once that is gone.
+	idle := Code{{op(.Not, r(B), r(B))}, {op(.Add, r(B), r(B), k(0)), branch(0x11)}, {set(B, k(1))}, {ret()}}
+	Way :: enum { Unused, Phis, Idle_Phi }
+	for way in Way do for fail_at := 1; ; fail_at += 1 {
+		c: Case
+		defer case_destroy(&c)
+		if !case_init(t, &c, way == .Idle_Phi ? idle : code) do return
+		f := c.f
+		phis := way != .Unused
+		start: ssa.Value_Id
+		not := place(f, .Write, 0x10, B)
+		if phis {
+			start = place(f, .Phi, 0x11, B)
+			testing.expect_value(t, ssa.replace(f, place(f, .Write, 0x11, B), start), ssa.Replace_Error.None)
+			if way == .Phis do for reg in ([]arch.Reg_Id{B, C}) do testing.expect_value(t, ssa.replace(f, place(f, .Write, 0x13, reg), place(f, .Phi, 0x13, reg)), ssa.Replace_Error.None)
+		} else {
+			for v, i in f.values do if v.kind == .Op && v.code == .And do start = ssa.Value_Id(i)
+		}
+		failing := Failing_Allocator{backing = context.allocator}
+		allocator := mem.Allocator{failing_allocator_proc, &failing}
+		// Without any room, so that every growth is a call.
+		work := make([dynamic]ssa.Value_Id, 1, 1, allocator)
+		other := make([dynamic]ssa.Value_Id, 0, 0, allocator)
+		defer { delete(work); delete(other) }
+		failing.calls, failing.fail_at = 0, fail_at
+		work[0] = start
+		testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+		err: ssa.Edit_Error
+		if phis do err = ssa.remove_trivial_phis(f, &work, &other)
+		else do _, err = ssa.remove_if_unused(f, &work, &other)
+		ssa.edit_end(f)
+		if err == .None {
+			testing.expect(t, fail_at > (way == .Idle_Phi ? 1 : 2) && f.values[start].kind == .Removed, fmt.tprint(way, fail_at))
+			if way == .Phis do testing.expect(t, place(f, .Write, 0x13, C) == not && place(f, .Write, 0x13, B) == not)
+			if phis do testing.expect_value(t, slice.contains(other[:], not), way == .Idle_Phi)
+			expect_valid(t, &c)
+			break
+		}
+		testing.expect_value(t, err, ssa.Edit_Error.Out_Of_Memory)
+		if !phis do expect_valid(t, &c)
+		if !testing.expect(t, fail_at < 20) do return
+	}
+	free_all(context.temp_allocator)
 }
 
 // Any replacement by something computed before, so that all kinds of values go, phis and pieces, too. That

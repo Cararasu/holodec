@@ -27,6 +27,7 @@ new_value :: proc(f: ^Function, v: Value, arguments: []Value_Id) -> Value_Id {
 		append(&f.edit.next, NO_VALUE)
 		append(&f.edit.prev, NO_VALUE)
 		append(&f.edit.label, 0)
+		append(&f.edit.alike, Alike{})
 	}
 	if len(arguments) > 0 do set_args(f, id, arguments)
 	return id
@@ -274,30 +275,58 @@ same_operation :: proc(f: ^Function, x, y: Value_Id) -> bool {
 
 // Removes the phis on `work` that only choose between themselves and one other value, and those
 // that become so by it. Phis without arguments yet are left alone. Uses up `work`.
-// A pass calls it for the phis that used what it has replaced.
-remove_trivial_phis :: proc(f: ^Function, work: ^[dynamic]Value_Id) {
+// A pass calls it for the phis that used what it has replaced. If given, `changed` gets the values that have
+// used a phi that was removed, for a pass that looks at them again, and the other value of that phi if nothing
+// uses it then. Some can be there several times, or be removed since then. An error says that one of the two lists
+// could not grow; then trivial phis can be left.
+//
+// Inside of an edit all calls together go over the equal arguments of a phi only once, however often it is on `work`.
+// Phis that all become the same value one after the other are the slow chain of replacements that insert.odin tells
+// of at its start.
+remove_trivial_phis :: proc(f: ^Function, work: ^[dynamic]Value_Id, changed: ^[dynamic]Value_Id = nil) -> Edit_Error {
 	for len(work) > 0 {
 		phi := pop(work)
 		if f.values[phi].kind != .Phi do continue
-		only := NO_VALUE
-		trivial := true
-		for arg in args(f, phi) {
-			if arg == phi || arg == only do continue
-			if only != NO_VALUE {
-				trivial = false
-				break
-			}
-			only = arg
-		}
-		if !trivial || only == NO_VALUE do continue
+		only := only_argument(f, phi)
+		if only == NO_VALUE do continue
 		for use := f.values[phi].users; use != 0; use = f.uses[use].next {
+			count_work(f)
 			user, _ := user_value(f.uses[use].user) or_continue
-			if user != phi && f.values[user].kind == .Phi do append(work, user)
+			if user == phi do continue
+			if f.values[user].kind == .Phi {
+				if _, no_memory := append(work, user); no_memory != nil do return .Out_Of_Memory
+			}
+			if changed != nil {
+				if _, no_memory := append(changed, user); no_memory != nil do return .Out_Of_Memory
+			}
 		}
 		// Same variable, and nobody asks a phi for its carry. In a loop that a pass has cut off, the
 		// other value can be computed from the phi itself; there it stays.
 		// That the phi is this value needs all arguments, also those that are the phi.
 		err := replace(f, phi, only, pass = .Trivial_Phis, basis = all_args_basis(f, phi))
 		assert(err == .None || err == .Cyclic)
+		if changed != nil && f.values[only].users == 0 {
+			if _, no_memory := append(changed, only); no_memory != nil do return .Out_Of_Memory
+		}
 	}
+	return .None
+}
+
+// The one value that a phi can be, apart from itself. NO_VALUE if there are several, or none.
+@(private = "file")
+only_argument :: proc(f: ^Function, phi: Value_Id) -> Value_Id {
+	list := args(f, phi)
+	if len(list) == 0 do return NO_VALUE
+	known: Alike
+	if f.edit != nil do known = f.edit.alike[phi]
+	defer if f.edit != nil do f.edit.alike[phi] = known
+	for ; int(known.next) < len(list); known.next += 1 {
+		count_work(f)
+		arg := list[known.next]
+		if arg == phi do continue
+		if list[known.first] == phi do known.first = known.next
+		if arg != list[known.first] do return NO_VALUE
+	}
+	only := list[known.first]
+	return only == phi ? NO_VALUE : only
 }

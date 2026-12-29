@@ -615,7 +615,7 @@ Oracle_Call_Run :: struct {
 	use:        []Oracle_Call_Allow_Use, // per oracle_call_allow_list entry
 
 	binaries, calls, steps, init_steps, mismatches, not_returned, allowed: int,
-	ssa:        Ssa_Call_Counts,
+	ssa:        [Ssa_Version]Ssa_Call_Counts,
 }
 
 // A failed call: its report so far, finished with a bisection after its batch.
@@ -795,8 +795,8 @@ oracle_corpus_functions_agree :: proc(t: ^testing.T) {
 			run.mismatches, run.not_returned, run.allowed, plan.calls, plan.seed,
 			time.duration_seconds(time.tick_since(dev_start)))
 		ssa_calls_expect(t, &plan, dev, &run.ssa, false)
-		testing.expectf(t, run.ssa.with_simavr == run.calls, "%s: %d of %d calls in SSA form were compared with simavr",
-			mcu, run.ssa.with_simavr, run.calls)
+		for n, version in run.ssa do testing.expectf(t, n.with_simavr == run.calls, "%s: %d of %d calls in SSA form (%v) were compared with simavr",
+			mcu, n.with_simavr, run.calls, version)
 		default_run := oracle_call_is_default(&plan)
 		if use := oracle_call_allow_expect_used(t, mcu, run.use, default_run); use != "" {
 			log.infof("%s: call allow-list use (checked: %v):%s", mcu, default_run, use)

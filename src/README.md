@@ -31,7 +31,9 @@ L3  ssa      one function in SSA form: values, places in the program, printer,
              limits a table (limits.odin), whether somebody has chosen its end
              (chosen_end.odin), what has been calculated already (done.odin), and
              the loop that makes facts of that for layer 2 (update.odin)
-L3+          simplification, signatures, AST: not written yet
+    simplify makes a form shorter that does the same in every run; so far it only
+             removes unused values, and only the tests use it
+L3+          signatures, AST: not written yet
 ```
 
 `src/main.odin` is `holodec.exe`, the command line tool on top of `session`. It parses the
@@ -646,6 +648,8 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
     later, and so on, is quadratic in the length of that chain.
   * `remove_unused` removes what no effect, exit, branch or result needs, also phis that only use each other. A division
     stays unless its divisor is a constant other than 0, as a run ends at a division by 0. Constants stay, too.
+  * `remove_if_unused` does that for given values and then for what they were computed from, in the time of what goes.
+    It does not find phis that only use each other.
 * **What nothing uses is gone, but not forgotten.** Such a value is `Removed`, and `resolve` gives `NO_VALUE` for it and
   for all that it had replaced, without a basis. Its places are gone with `Unused` as the reason, and its origins are in
   the list of `values[0]`, which says which instructions left nothing.
@@ -701,6 +705,26 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
   the jump that it runs for. A line also says which value it shows, if only a call without a name, and a piece which
   argument of that it names.
 
+**Simplifying it.** Package `simplify` (`simplify(f) -> Stats`) makes a form shorter that `build` has just made. It
+imports only `ssa` and `facts` and knows nothing about AVR.
+
+* It assumes nothing, so the simplified form does the same in every run, and it touches no effect and no edge: loads,
+  also unused ones, stores, calls, intrinsics, ordered writes, their order, the memory they take, and all blocks stay.
+  So a value that is left has the same id as in another form of the same function that stays as it was built.
+* There is no rule yet; it does only `remove_unused`. What rules will need is in `engine.odin`: a rule is a proc that
+  looks at one value and says what can take its place (`instead`). It may insert values, but only the engine calls
+  `replace`, removes the phis that become trivial, and counts. The arguments that a rule looks at it gets from `arg`, so
+  that what they rest on is in the basis of its answer. For now it cannot replace a phi.
+* A group of rules is applied until none of them finds anything and nothing is unused. After each answer the engine
+  looks again at the values with a new argument, at those from which a rule has read the arguments of one of these
+  (`arg` notes that), however far away, and at what has lost a user. All of that at most 16 times per value; what is
+  left then is found by another pass over all values.
+* An answer that `replace` refuses, as a carry asks about the old value or the new one is made from it, is no error; it
+  is tried again only after something else has changed. What a rule has inserted and nothing uses is removed at once
+  (`ssa.remove_if_unused`), and so is what the replaced value was computed from: an unused carry would be in the way of
+  other answers.
+* Rules that undo each other are stopped after 64 answers per value. What is there then is still a right form.
+
 **Running it.** `run` runs the program from an address until it comes to a `Stop`: an address, and
 the stack pointer there if it matters. With the return address as the stop that is one call of a function.
 It works on an `ir.Machine`, does its values with `ir.eval` and its accesses with `ir.load_value` and
@@ -743,6 +767,7 @@ It works on an `ir.Machine`, does its values with `ir.eval` and its accesses wit
   the form has no registers for that.
 * Steps are values, terminators and flat instructions. The limit is looked at once per block. In SSA form
   a step is not an instruction, so the count cannot be compared with that of the flat IR.
+* `at_block_end` is called at the end of each block with the values so far, for tests that compare two forms.
 
 ## Jump tables
 
@@ -1664,14 +1689,32 @@ Package `session` decides which file that is.
 * `ssa_edit_*` (`tests/ssa_edit_test.odin`): inserting and removing values. Random edits of every function of
   `workingdir/media_unit_fw.hex` are compared with plain lists and with the same steps outside of an edit, and the
   edited form must run like the plain one. What `remove_unused` removes is compared with its definition, applied the
-  slow way. The time is checked by the counted work (`Edit.work`) in a block with 4000 and 16000 instructions.
+  slow way, and `remove_if_unused` with that. The time is checked by the counted work (`Edit.work`) in a block with 4000
+  and 16000 instructions.
+* `simplify_*` (`tests/simplify_test.odin`): the simplified form of every function of `media_unit_fw.hex` and of the
+  whole corpus beside the plain one (`tests/two_forms.odin`). Both must have the same blocks, edges, terminators and
+  effects in the same order, with the same memory. Then both go the same random paths through the graph, whatever the
+  conditions say (`tests/two_forms_walk.odin`), and both run from the same random states. At the end of each block the
+  arguments of the effects and of the terminator, what each place leads to, and what each value has become must have the
+  same bits. A place may be gone only for a reason that is checked.
+  * The paths must reach 95% of the blocks that the graph has a way to; the log says how many, per device for the
+    corpus. Runs alone reach about half of those of `media_unit_fw.hex` and find fewer than half of the mistakes that
+    can be made there.
+  * Values from outside are random on a path: at the entry, from memory, after a call, and each `Undefined`. So a rule
+    that uses what a branch or a fact says about a value fails there, though it can be right. Phase 5.2 needs other
+    paths.
+  * `two_forms_*` (`tests/two_forms_test.odin`): that this comparison finds mistakes, each made in a right form on
+    purpose.
+  * `simplify_engine_*` (`tests/simplify_engine_test.odin`): the engine with made-up rules, also some that undo each
+    other or are always refused, with the form validated after each application, on small functions and on random code.
+    The time is checked by counted work.
 * `export_ssa_*`, `web_ssa` (`tests/export_ssa_test.odin`): the SSA form in the JSON. Its pieces put together are what `-ssa`
   prints, for every function of some programs, short and complete, and its numbers fit each other. The operations are
   compared with those of the `ssa.Function`, and their arguments also with the values that the line names.
-* `ssa_run_*` (`tests/ssa_interp_test.odin`): the SSA interpreter against the flat IR, from the same state. The
-  end, its address, the registers, all written memory, and the loads and stores with their order and values
-  must agree (`ir.Machine.observer` records them). If a run ends in the middle of a function's form, the
-  registers are left out, and at the step limit only the accesses so far are compared.
+* `ssa_run_*` (`tests/ssa_interp_test.odin`): the SSA interpreter against the flat IR, from the same state. The end, its
+  address, the registers, all written memory, and the loads and stores with their order and values must agree
+  (`ir.Machine.observer` records them). All of it is run with the simplified forms, too. If a run ends in the middle of
+  a function's form, the registers are left out, and at the step limit only the accesses so far are compared.
   * Small programs for every way to leave a function and to come back, with the number of instructions
     that had to run from the flat IR, which shows whether frames went on. For the right one there are forms in
     which a value from before a call is used after it, as contracts will make them.
@@ -1683,10 +1726,11 @@ Package `session` decides which file that is.
   * `ssa_run_avr_functions`: every function of `media_unit_fw.hex` and of some corpus builds, called with
     random registers and memory. `ssa_run_fibonacci_*`: the Fibonacci functions, with nothing left to the flat IR.
     `ssa_run_avr_rampz_and_eind`: calls and returns with values in RAMPZ and EIND, which are always 0 in the corpus.
-* `ssa_calls_agree_<device>` (`tests/ssa_call_test.odin`): the exit criterion of phase 3, without simavr. All
-  calls of `oracle_corpus_functions_agree` below, 7200 per device, and each of the 80 programs per device from reset
-  until `main` returns, in SSA form and from the flat IR. End address, registers, all written memory and the loads
-  and stores with their order and values must agree. `HOLODEC_ORACLE_CALLS` and `HOLODEC_ORACLE_SEED` work here, too.
+* `ssa_calls_agree_<device>` (`tests/ssa_call_test.odin`): the exit criterion of phase 3, without simavr. All calls of
+  `oracle_corpus_functions_agree` below, 7200 per device, and each of the 80 programs per device from reset until `main`
+  returns, in SSA form, plain and simplified, and from the flat IR. End address, registers, all written memory and the
+  loads and stores with their order and values must agree. `HOLODEC_ORACLE_CALLS` and `HOLODEC_ORACLE_SEED` work here,
+  too.
   * The forms come from the analysis of the `.elf` with its symbols, as in a session, and each is validated, places
     included, when a run first comes to it.
   * The test fails if a call leaves a single instruction to the flat IR, except `dense` of switch_dense on the
@@ -1765,14 +1809,13 @@ Against simavr 1.6 and avr-objdump (roadmap 1.2):
 * `oracle_pointer_to_registers_diverges_as_documented`: the pointer probe. ld/st through X/Y/Z
   onto r0..r31, SPL/SPH/SREG and RAMPZ/EIND on purpose; asserts the documented divergence
   and that plain unhooked I/O addresses agree.
-* `oracle_corpus_functions_agree`: call mode. Every function of `corpus/manifest.txt`, at every
-  level on every device, with 20 random inputs (`HOLODEC_ORACLE_CALLS`). Both sides run from
-  reset to `main`, set the arguments as avr-gcc passes them, then run until the function
-  returns. Result, step count, registers, SREG, SP, `.data`/`.bss` and the stack are compared.
-  A failed call is bisected to the first step where the two differ.
-  Every call then runs in SSA form, too, and is compared with the flat IR as in `ssa_calls_agree_*` and with
-  simavr's answer. Only the step count and the lowest stack pointer, which bounds the stack that is compared, are
-  those of the flat run: an SSA run counts values and has the stack pointer only where a function is left.
+* `oracle_corpus_functions_agree`: call mode. Every function of `corpus/manifest.txt`, at every level on every device,
+  with 20 random inputs (`HOLODEC_ORACLE_CALLS`). Both sides run from reset to `main`, set the arguments as avr-gcc
+  passes them, then run until the function returns. Result, step count, registers, SREG, SP, `.data`/`.bss` and the
+  stack are compared. A failed call is bisected to the first step where the two differ. Every call then runs in SSA
+  form, too, plain and simplified, and is compared with the flat IR as in `ssa_calls_agree_*` and with simavr's answer.
+  Only the step count and the lowest stack pointer, which bounds the stack that is compared, are those of the flat run:
+  an SSA run counts values and has the stack pointer only where a function is left.
 * `disassembly_matches_objdump`: every `corpus/out/*/*.lst` (`avr-objdump -d -z`) against
   `avr.format`, line by line, after the seven normalisation rules of `objdump_rules` in
   `tests/objdump_test.odin`: `Whitespace`, `Comment`, `Relative`, `Hex_Case`, `Invalid_Word`,

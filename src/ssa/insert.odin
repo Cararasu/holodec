@@ -6,7 +6,7 @@ import "../ir"
 // Adding and removing values, for passes. All of it is done inside of an edit:
 //
 //	edit_begin(f)
-//	... insert, insert_at_end, replace, remove_unused, next_value, is_computed_before ...
+//	... insert, insert_at_end, replace, remove_unused, remove_if_unused, next_value, is_computed_before ...
 //	edit_end(f)
 //
 // Block.phis and Block.values are plain lists, where every change in the middle moves the rest. So while a
@@ -32,11 +32,20 @@ Edit :: struct {
 	// Per value, a number that grows along its list, with gaps, so that a new value mostly finds one between
 	// those of its neighbours. For is_computed_before.
 	label:     [dynamic]u64,
+	alike:     [dynamic]Alike, // per value, for remove_trivial_phis
 	blocks:    []Edit_Block,
 	changed:   [dynamic]Block_Id, // whose lists in the function are out of date
 	// How many list entries, uses, places, origins and arguments the edit has gone over so far. It says how the time
 	// grows with the size of a function without a clock.
 	work:      int,
+}
+
+// Of a phi: all its arguments before `next` are the phi itself or the same value as argument `first`. If `first` is the phi
+// itself, all of them are. Within an edit this stays true, as arguments change only by `replace`, and that changes all
+// uses of a value alike: two that are the same stay the same. So nobody has to look at them again.
+@(private)
+Alike :: struct {
+	first, next: u32,
 }
 
 // Between two labels at the start of an edit, and after the last one. There are fewer than 1 << 30 values, so
@@ -70,7 +79,8 @@ edit_begin :: proc(f: ^Function, allocator := context.allocator) -> Edit_Error {
 		e.next = make([dynamic]Value_Id, values, e.allocator) or_return
 		e.prev = make([dynamic]Value_Id, values, e.allocator) or_return
 		e.label = make([dynamic]u64, values, e.allocator) or_return
-		e.changed = make([dynamic]Block_Id, e.allocator) or_return
+		e.alike = make([dynamic]Alike, values, e.allocator) or_return
+		e.changed = make([dynamic]Block_Id, 0, blocks, e.allocator) or_return // each is in it only once
 		e.blocks = make([]Edit_Block, blocks, e.allocator) or_return
 		return nil
 	}
@@ -129,6 +139,7 @@ edit_free :: proc(f: ^Function) {
 	delete(e.next)
 	delete(e.prev)
 	delete(e.label)
+	delete(e.alike)
 	delete(e.changed)
 	delete(e.blocks, e.allocator)
 	free(e, e.allocator)
@@ -380,6 +391,32 @@ remove_unused :: proc(f: ^Function) -> (removed: int, err: Edit_Error) {
 		drop_places(f, id)
 		drop_origins(f, id)
 		// Each of its users is removed as well, before it or after it, so its list of users ends empty.
+		remove(f, id, NO_VALUE)
+		removed += 1
+	}
+	return
+}
+
+// The same for the values on `work` alone, for a pass that knows what can have lost its last user: removes those that
+// nothing uses, then those of their arguments of which that is true then, and so on. It takes as long as the list and
+// what goes are large, and not as the function is. What `remove_unused` keeps stays here, too, and also phis that only use
+// each other: only a look at all values finds those.
+//
+// Uses up `work`, where a value can be several times, or be a constant or removed already. If given, `lost` gets
+// the values that have lost a user here; some can be there several times, or be removed since then. Only inside of
+// an edit. An error says that one of the two lists could not grow; then unused values can be left.
+remove_if_unused :: proc(f: ^Function, work: ^[dynamic]Value_Id, lost: ^[dynamic]Value_Id = nil) -> (removed: int, err: Edit_Error) {
+	for len(work) > 0 {
+		id := pop(work)
+		count_work(f)
+		if !is_live(f, id) || f.values[id].users != 0 || must_stay(f, f.values[id]) do continue
+		for arg in args(f, id) {
+			if _, no_memory := append(work, arg); no_memory != nil do return removed, .Out_Of_Memory
+			if lost == nil do continue
+			if _, no_memory := append(lost, arg); no_memory != nil do return removed, .Out_Of_Memory
+		}
+		drop_places(f, id)
+		drop_origins(f, id)
 		remove(f, id, NO_VALUE)
 		removed += 1
 	}
