@@ -41,7 +41,7 @@ Invalid_Kind :: enum u8 {
 	Bad_Block,      // its kind does not fit its place, its predecessors or its terminator
 	Wrong_Block,    // a value is not in the lists of exactly the one block it says
 	Misplaced_Phi,  // a phi among the values, or something else among the phis
-	Phi_Order,      // the phis of a block are not in the order of the variables, or two are for one
+	Phi_Order,      // the phis of a block are not in the order of the variables, two are for one, or one is after one of no variable
 	Trivial_Phi,    // it only chooses between itself and one other value, in a block that can be reached
 	Bad_Entry,      // not one Entry value for every variable, in their order and before any call
 	// Not one Result for every variable that the call, intrinsic or ordered write changes, in their order, or for a call
@@ -66,7 +66,8 @@ Invalid_Kind :: enum u8 {
 	Bad_Origin,
 	Place_Order,    // not sorted, or twice
 	// Bits that the value does not have, not the width of its register, gone with a value, Unused without a value that
-	// is, or with one that does not come from the instruction, although that has computed what it writes.
+	// is, or with one that does not come from the instruction, although that has computed what it writes. Of a phi of no
+	// variable, bits that another phi's place has, too.
 	Bad_Place,
 	Dead_Place,     // no live value, although no pass has marked it as gone
 	Place_List,     // not in the list of its value, or in another one
@@ -356,6 +357,11 @@ check_value :: proc(c: ^Checker, at: Invalid, v: ^Value) -> bool {
 			return fail(c, bad)
 		}
 	case .Entry, .Phi, .Result:
+		if v.kind == .Phi && v.imm == NO_VAR {
+			if v.type != .Bits || v.reg != REG_NONE do return fail(c, bad)
+			for i in 0 ..< n do check_arg(c, at, list, i, shape_of(v^)) or_return
+			break
+		}
 		if v.imm >= u64(len(f.vars)) || shape_of(v^) != shape_of_var(f, int(v.imm)) do return fail(c, bad)
 		if v.reg != f.vars[v.imm].reg do return fail(c, bad)
 		if v.kind == .Phi do for i in 0 ..< n do check_arg(c, at, list, i, shape_of(v^)) or_return
@@ -486,10 +492,11 @@ check_lists :: proc(c: ^Checker) -> bool {
 			at.value = id
 			check_member(c, at, 1) or_return
 			v := f.values[id]
+			no_var := v.imm == NO_VAR // these are in any order
 			if v.kind != .Phi do at.kind = .Misplaced_Phi
-			else if int(v.imm) <= var do at.kind = .Phi_Order
+			else if !no_var && int(v.imm) <= var do at.kind = .Phi_Order
 			if at.kind != .None do return fail(c, at)
-			var = int(v.imm)
+			var = no_var ? max(int) : int(v.imm)
 		}
 		entries := 0
 		// Entry and Result are what the registers of the machine hold when the interpreter comes to them,
@@ -860,12 +867,30 @@ check_definitions :: proc(c: ^Checker) -> bool {
 		#partial switch v.kind {
 		case .Phi:
 			start := f.blocks[v.block].addr
-			if v.type == .Bits do expect_place(c, .Phi, start, start, f.vars[v.imm].reg, Value_Id(i)) or_return
+			if v.imm == NO_VAR do check_joined_phi(c, Value_Id(i)) or_return
+			else if v.type == .Bits do expect_place(c, .Phi, start, start, f.vars[v.imm].reg, Value_Id(i)) or_return
 		case .Call:
 			for r in registers do expect_place(c, .Call_Result, v.addr, v.addr, r.reg) or_return
 		}
 	}
 	return expect_no_other_place(c, {.Entry, .Phi, .Call_Result}, unless_gone = {.Phi, .Call_Result})
+}
+
+// The places of phis that a phi of no variable stands for are those of its block, and no two have the same bits.
+@(private = "file")
+check_joined_phi :: proc(c: ^Checker, id: Value_Id) -> bool {
+	f := c.f
+	taken: u64
+	for at := f.meta[id].places; at != 0; at = f.places[at].next {
+		p := f.places[at]
+		if p.kind != .Phi do continue // what the program writes can be all or any part of the phi
+		if p.addr != f.blocks[f.values[id].block].addr || f.vars[f.var_of[p.reg]].reg != p.reg do return fail(c, about(f, .Unexpected_Place, p))
+		bits := ir.mask(p.bits) << p.offset
+		if taken & bits != 0 do return fail(c, about(f, .Bad_Place, p))
+		taken |= bits
+		c.known[at] = true
+	}
+	return true
 }
 
 // Which registers one instruction writes, their roots with them, and whether it has computed what they hold

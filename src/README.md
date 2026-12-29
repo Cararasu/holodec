@@ -32,8 +32,8 @@ L3  ssa      one function in SSA form: values, places in the program, printer,
              (chosen_end.odin), what has been calculated already (done.odin), and
              the loop that makes facts of that for layer 2 (update.odin)
     simplify makes a form shorter that does the same in every run: what applies
-             rules (engine.odin), and the rules (rules.odin, equal.odin, chain.odin).
-             Only the tests use it so far
+             rules (engine.odin), and the rules (rules.odin, equal.odin, chain.odin,
+             phis.odin). Only the tests use it so far
 L3+          signatures, AST: not written yet
 ```
 
@@ -636,6 +636,11 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
   would take the access out of the order. Nothing notices that.
   The caller must make sure that `new` is computed before the users of `old`, and with a piece before
   `old` itself.
+* **A phi of no variable** (`imm` is `NO_VAR`) is what a pass puts into the place of several phis of a block that are
+  parts of one number. `replace` moves their places to it, each with its piece, as the registers still get their values
+  there. So it is the only thing that a phi can be replaced by without a reason. It has no register, comes after the
+  phis of the variables, and is never a memory. `build` makes none. If a place is missing at such a phi, no check can
+  notice it: nothing else says that a register had a phi there.
 * **Edits.** A pass adds and removes values between `edit_begin` and `edit_end` (`src/ssa/insert.odin`). In between, the
   order of each block is a linked list beside the function, in memory of the caller's allocator, so a step does not take
   longer in a longer block. `Block.phis` and `Block.values` are out of date then, until `edit_sync` or `edit_end` writes
@@ -645,6 +650,8 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
     a block, with the address of the terminator for both. They refuse what `validate` would say of it alone. Whether its
     arguments are computed before it is for the caller to know (`is_computed_before`). They look for no equal value, and
     the new one has no origins until `replace` moves some to it.
+  * `insert_phi` adds a phi of no variable to a block, with one argument for each edge into it. The caller has to know
+    that each of them is computed at the end of the block that the edge comes from, and that the phi is not trivial.
   * `replace` takes as long as `old` has users, places and origins. To replace a value by one that is replaced itself
     later, and so on, is quadratic in the length of that chain.
   * `remove_unused` removes what no effect, exit, branch or result needs, also phis that only use each other. A division
@@ -666,15 +673,16 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
   phi rests on all its arguments. A place that is gone has no basis. `build` makes no assumption, so all are 0 there.
 * `validate` checks the rules of the form and returns the first thing that is wrong, with its value, block, argument or
   place: every value in exactly one block, arguments that are live and have the type, space and width their user needs
-  (the rules of `ir.validate`), computed on every way to their use, one phi argument per edge and no trivial phi, edges
-  the same from both ends, exits and calls with all variables, intrinsics and ordered writes with all spaces, the latter
-  with the right register, `no_addr` exactly where no instruction made the value (an Extract can have it or not), no
-  `site` for a call or for what no instruction made, lists of users, origins and places, and bases that the function's
-  table has. A removed value leads to a live one or, without a basis, to `values[0]`; only if there is one of the latter
-  can `values[0]` have origins and a place be gone as `Unused`. It needs only the function, so a pass can be followed by
-  it. Blocks that cannot be reached are allowed; there the arguments must be live values, but need not come before their
-  use, and a phi can be trivial: in a loop that is cut off, its only other value can be computed from the phi itself.
-  What a call leaves in the registers must be taken before the next call.
+  (the rules of `ir.validate`), computed on every way to their use, one phi argument per edge and no trivial phi, at a
+  phi of no variable only places of its own block, each for other bits, edges the same from both ends, exits and calls
+  with all variables, intrinsics and ordered writes with all spaces, the latter with the right register, `no_addr`
+  exactly where no instruction made the value (an Extract can have it or not), no `site` for a call or for what no
+  instruction made, lists of users, origins and places, and bases that the function's table has. A removed value leads
+  to a live one or, without a basis, to `values[0]`; only if there is one of the latter can `values[0]` have origins and
+  a place be gone as `Unused`. It needs only the function, so a pass can be followed by it. Blocks that cannot be
+  reached are allowed; there the arguments must be live values, but need not come before their use, and a phi can be
+  trivial: in a loop that is cut off, its only other value can be computed from the phi itself. What a call leaves in
+  the registers must be taken before the next call.
 * `validate_places` also needs the store and the `functions.Function`, and compares the form with the code. Every
   register write, also in the code that a jump runs through, once for each such jump, and every register after a call
   must have its place, with a live value or marked with the pass that removed it, and no other place of these two kinds
@@ -694,12 +702,15 @@ never changes. It imports `functions`, `facts`, `blocks`, `ir` and `arch`.
   whatever else only the state handed to a call or exit needs, and the computation of a return address; a jump through
   shared code is `switch t2 through 0x01d6`, and `...` stands for the hidden part of a state. A state lists the
   registers this function has written, so not those with what they had at the entry or after a call, and at a return not
-  the stack pointer. `.Complete` hides nothing. The numbers are made for the text and differ between the two. An ordered
-  write always has a line in its place, in both: `set if.1 = 0x0` for `cli`, `set if.2 = r0.1[7:1]` for `out SREG, r0`.
-  The write itself starts with `set`, as `if.1 = 0x0` would look like a branch. A line like `if.1 = r0.1[7:1]` can still
-  come before it, where the bit is computed: in the complete text, or if something else uses it, too. The complete text
-  (`-ssa=all`) adds the memory values that it takes, and has a `result` line for each that it gives. Other flags are
-  only in the short text if something shown uses them.
+  the stack pointer. It makes no difference for that whether a pass has joined phis (`src/ssa/untouched.odin`), if the
+  other rules have been applied, too. Only where an `extract` of a `concat` is left can the lists differ, as over an
+  edge from a block that cannot be reached, where no rule simplifies anything: it counts as written for a phi of a
+  register, but a joined phi is looked at bit by bit. `.Complete` hides nothing. The numbers are made for the text and
+  differ between the two. An ordered write always has a line in its place, in both: `set if.1 = 0x0` for `cli`, `set
+  if.2 = r0.1[7:1]` for `out SREG, r0`. The write itself starts with `set`, as `if.1 = 0x0` would look like a branch. A
+  line like `if.1 = r0.1[7:1]` can still come before it, where the bit is computed: in the complete text, or if
+  something else uses it, too. The complete text (`-ssa=all`) adds the memory values that it takes, and has a `result`
+  line for each that it gives. Other flags are only in the short text if something shown uses them.
 * `function_text` gives the same text as data, for a reader that must not parse it: blocks (with the indices of
   `Function.blocks`), lines and pieces, all as offsets into one text. Both procs run the same printer. A piece is plain
   or names a value or a block. The name of a value (`write_value_name`) has no padding and no width: these are plain
@@ -732,14 +743,16 @@ imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
   | `Zero_Chain` | `v[o:a] == 0 & v[o+a:b] == 0` is `v[o:a+b] == 0`, with the parts in any order, also if one of them is an operand of another `&` before it. That is Z over `cp` and `cpc` |
   | `Carry_Of_Constants` | a carry or overflow of a sum of constants is 0 or 1 |
   | `Chain` | `x0 + y0` and `x1 + y1 + its carry` are pieces of `concat(x0, x1) + concat(y0, y1)`, the same for `-` |
+  | `Join_Phis` | `concat(p, q)` of two phis of a block that are parts of one number is one phi of the concats of their arguments; p and q are pieces of it |
   | `Carry_Of_Zeros` | a carry or overflow of `x + K` or `x - K` is 0, if K has only zeros up to there |
 
   They come to an end: why is at `STAGES` in `rules.odin`, and a new rule must fit there. What a carry or overflow asks
   about is replaced only by the same operation, so `Order` and `Equal` can do that, and `Neutral` if the carry in is 0,
   and all others leave it as it is. Only `Chain` gives another answer to those questions first.
-* The rules come in three stages, each with all rules of the one before it: first without `Chain` and `Carry_Of_Zeros`,
-  then with `Chain`, and last with all. So the parts are simple when they are joined, and the low byte of `x + 0x100`,
-  which adds 0 and carries nothing, still belongs to the sum.
+* The rules come in four stages, each with all rules of the one before it: first without `Chain`, `Join_Phis` and
+  `Carry_Of_Zeros`, then with `Chain`, then with `Join_Phis`, and last with all. So the parts are simple when they are
+  joined, the concats of a sum say which phis belong together, and the low byte of `x + 0x100`, which adds 0 and carries
+  nothing, still belongs to the sum.
 * `Chain` joins two parts at a time, from the lowest one on, so three and more are a longer sum and take no longer. The
   parts can have any widths, up to 64 bits together; what is above that is a new sum with `carry(T, 64)` as its carry
   in. The sum T is put before the low part.
@@ -750,9 +763,19 @@ imports only `ssa`, `facts` and `ir` and knows nothing about AVR.
   * Parts stay apart if they are in different blocks or an operand of the high part is computed only after the low one:
     nothing is moved up. Also if the low part is already joined with another high part. `Stats.not_joined` counts all of
     these.
+* `Join_Phis` would be right for any two phis, but would make code longer that has two numbers. So on at least one of
+  the edges the arguments must be neighbouring pieces of one value, or two other phis of one block that are in a
+  `concat` themselves, as in loops inside of each other. Two constants say nothing. Nor do p and q themselves, as in a
+  loop where two numbers change places. One such edge is enough, also if the arguments of all others then need a
+  `concat` that was not there before.
+  * The concats of the arguments are made at the end of the blocks that the edges come from. This can be the block
+    itself, as what is computed there still has the values of this round.
+  * It joins two phis at a time. The phi for the first two parts and the third part are the next pair, up to 64 bits.
+  * A phi can be in two pairs. Then only one of them is joined, and the other one stays a `concat` with a piece of it.
 * A rule is a proc that looks at one value and says what can take its place (`instead`). It may insert values, but only
   the engine calls `replace`, removes the phis that become trivial, and counts. The arguments that a rule looks at it
-  gets from `arg`, so that what they rest on is in the basis of its answer. For now it cannot replace a phi.
+  gets from `arg`, so that what they rest on is in the basis of its answer. It can replace a phi only by one of no
+  variable in the same block.
 * Rules are called only for values of blocks that can be reached. In a loop that a pass has cut off, values can be made
   from each other, and rules would go round in it for ever or find what makes no sense. No rule is applied there; only
   what nothing uses is removed, and what is replaced elsewhere is replaced for its users there, too. A rule can come to
@@ -1752,14 +1775,20 @@ Package `session` decides which file that is.
     (`tests/made_up_code.odin`), at widths from 1 to 64 bits, with how often it must apply, also where it must not. A
     rule without a case is an error. Both forms are computed with all inputs, or with random ones and those at the
     edges. Each argument also gets a basis of its own: if it is another value, all that does not rest on it must stay
-    right.
-  * `simplify_random_functions_*` (there, too): 4000 random functions with all operations and all rules; a failure
+    right. For more than one block both forms also go all ways through the first four branches, whatever the conditions
+    say.
+  * `simplify_random_functions_*` (there, too): 5000 random functions with all operations and all rules; a failure
     prints the seed. 1000 more have registers that are parts of others, so that a value has the origins and places of
     several. `simplify_random_chains_*`: 3000 of sums in parts, with any widths, questions about any carry, late
-    operands, shared parts and branches in between.
+    operands, shared parts and branches in between. `simplify_random_loops_*`: 2000 of numbers in parts that become each
+    other, change places or get another part in loops.
   * `simplify_rules_chain_*` (there, too): what whole numbers in bytes become with all rules, where the registers and
     flags are then, and that the time grows with the length of the code, for many chains, a chain without an end, and
     chains that can be joined only from the last one back to the first.
+  * `simplify_rules_phis_*`, `simplify_rules_phi_places`, `simplify_fibonacci_text` (`tests/simplify_test.odin`): the
+    same for phis, with the loop of `fibonacci` in `fibseq.elf` as text. `simplify_rules_phis_untouched*` (at random
+    also against a definition of its own, bit by bit), `simplify_untouched_*`: calls and exits list the same registers
+    as without the joined phis.
   * The log says for `media_unit_fw.hex` and each device of the corpus how much smaller the forms are, how often each
     rule applied, and how many parts of sums were not joined and why. There is a bound for the size.
   * `simplify_engine_*` (`tests/simplify_engine_test.odin`): the engine with made-up rules, also some that undo each

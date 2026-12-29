@@ -17,6 +17,7 @@ Rule :: enum {
 	Zero_Chain,         // v[o:a] == 0 & v[o+a:b] == 0 -> v[o:a+b] == 0
 	Carry_Of_Constants, // a carry or overflow of an operation on constants -> 0 or 1
 	Chain,              // x0 + y0 and x1 + y1 + its carry -> pieces of concat(x0, x1) + concat(y0, y1), same for -
+	Join_Phis,          // concat of two phis of a block, if they are parts of one number -> the phi of the concats of their arguments
 	Carry_Of_Zeros,     // a carry or overflow of x + K or x - K, out of bits that are all 0 in K -> 0
 }
 
@@ -33,6 +34,7 @@ rule_procs := [Rule]Rule_Proc {
 	.Zero_Chain         = zero_chain,
 	.Carry_Of_Constants = carry_of_constants,
 	.Chain              = chain,
+	.Join_Phis          = join_phis,
 	.Carry_Of_Zeros     = carry_of_zeros,
 }
 
@@ -43,12 +45,14 @@ rule_procs := [Rule]Rule_Proc {
 // - Then chains, too, once their parts are as simple as they get. The other rules go on beside them and are not a stage of their own that takes
 //   turns with this one: if each chain can be joined only once the one before it is and is simplified, every turn would be another look at the whole
 //   function for one step.
+// - Then phis. Only what is a sum of whole numbers by then says that the phis of its bytes belong together. And of two phis that are one, a part
+//   that turns out to be the same on all ways is not found any more.
 // - Carry_Of_Zeros is last. In x + 0x100, byte by byte, the lowest part is x0 + 0, and its carry is 0. If it was replaced before
 //   the parts are joined, what is left would be x0 and a sum of the other bytes. A part of constants alone, as Carry_Of_Constants has it, is
 //   better left out of the sum: then its result is known.
 //
 // They come to an end, as each application makes one of these smaller, and none before it larger:
-// 1. the number of phis and of additions and subtractions with a carry in, in all blocks,
+// 1. the number of phis, and of additions and subtractions with a carry in, in all blocks,
 // 2. what is written if every value is written out in full wherever a phi, an effect, a result, a terminator or anything in a
 //    block that cannot be reached uses it, or a division that can be one by 0, which stays without users, too. It is written
 //    down to phis, effects, results, entry values and constants, so a value counts once for each way to it,
@@ -60,14 +64,16 @@ rule_procs := [Rule]Rule_Proc {
 // itself, and there would be no end to writing it, but no rule is applied there (see `Rule_Proc`). Where a phi takes a value from
 // there, that is written as only one thing.
 //
-// Phis go only by being trivial, and an addition with a carry in only becomes one without or goes. What takes their place can be long to
-// write, so they come first. Chain is the only rule that needs this: a high part and its carry in are gone then. Order and
+// Phis go by being trivial, or two of them become one, and an addition with a carry in only becomes one without or goes. What takes their
+// place can be long to write, so they come first. Two rules need this: with Chain a high part and its carry in are gone, and with Join_Phis there is
+// one phi less, however many operations it takes to put the arguments together. No other rule makes a phi. Order and
 // Small_Addend are the only rules that leave 2 and 3 as they are, and both put one operation into the place of another. Equal
 // leaves 2 as it is, and with swapped operands can make 4 larger, but 3 gets smaller. All others write less. A new rule
 // must do so, too. That is why some things are not done here that would do no harm by themselves, see `piece`.
 @(private, rodata)
-STAGES := [3]bit_set[Rule]{
-	~{.Chain, .Carry_Of_Zeros},
+STAGES := [4]bit_set[Rule]{
+	~{.Chain, .Join_Phis, .Carry_Of_Zeros},
+	~{.Join_Phis, .Carry_Of_Zeros},
 	~{.Carry_Of_Zeros},
 	~{},
 }
@@ -236,21 +242,30 @@ join_pieces :: proc(e: ^Engine, id: ssa.Value_Id) {
 		instead(e, id, new)
 		return
 	}
-	if op_of(f, high) != .Extract do return
-	v := arg(e, high, 0)
-	below, rest := low, ssa.NO_VALUE // next to `high`, and what is below that
-	if op_of(f, low) == .Concat do rest, below = arg(e, low, 0), arg(e, low, 1)
-	if op_of(f, below) != .Extract || arg(e, below, 0) != v do return
-	from, to := f.values[below], f.values[high]
-	if from.imm + u64(from.bits) != to.imm do return
-	joined := ssa.Piece{u8(from.imm), from.bits + to.bits}
+	v, joined, rest := neighbours(e, low, high)
+	if v == ssa.NO_VALUE do return
 	if rest == ssa.NO_VALUE {
 		instead(e, id, v, joined)
 		return
 	}
-	if joined.bits != f.values[v].bits do v = insert(e, .Extract, joined.bits, {v}, from.imm)
+	if joined.bits != f.values[v].bits do v = insert(e, .Extract, joined.bits, {v}, u64(joined.offset))
 	new := insert(e, .Concat, bits, {rest, v})
 	instead(e, id, new)
+}
+
+// If `high` is a piece of a value v and `low` the one below it: v, and both together. `low` can also be a concat whose last part is that
+// piece, then `rest` is what is below it. If they are not, v is NO_VALUE.
+@(private)
+neighbours :: proc(e: ^Engine, low, high: ssa.Value_Id) -> (v: ssa.Value_Id, joined: ssa.Piece, rest: ssa.Value_Id) {
+	f := e.f
+	if op_of(f, high) != .Extract do return
+	of := arg(e, high, 0)
+	below := low
+	if op_of(f, low) == .Concat do rest, below = arg(e, low, 0), arg(e, low, 1)
+	if op_of(f, below) != .Extract || arg(e, below, 0) != of do return
+	from, to := f.values[below], f.values[high]
+	if from.imm + u64(from.bits) != to.imm do return
+	return of, {u8(from.imm), from.bits + to.bits}, rest
 }
 
 // --- what rules ask -----------------------------------------------------------------------------

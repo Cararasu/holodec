@@ -1632,3 +1632,209 @@ ssa_edit_is_linear :: proc(t: ^testing.T) {
 	testing.expect(t, small > 500 && large <= 6 * small, fmt.tprint(small, large))
 	free_all(context.temp_allocator)
 }
+
+// --- phis of no variable -------------------------------------------------------------------------
+
+// The phi of concat(b, c) at the start of b1 of `init_loop`, with the concats of the arguments.
+@(private = "file")
+insert_b_c :: proc(t: ^testing.T, f: ^ssa.Function, b, c: ssa.Value_Id, loc := #caller_location) -> ssa.Value_Id {
+	arguments: [2]ssa.Value_Id
+	for &arg, i in arguments do arg = insert_at_end(t, f, f.blocks[1].preds[i].block, .Concat, 16, {ssa.args(f, b)[i], ssa.args(f, c)[i]}, loc = loc)
+	id, err := ssa.insert_phi(f, 1, 16, arguments[:])
+	testing.expect_value(t, err, ssa.Insert_Error.None, loc = loc)
+	return id
+}
+
+// Phis of b and c become one. What was chosen there is chosen there still: their places lead to its bits, and rest on what the caller says.
+@(test)
+ssa_edit_insert_phi :: proc(t: ^testing.T) {
+	c: Case
+	defer case_destroy(&c)
+	if !init_loop(t, &c) do return
+	f := c.f
+	phi_b, phi_c := place(f, .Phi, 0x11, B), place(f, .Phi, 0x11, C)
+	entry_b := place(f, .Entry, 0x10, B)
+	testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+	// Now phi_c also comes from an instruction, which it stands for.
+	testing.expect_value(t, ssa.replace(f, place(f, .Write, 0x13, B), phi_c), ssa.Replace_Error.None)
+	both := insert_b_c(t, f, phi_b, phi_c)
+	v := f.values[both]
+	testing.expectf(t, v.kind == .Phi && v.imm == ssa.NO_VAR && v.reg == arch.REG_NONE && v.block == 1 && v.no_addr && v.type == .Bits && v.bits == 16, "%v", v)
+	ssa.edit_sync(f)
+	expect_valid(t, &c) // also before it stands for anything
+	testing.expect(t, slice.equal(f.blocks[1].phis[:], []ssa.Value_Id{phi_b, phi_c, both}))
+
+	testing.expect_value(t, ssa.replace(f, phi_b, both, {0, 8}, basis = assume(f, 1)), ssa.Replace_Error.None)
+	testing.expect_value(t, ssa.replace(f, phi_c, both, {8, 8}, basis = assume(f, 2)), ssa.Replace_Error.None)
+	ssa.edit_sync(f)
+	expect_valid(t, &c)
+	for reg, i in ([]arch.Reg_Id{B, C}) {
+		p, ok := ssa.find_place(f, .Phi, 0x11, reg)
+		testing.expectf(t, ok && p.value == both && p.offset == u8(8 * i) && p.bits == 8 && p.gone == .None && p.basis == assume(f, u64(1 + i)), "%v", p^)
+	}
+	written, _ := ssa.find_place(f, .Write, 0x13, B)
+	testing.expectf(t, written.value == both && written.offset == 8, "%v", written^)
+	from := 0
+	for at := f.meta[both].origins; at != 0; at = f.origins[at].next do if o := f.origins[at]; o.addr == 0x13 {
+		testing.expectf(t, o.offset == 8 && o.bits == 8, "%v", o)
+		from += 1
+	}
+	testing.expect_value(t, from, 1)
+	testing.expect(t, slice.equal(f.blocks[1].phis[:], []ssa.Value_Id{both}))
+	testing.expect_value(t, f.values[both].reg, arch.REG_NONE)
+
+	// If it goes itself, then for a reason, and so do the places.
+	wide := insert_at_end(t, f, 0, .Concat, 16, {entry_b, entry_b})
+	testing.expect_value(t, ssa.replace(f, both, wide), ssa.Replace_Error.No_Pass)
+	testing.expect_value(t, ssa.replace(f, both, wide, pass = .Trivial_Phis), ssa.Replace_Error.None)
+	ssa.edit_end(f)
+	expect_valid(t, &c)
+	for reg in ([]arch.Reg_Id{B, C}) {
+		p, _ := ssa.find_place(f, .Phi, 0x11, reg)
+		testing.expectf(t, p.value == ssa.NO_VALUE && p.gone == .Trivial_Phis && p.basis == 0, "%v", p^)
+	}
+	free_all(context.temp_allocator)
+}
+
+// One phi of no variable can take the place of another one, also with other bits below it, and both can be there. With a pass the place is gone as always.
+@(test)
+ssa_edit_replace_by_phi :: proc(t: ^testing.T) {
+	c: Case
+	defer case_destroy(&c)
+	if !init_loop(t, &c) do return
+	f := c.f
+	phi_b, phi_c := place(f, .Phi, 0x11, B), place(f, .Phi, 0x11, C)
+	testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+	first := insert_b_c(t, f, phi_b, phi_c)
+	long: [2]ssa.Value_Id
+	for &arg, i in long do arg = insert_at_end(t, f, f.blocks[1].preds[i].block, .Concat, 24, {ssa.args(f, phi_c)[i], ssa.args(f, first)[i]})
+	second, err := ssa.insert_phi(f, 1, 24, long[:])
+	testing.expect_value(t, err, ssa.Insert_Error.None)
+	testing.expect_value(t, ssa.replace(f, phi_b, first, {0, 8}), ssa.Replace_Error.None)
+	testing.expect_value(t, ssa.replace(f, phi_c, first, {8, 8}, .Trivial_Phis), ssa.Replace_Error.None)
+	ssa.edit_sync(f)
+	expect_valid(t, &c)
+	testing.expect(t, slice.equal(f.blocks[1].phis[:], []ssa.Value_Id{first, second}))
+	gone, _ := ssa.find_place(f, .Phi, 0x11, C)
+	testing.expectf(t, gone.value == ssa.NO_VALUE && gone.gone == .Trivial_Phis, "%v", gone^)
+	testing.expect_value(t, ssa.replace(f, first, second, {8, 16}), ssa.Replace_Error.None)
+	moved, _ := ssa.find_place(f, .Phi, 0x11, B)
+	testing.expectf(t, moved.value == second && moved.offset == 8 && moved.bits == 8 && moved.gone == .None, "%v", moved^)
+	ssa.edit_end(f)
+	expect_valid(t, &c)
+	free_all(context.temp_allocator)
+}
+
+// Without a pass the place of a phi moves only to a phi of no variable in its block.
+@(test)
+ssa_edit_replace_by_phi_refuses :: proc(t: ^testing.T) {
+	c: Case
+	defer case_destroy(&c)
+	i :: proc(ops: ..ir.Op) -> []ir.Op { return slice.clone(ops, context.temp_allocator) }
+	// Phis for b and c at 0x12 and at 0x14.
+	code := slice.clone(Code{
+		i(branch(0x12)),
+		i(op(.Not, r(B), r(B)), op(.Not, r(C), r(C))),
+		i(op(.Xor, r(D), r(B), r(C)), branch(0x14)),
+		i(op(.Neg, r(B), r(B)), op(.Neg, r(C), r(C))),
+		i(op(.Xor, r(D), r(B), r(C))),
+		i(ret()),
+	}, context.temp_allocator)
+	if !case_init(t, &c, code) do return
+	f := c.f
+	at :: proc(f: ^ssa.Function, addr: u64) -> [2]ssa.Value_Id { return {place(f, .Phi, addr, B), place(f, .Phi, addr, C)} }
+	early, late := at(f, 0x12), at(f, 0x14)
+	testing.expect(t, early[0] != ssa.NO_VALUE && early[1] != ssa.NO_VALUE && late[0] != ssa.NO_VALUE && late[1] != ssa.NO_VALUE)
+	testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+	first, err := ssa.insert_phi(f, f.values[early[0]].block, 8, ssa.args(f, early[0]))
+	testing.expect_value(t, err, ssa.Insert_Error.None)
+	no_phi := place(f, .Entry, 0x10, B)
+	for w in ([]struct {old, new: ssa.Value_Id, pass: ssa.Pass}{
+		{late[0], first, .None},     // of another block
+		{late[0], late[1], .None},   // of a variable
+		{late[0], early[0], .None},
+		{early[0], first, .Unused},  // it is not gone
+		{early[0], no_phi, .None},
+	}) {
+		testing.expect_value(t, ssa.replace(f, w.old, w.new, pass = w.pass), ssa.Replace_Error.No_Pass)
+	}
+	testing.expect_value(t, ssa.replace(f, early[0], first), ssa.Replace_Error.None)
+	ssa.edit_end(f)
+	expect_valid(t, &c)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+ssa_edit_insert_phi_refuses :: proc(t: ^testing.T) {
+	c: Case
+	defer case_destroy(&c)
+	if !init_loop(t, &c) do return
+	f := c.f
+	b, sp := place(f, .Entry, 0x10, B), place(f, .Entry, 0x10, SP)
+	memory := f.blocks[0].values[ssa.space_var(f, DATA)]
+	_, err := ssa.insert_phi(f, 1, 8, {b, b})
+	testing.expect_value(t, err, ssa.Insert_Error.No_Edit)
+	testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+	gone := insert_at_end(t, f, 0, .Not, 8, {b})
+	ssa.remove_unused(f)
+	testing.expect_value(t, f.values[gone].kind, ssa.Kind.Removed)
+	values, uses := len(f.values), len(f.uses)
+	ssa.edit_sync(f)
+	for w in ([]struct {block: ssa.Block_Id, bits: u8, arguments: []ssa.Value_Id, err: ssa.Insert_Error}{
+		{0, 8, {}, .No_Position}, // no edge leads there
+		{ssa.Block_Id(len(f.blocks)), 8, {b, b}, .No_Position},
+		{ssa.NO_BLOCK, 8, {b, b}, .No_Position},
+		{1, 8, {b}, .Argument_Count},
+		{1, 8, {b, b, b}, .Argument_Count},
+		{1, 0, {b, b}, .Wrong_Width},
+		{1, 65, {b, b}, .Wrong_Width},
+		{1, 16, {sp, b}, .Wrong_Width},
+		{1, 8, {b, gone}, .Dead_Argument},
+		{1, 8, {ssa.NO_VALUE, b}, .Dead_Argument},
+		{1, 8, {b, 100000}, .Dead_Argument},
+		{1, 8, {b, memory}, .Wrong_Type},
+	}) {
+		id, refused := ssa.insert_phi(f, w.block, w.bits, w.arguments)
+		testing.expectf(t, id == ssa.NO_VALUE && refused == w.err, "%v: %v", w, refused)
+	}
+	testing.expect(t, len(f.values) == values && len(f.uses) == uses && len(f.edit.changed) == 0, "a refused insert has changed something")
+
+	// The arguments may be those of a value, which move while the new one is made.
+	old := place(f, .Phi, 0x11, B)
+	for _ in 0 ..< 200 {
+		id, _ := ssa.insert_phi(f, 1, 8, ssa.args(f, old))
+		testing.expect(t, slice.equal(ssa.args(f, id), ssa.args(f, old)))
+	}
+	ssa.remove_unused(f)
+	ssa.edit_end(f)
+	expect_valid(t, &c)
+	free_all(context.temp_allocator)
+}
+
+// The same with more arguments than have room in the value itself.
+@(test)
+ssa_edit_insert_phi_of_many_edges :: proc(t: ^testing.T) {
+	c: Case
+	defer case_destroy(&c)
+	code := make([][]ir.Op, 8, context.temp_allocator)
+	for &ops in code[:5] do ops = slice.clone([]ir.Op{op(.Not, r(B), r(B)), op(.Neg, r(C), r(C)), branch(0x16)}, context.temp_allocator)
+	code[5] = slice.clone([]ir.Op{op(.Not, r(C), r(C))}, context.temp_allocator)
+	code[6] = slice.clone([]ir.Op{op(.Xor, r(D), r(B), r(C))}, context.temp_allocator)
+	code[7] = slice.clone([]ir.Op{ret()}, context.temp_allocator)
+	if !case_init(t, &c, code) do return
+	f := c.f
+	phi_b, phi_c := place(f, .Phi, 0x16, B), place(f, .Phi, 0x16, C)
+	block := f.values[phi_b].block
+	testing.expect_value(t, len(f.blocks[block].preds), 6)
+	testing.expect_value(t, ssa.edit_begin(f), ssa.Edit_Error.None)
+	list := make([]ssa.Value_Id, 6, context.temp_allocator)
+	for &arg, i in list do arg = insert_at_end(t, f, f.blocks[block].preds[i].block, .Concat, 16, {ssa.args(f, phi_b)[i], ssa.args(f, phi_c)[i]})
+	id, err := ssa.insert_phi(f, block, 16, list)
+	testing.expect_value(t, err, ssa.Insert_Error.None)
+	testing.expect(t, slice.equal(ssa.args(f, id), list))
+	testing.expect_value(t, ssa.replace(f, phi_b, id, {0, 8}), ssa.Replace_Error.None)
+	testing.expect_value(t, ssa.replace(f, phi_c, id, {8, 8}), ssa.Replace_Error.None)
+	ssa.edit_end(f)
+	expect_valid(t, &c)
+	free_all(context.temp_allocator)
+}

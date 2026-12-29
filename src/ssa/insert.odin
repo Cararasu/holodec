@@ -9,7 +9,7 @@ import "../ir"
 // Adding and removing values, for passes. All of it is done inside of an edit:
 //
 //	edit_begin(f)
-//	... insert, insert_at_end, replace, remove_unused, remove_if_unused, next_value, is_computed_before ...
+//	... insert, insert_at_end, insert_phi, replace, remove_unused, remove_if_unused, next_value, is_computed_before ...
 //	edit_end(f)
 //
 // Block.phis and Block.values are plain lists, where every change in the middle moves the rest. So while a
@@ -297,7 +297,7 @@ is_computed_before :: proc(f: ^Function, d: ^Dominators, a, b: Value_Id) -> bool
 Insert_Error :: enum u8 {
 	None,
 	No_Edit,         // no edit is open
-	No_Position,     // `before` is no live value, or a constant or a phi; or there is no such block
+	No_Position,     // `before` is no live value, or a constant or a phi; or there is no such block, or no edge into it
 	Not_Pure,        // a Load or Store, or an operation that makes no value
 	Argument_Count,
 	Dead_Argument,   // no value, or a removed one
@@ -335,6 +335,30 @@ insert_at_end :: proc(f: ^Function, block: Block_Id, code: ir.Op_Code, bits: u8,
 	if int(block) >= len(f.blocks) do return NO_VALUE, .No_Position
 	addr := f.blocks[block].term.addr
 	return insert_op(f, block, f.edit.blocks[block].last[.Values], addr, addr, code, bits, arguments, imm)
+}
+
+// Adds a phi of no variable to a block, after those that it has. `arguments` has one value for each edge into the block. Its
+// place is for `replace` to bring, from the phis whose bits it has.
+//
+// Not checked: whether each argument is computed at the end of the block its edge comes from, and whether the phi is trivial.
+insert_phi :: proc(f: ^Function, block: Block_Id, bits: u8, arguments: []Value_Id) -> (id: Value_Id, err: Insert_Error) {
+	if f.edit == nil do return NO_VALUE, .No_Edit
+	if int(block) >= len(f.blocks) || len(f.blocks[block].preds) == 0 do return NO_VALUE, .No_Position
+	if len(arguments) != len(f.blocks[block].preds) do return NO_VALUE, .Argument_Count
+	for arg in arguments {
+		if !is_live(f, arg) do return NO_VALUE, .Dead_Argument
+		if f.values[arg].type != .Bits do return NO_VALUE, .Wrong_Type
+		if f.values[arg].bits != bits do return NO_VALUE, .Wrong_Width
+	}
+	arguments := arguments
+	few: [3]Value_Id // as in `insert_op`. More are not in the value itself
+	if len(arguments) <= len(few) {
+		copy(few[:], arguments)
+		arguments = few[:len(arguments)]
+	}
+	id = new_value(f, Value{kind = .Phi, type = .Bits, bits = bits, imm = NO_VAR, reg = REG_NONE, block = block, no_addr = true}, arguments)
+	put_after(f, id, f.edit.blocks[block].last[.Phis])
+	return id, .None
 }
 
 @(private = "file")

@@ -151,6 +151,37 @@ next_instruction :: proc(g: ^Graph) {
 	g.temps = 0
 }
 
+@(private = "file")
+jump_to :: proc(g: ^Graph, to: int) {
+	append(&g.now, ir.Op{code = .Jump, a = num(MADE_UP_START + u64(to), 16)})
+	next_instruction(g)
+}
+
+// The value itself, also after the register it is in has got another one.
+@(private = "file")
+kept :: proc(g: ^Graph, v: V) -> V {
+	to := V{kind = .Temp, bits = v.bits, index = g.temps}
+	g.temps += 1
+	append(&g.now, ir.Op{code = .Copy, dst = to, a = v})
+	return to
+}
+
+// A register with twice as many bits as x and y.
+@(private = "file")
+wide_ :: proc(g: ^Graph, name := "w") -> V { return register(g, name, 2 * g.n) }
+@(private = "file")
+x_y :: proc(g: ^Graph) -> V { return do_(g, .Concat, x_(g), y_(g)) }
+
+// Puts the bits of a value into registers, from the low end on.
+@(private = "file")
+split :: proc(g: ^Graph, v: V, into: ..V) {
+	all, at := kept(g, v), u64(0)
+	for r in into {
+		set(g, r, piece(g, all, at, r.bits))
+		at += u64(r.bits)
+	}
+}
+
 // Ends the instruction. If `c`, it goes on with instruction `to`, counted from 0, else with the next one.
 @(private = "file")
 branch :: proc(g: ^Graph, to: int, c: V) {
@@ -734,6 +765,269 @@ cases := [simplify.Rule][]Case{
 		}},
 		{name = "not more than 64 bits", codes = SUMS, fires = never, make = proc(g: ^Graph) { for v in some_parts(g, {65 - g.n, g.n}) do ask_all(g, v) }},
 	},
+	.Join_Phis = {
+		{name = "a sum in a loop", codes = SUMS, most = 32, make = proc(g: ^Graph) {
+			split(g, do_(g, g.op, x_y(g), wide_(g)), x_(g), y_(g))
+			branch(g, 0, c_(g))
+		}},
+		{name = "a narrow high part", most = 61, make = proc(g: ^Graph) {
+			z := register(g, "z", 3)
+			split(g, add(g, do_(g, .Concat, x_(g), z), register(g, "w", g.n + 3)), x_(g), z)
+			branch(g, 0, c_(g))
+		}},
+		{name = "a narrow low part", most = 61, make = proc(g: ^Graph) {
+			z := register(g, "z", 3)
+			split(g, add(g, do_(g, .Concat, z, x_(g)), register(g, "w", g.n + 3)), z, x_(g))
+			branch(g, 0, c_(g))
+		}},
+		{name = "behind two ways", most = 32, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, wide_(g), x_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		{name = "behind three ways, two of them with constants", most = 32, constants = 2, make = proc(g: ^Graph) {
+			set(g, x_(g), k_(g))
+			set(g, y_(g), k_(g, 1))
+			branch(g, 3, c_(g))
+			set(g, x_(g), num(0, g.n))
+			set(g, y_(g), num(1, g.n))
+			branch(g, 3, register(g, "d", 1))
+			split(g, wide_(g), x_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		// The most that is ever made for one answer: a constant for the high end on each of many ways but one.
+		{name = "constants at the high end of both", least = 8, most = 16, make = proc(g: ^Graph) {
+			WAYS :: 9
+			low := register(g, "low", 2 * g.n)
+			for i in 0 ..< u64(WAYS) {
+				set(g, low, do_(g, .Concat, x_(g), num(3 + i, g.n)))
+				set(g, y_(g), num(1 + i, g.n))
+				branch(g, WAYS + 1, c_(g))
+			}
+			split(g, register(g, "w", 3 * g.n), low, y_(g))
+			next_instruction(g)
+			out(g, do_(g, .Concat, low, y_(g)))
+		}},
+		{name = "a branch whose both ways lead there", most = 32, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, wide_(g), x_(g), y_(g))
+			branch(g, 2, register(g, "d", 1))
+			out(g, x_y(g))
+		}},
+		{name = "each way brings pieces, of the low, the middle or the high bits", most = 16, make = proc(g: ^Graph) {
+			all := register(g, "all", 4 * g.n)
+			branch(g, 2, c_(g))
+			split(g, all, x_(g), y_(g))
+			branch(g, 4, register(g, "d", 1))
+			split(g, piece(g, all, 2 * u64(g.n), 2 * g.n), x_(g), y_(g))
+			branch(g, 4, register(g, "d", 1))
+			split(g, piece(g, all, u64(g.n), 2 * g.n), x_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		{name = "a loop where nothing changes on one way", most = 32, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			branch(g, 0, c_(g))
+			split(g, add(g, x_y(g), wide_(g)), x_(g), y_(g))
+			branch(g, 0, register(g, "d", 1))
+		}},
+		{name = "they change places in a loop", most = 32, make = proc(g: ^Graph) {
+			split(g, wide_(g), x_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+			x := kept(g, x_(g))
+			set(g, x_(g), y_(g))
+			set(g, y_(g), x)
+			branch(g, 1, c_(g))
+		}},
+		{name = "loops inside of each other", most = 32, fires = twice, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			set(g, p_(g), x_(g))
+			set(g, q_(g), y_(g))
+			next_instruction(g)
+			out(g, do_(g, .Concat, p_(g), q_(g)))
+			set(g, x_(g), p_(g))
+			set(g, y_(g), q_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			set(g, q_(g), do_(g, .Neg, q_(g)))
+			branch(g, 1, c_(g))
+			branch(g, 0, register(g, "d", 1))
+		}},
+		{name = "one of two pairs with x", most = 32, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, wide_(g), x_(g), y_(g))
+			set(g, p_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+			out(g, do_(g, .Concat, x_(g), p_(g)))
+		}},
+		{name = "one pair of three in a row", most = 21, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, register(g, "w", 3 * g.n), x_(g), y_(g), p_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+			out(g, do_(g, .Concat, y_(g), p_(g)))
+		}},
+		{name = "three parts", most = 21, fires = twice, make = proc(g: ^Graph) {
+			split(g, add(g, do_(g, .Concat, x_y(g), p_(g)), register(g, "w", 3 * g.n)), x_(g), y_(g), p_(g))
+			branch(g, 0, c_(g))
+		}},
+		// The phi of both high parts and x are the next pair only once Join_Pieces has made one piece of what is put together for it.
+		{name = "three parts from the high end", most = 21, make = proc(g: ^Graph) {
+			split(g, add(g, do_(g, .Concat, x_(g), do_(g, .Concat, y_(g), p_(g))), register(g, "w", 3 * g.n)), x_(g), y_(g), p_(g))
+			branch(g, 0, c_(g))
+		}},
+		{name = "put together at several places, and the parts are used", most = 32, make = proc(g: ^Graph) {
+			split(g, wide_(g), x_(g), y_(g))
+			branch(g, 2, c_(g))
+			split(g, add(g, x_y(g), wide_(g)), x_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+			out(g, x_(g))
+			branch(g, 4, register(g, "d", 1))
+			out(g, x_y(g))
+			next_instruction(g)
+			out(g, x_y(g))
+			out(g, y_(g))
+		}},
+		{name = "not two values", most = 32, fires = never, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			set(g, x_(g), piece(g, wide_(g), 0, g.n))
+			set(g, y_(g), piece(g, wide_(g, "v"), u64(g.n), g.n))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		{name = "not the other way round, or the same bits twice", most = 32, fires = never, make = proc(g: ^Graph) {
+			branch(g, 3, c_(g))
+			split(g, wide_(g), y_(g), x_(g))
+			branch(g, 3, register(g, "d", 1))
+			set(g, x_(g), piece(g, wide_(g), 0, g.n))
+			set(g, y_(g), piece(g, wide_(g), 0, g.n))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		{name = "not with bits in between", most = 21, fires = never, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, register(g, "w", 3 * g.n), x_(g), p_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		{name = "not of constants, or what else the operations are made from", most = 32, constants = 2, fires = never, make = proc(g: ^Graph) {
+			set(g, x_(g), k_(g))
+			set(g, y_(g), k_(g, 1))
+			branch(g, 3, c_(g))
+			set(g, x_(g), do_(g, .Not, p_(g)))
+			set(g, y_(g), do_(g, .Not, p_(g)))
+			branch(g, 3, register(g, "d", 1))
+			set(g, x_(g), num(0, g.n))
+			set(g, y_(g), num(0, g.n))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		{name = "not x with itself", most = 32, fires = never, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, wide_(g), x_(g), y_(g))
+			next_instruction(g)
+			out(g, do_(g, .Concat, x_(g), x_(g)))
+		}},
+		{name = "not x with itself in loops inside of each other", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, do_(g, .Concat, x_(g), x_(g)))
+			set(g, p_(g), x_(g))
+			next_instruction(g)
+			out(g, do_(g, .Concat, p_(g), p_(g)))
+			set(g, x_(g), p_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			branch(g, 1, c_(g))
+			branch(g, 0, register(g, "d", 1))
+		}},
+		{name = "not if both get the same number", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			next_instruction(g)
+			out(g, do_(g, .Concat, p_(g), p_(g)))
+			set(g, x_(g), p_(g))
+			set(g, y_(g), p_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			branch(g, 1, c_(g))
+			branch(g, 0, register(g, "d", 1))
+		}},
+		// The arguments are two phis with a concat, but one of them is x or y.
+		{name = "not if x stays and y becomes another number", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			out(g, do_(g, .Concat, x_(g), p_(g)))
+			set(g, y_(g), p_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			branch(g, 0, c_(g))
+			set(g, x_(g), do_(g, .Not, x_(g))) // or it would be no phi
+			branch(g, 0, register(g, "d", 1))
+		}},
+		{name = "not if y stays and x becomes another number", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			out(g, do_(g, .Concat, p_(g), y_(g)))
+			set(g, x_(g), p_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			branch(g, 0, c_(g))
+			set(g, y_(g), do_(g, .Not, y_(g)))
+			branch(g, 0, register(g, "d", 1))
+		}},
+		{name = "not if y gets x, and x another number", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			out(g, do_(g, .Concat, p_(g), x_(g)))
+			set(g, y_(g), x_(g))
+			set(g, x_(g), p_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			branch(g, 0, c_(g))
+		}},
+		{name = "not phis of two blocks", most = 32, fires = never, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			set(g, x_(g), piece(g, wide_(g), 0, g.n))
+			branch(g, 4, register(g, "d", 1))
+			set(g, y_(g), piece(g, wide_(g), u64(g.n), g.n))
+			next_instruction(g)
+			out(g, x_y(g))
+		}},
+		{name = "not a phi with something else", most = 32, fires = never, make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, wide_(g), x_(g), y_(g))
+			next_instruction(g)
+			for v in ([]V{p_(g), do_(g, .Not, y_(g)), num(1, g.n)}) {
+				out(g, do_(g, .Concat, x_(g), v))
+				out(g, do_(g, .Concat, v, y_(g)))
+			}
+		}},
+		// As in "loops inside of each other", but the bytes of the inner one are never together, or not in this order.
+		{name = "not if the inner loop has two numbers", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			set(g, p_(g), x_(g))
+			set(g, q_(g), y_(g))
+			next_instruction(g)
+			out(g, do_(g, .Concat, q_(g), p_(g)))
+			out(g, do_(g, .Xor, p_(g), q_(g)))
+			set(g, x_(g), p_(g))
+			set(g, y_(g), q_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			set(g, q_(g), do_(g, .Neg, q_(g)))
+			branch(g, 1, c_(g))
+			branch(g, 0, register(g, "d", 1))
+		}},
+		{name = "not if they only change places, though both pairs are there", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			out(g, do_(g, .Concat, y_(g), x_(g)))
+			x := kept(g, x_(g))
+			set(g, x_(g), y_(g))
+			set(g, y_(g), x)
+			branch(g, 0, c_(g))
+		}},
+		{name = "not if each only gets the next one", most = 32, fires = never, make = proc(g: ^Graph) {
+			out(g, x_y(g))
+			out(g, do_(g, .Concat, y_(g), p_(g)))
+			set(g, x_(g), y_(g))
+			set(g, y_(g), p_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			branch(g, 0, c_(g))
+		}},
+	},
 	.Carry_Of_Zeros = {
 		{name = "every carry of x +- K", codes = SUMS, constants = 1, make = proc(g: ^Graph) { ask_all(g, do_(g, g.op, x_(g), k_(g))) }, fires = proc(g: ^Graph) -> int {
 			n := g.k[0] == 0 && g.n > 1 ? 1 : 0
@@ -862,6 +1156,78 @@ compare_computed :: proc(plain, simplified: ^ssa.Function, checks: []Form_Check,
 		count += 1
 		difference = compare(plain, simplified, &env, checks, inputs, u64(n))
 		if difference != "" do return
+	}
+	return
+}
+
+// Whether `compare_ways` can compute it: only entry values, phis and operations without a memory.
+@(private = "file")
+has_no_effects :: proc(f: ^ssa.Function) -> bool {
+	for v in f.values {
+		#partial switch v.kind {
+		case .Call, .Intrinsic, .Ordered_Write, .Result: return false
+		case .Op: if v.code == .Load || v.code == .Store do return false
+		}
+	}
+	return true
+}
+
+// Goes all ways through the first `BRANCHES` branches in both forms, whatever the conditions say, for all inputs if these have at most 10 bits
+// together, else for 200 random ones. At the end of each block all is compared that `same_effects` has left to compare. "" if they agree.
+@(private = "file")
+compare_ways :: proc(plain, simplified: ^ssa.Function, checks: [][]Form_Check) -> (difference: string, count: int) {
+	BRANCHES :: 4
+	// All phis of a block get their values at once.
+	run_block :: proc(f: ^ssa.Function, env, phis: []u64, block: ssa.Block_Id, edge: int, seed: u64) -> ir.Exec_Error {
+		b := &f.blocks[block]
+		for phi, i in b.phis {
+			arg := ssa.args(f, phi)[edge]
+			phis[i] = f.values[arg].kind == .Const ? f.values[arg].imm : env[arg]
+		}
+		for phi, i in b.phis do env[phi] = phis[i]
+		for id in b.values do if v := &f.values[id]; v.kind == .Op {
+			if v.code == .Undefined do env[id] = oracle_mix(seed ~ u64(id)) & ir.mask(v.bits)
+			else do env[id] = ssa.compute(nil, f, env, id) or_return
+		}
+		return .None
+	}
+	inputs := inputs_of(plain)
+	total := uint(0)
+	phis := make([]u64, len(plain.values) + len(simplified.values), context.temp_allocator)
+	for id in inputs do total += uint(plain.values[id].bits)
+	env := [Ssa_Version][]u64{.Plain = make([]u64, len(plain.values), context.temp_allocator), .Simplified = make([]u64, len(simplified.values), context.temp_allocator)}
+	for n in 0 ..< (total <= 10 ? u64(1) << total : 200) do for ways in 0 ..< u64(1) << BRANCHES {
+		rest, way := n, ways
+		for id in inputs {
+			bits := plain.values[id].bits
+			env[.Plain][id] = total <= 10 ? rest & ir.mask(bits) : random_value(bits)
+			env[.Simplified][id] = env[.Plain][id]
+			rest >>= bits
+		}
+		count += 1
+		block, edge, branches := ssa.Block_Id(0), 0, 0
+		for step in 0 ..< 20 {
+			seed := n << 10 + u64(step)
+			a, b := run_block(plain, env[.Plain], phis, block, edge, seed), run_block(simplified, env[.Simplified], phis, block, edge, seed)
+			if a != b do return "only one of them divides by 0", count
+			if a != .None do break
+			for c in checks[block] {
+				got, want := check_bits(simplified, env[.Simplified], c, .Simplified), check_bits(plain, env[.Plain], c, .Plain)
+				if got != want do return fmt.tprintf("the way %b: %s", ways, difference_text(simplified, block, c, got, want)), count
+			}
+			succs := plain.blocks[block].term.succs[:]
+			if len(succs) == 0 || (len(succs) > 1 && branches == BRANCHES) do break
+			slot := 0
+			if len(succs) > 1 {
+				slot = int(way & 1)
+				way >>= 1
+				branches += 1
+			}
+			to := succs[slot]
+			edge = 0
+			for plain.blocks[to].preds[edge] != (ssa.Pred{block, u32(slot)}) do edge += 1
+			block = to
+		}
 	}
 	return
 }
@@ -1014,6 +1380,11 @@ run_function :: proc(t: ^testing.T, rule: simplify.Rule, c: Case, graph: Graph, 
 		} else {
 			walk: Two_Forms_Walk
 			difference = walk_made_up(&forms[.Plain], &forms[.Simplified], &walk, 100, 10)
+			if difference == "" && has_no_effects(forms[.Plain].f) {
+				count: int
+				difference, count = compare_ways(forms[.Plain].f, f, checks)
+				tally.computed += count
+			}
 		}
 	}
 	return testing.expectf(t, difference == "", "%s: %s; it gives %s", what, difference, outputs_text(f))
@@ -1887,6 +2258,1008 @@ simplify_rules_chain_is_linear :: proc(t: ^testing.T) {
 	}
 }
 
+// --- phis ---------------------------------------------------------------------------------------
+
+// What the registers were at the start of the loop are pieces of the new phi. That rests on all arguments of both phis and of the concat, and on
+// what says that they belong together.
+@(test)
+simplify_rules_phi_places :: proc(t: ^testing.T) {
+	for first in ([]bool{false, true}) do phi_places(t, first)
+	free_all(context.temp_allocator)
+}
+
+// `first`: that the bytes belong together is known from the first argument, else from the last one.
+@(private = "file")
+phi_places :: proc(t: ^testing.T, first: bool) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	x, y := x_(&g), y_(&g)
+	if first do split(&g, wide_(&g), x, y)
+	next_instruction(&g)
+	if first {
+		out(&g, x_y(&g))
+		set(&g, x, do_(&g, .Not, x))
+		set(&g, y, do_(&g, .Not, y))
+	} else {
+		split(&g, add(&g, x_y(&g), wide_(&g)), x, y)
+	}
+	branch(&g, 1, c_(&g))
+	finish(&g)
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	f := m.f
+	START :: u64(MADE_UP_START + 1)
+	for i in 1 ..< len(f.uses) do f.uses[i].basis = facts.basis_of(&f.bases, {{key = facts.make_key(.Stack_Delta, facts.function(u64(i))), source = .Heuristic}})
+	want: facts.Basis_Id
+	read := 0
+	for v in f.values {
+		if v.kind != .Phi && (v.kind != .Op || (v.code != .Concat && v.code != .Extract)) do continue
+		for i in v.first_use ..< v.first_use + v.n_args {
+			want = facts.basis_union(&f.bases, want, f.uses[i].basis)
+			read += 1
+		}
+	}
+	testing.expect_value(t, read, 8)
+	stats, err := simplify.simplify(f, rules = {.Join_Phis})
+	testing.expect(t, err == .None && stats.applied[.Join_Phis] == 1 && made_up_valid(t, &m))
+	low, _ := ssa.find_place(f, .Phi, START, x.reg)
+	high, _ := ssa.find_place(f, .Phi, START, y.reg)
+	phi := f.values[low.value]
+	testing.expect(t, phi.kind == .Phi && phi.imm == ssa.NO_VAR && phi.reg == arch.REG_NONE && high.value == low.value && slice.equal(f.blocks[phi.block].phis[:], []ssa.Value_Id{low.value}))
+	testing.expect_value(t, [4]u8{low.offset, low.bits, high.offset, high.bits}, [4]u8{0, 8, 8, 8})
+	testing.expect(t, low.gone == .None && high.gone == .None)
+	testing.expect_value(t, [2]facts.Basis_Id{low.basis, high.basis}, [2]facts.Basis_Id{want, want})
+}
+
+@(private = "file")
+long_of :: proc(g: ^Graph, name: string) -> (v: [4]V) {
+	for &x, i in v do x = register(g, fmt.tprintf("%s%d", name, i), 8)
+	return
+}
+
+@(private = "file")
+long_part :: proc(g: ^Graph, v: []V) -> V {
+	all := v[0]
+	for x in v[1:] do all = do_(g, .Concat, all, x)
+	return all
+}
+
+@(private = "file")
+long_value :: proc(g: ^Graph, v: [4]V) -> V { return do_(g, .Concat, do_(g, .Concat, do_(g, .Concat, v[0], v[1]), v[2]), v[3]) }
+
+// a += b in bytes, as an 8 bit machine does it.
+@(private = "file")
+long_add :: proc(g: ^Graph, a, b: [4]V) {
+	sums: [4]V
+	carry: V
+	for &s, i in sums {
+		s = add(g, a[i], b[i], carry)
+		carry = carry_of(g, s)
+	}
+	for s, i in sums do set(g, a[i], s)
+}
+
+@(private = "file")
+call :: proc(g: ^Graph) {
+	append(&g.now, ir.Op{code = .Jump, a = num(0x1000, 16), hint = .Call})
+	next_instruction(g)
+}
+
+// Which registers the short text names at each call and exit, one line for each: "call p q", "return".
+listed_registers :: proc(f: ^ssa.Function) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	ssa.write_function(&sb, f)
+	list := strings.builder_make(context.temp_allocator)
+	for line in strings.split_lines(strings.to_string(sb), context.temp_allocator) {
+		if !strings.has_suffix(line, "...") do continue
+		what, _, state := strings.partition(line[2:], "  ")
+		strings.write_string(&list, strings.has_prefix(what, "return") ? "return" : strings.has_prefix(what, "call") ? "call" : what)
+		for x in strings.split(state, ", ", context.temp_allocator) {
+			name, is, _ := strings.partition(x, " = ")
+			if is != "" do fmt.sbprintf(&list, " %s", name)
+		}
+		strings.write_byte(&list, '\n')
+	}
+	return strings.to_string(list)
+}
+
+// The same list by another definition: each bit of a register is followed for itself to where it comes from. A bit of a phi is changed if one of
+// the arguments has something else there than this bit of the register. That is never so if no other bit of the way there is.
+@(private = "file")
+listed_by_bits :: proc(f: ^ssa.Function) -> string {
+	Bit :: struct {
+		id:  ssa.Value_Id, // a phi
+		var: int, // this bit of the register,
+		bit: u8, // whichever of the phi it is
+	}
+	is_changed :: proc(f: ^ssa.Function, changed: map[Bit]bool, id: ssa.Value_Id, at: u8, var: int, bit: u8) -> bool {
+		v := &f.values[id]
+		#partial switch v.kind {
+		case .Entry:  return int(v.imm) != var || at != bit
+		case .Result: return f.values[v.args[0]].kind != .Call || int(v.imm) != var || at != bit
+		case .Phi:
+			if v.imm != ssa.NO_VAR do return int(v.imm) != var || at != bit || changed[{id, var, bit}]
+			for i := f.meta[id].places; i != 0; i = f.places[i].next {
+				if p := f.places[i]; p.kind == .Phi && f.vars[var].reg == p.reg && p.offset + bit == at do return changed[{id, var, bit}]
+			}
+		case .Op:
+			#partial switch v.code {
+			case .Extract: return is_changed(f, changed, v.args[0], at + u8(v.imm), var, bit)
+			case .Concat, .ZExt:
+				border := f.values[v.args[0]].bits
+				if at < border do return is_changed(f, changed, v.args[0], at, var, bit)
+				if v.code == .Concat do return is_changed(f, changed, v.args[1], at - border, var, bit)
+			}
+		}
+		return true
+	}
+	changed := make(map[Bit]bool, context.temp_allocator)
+	for again := true; again; {
+		again = false
+		for b in f.blocks do for phi in b.phis {
+			if f.values[phi].type != .Bits do continue
+			for i := f.meta[phi].places; i != 0; i = f.places[i].next {
+				p := f.places[i]
+				if p.kind != .Phi do continue
+				var := int(f.var_of[p.reg])
+				for bit in 0 ..< p.bits do for arg in ssa.args(f, phi) {
+					if changed[{phi, var, bit}] || !is_changed(f, changed, arg, p.offset + bit, var, bit) do continue
+					changed[{phi, var, bit}] = true
+					again = true
+				}
+			}
+		}
+	}
+	list := strings.builder_make(context.temp_allocator)
+	add_line :: proc(list: ^strings.Builder, f: ^ssa.Function, changed: map[Bit]bool, what: string, state: []ssa.Value_Id, is_return: bool) {
+		strings.write_string(list, what)
+		for id, var in state {
+			reg := f.vars[var].reg
+			if reg == arch.REG_NONE || f.arch.registers[reg].bits == 1 || (is_return && reg == f.arch.stack_pointer) do continue
+			for bit in 0 ..< f.values[id].bits do if is_changed(f, changed, id, bit, var, bit) {
+				fmt.sbprintf(list, " %s", f.arch.registers[reg].name)
+				break
+			}
+		}
+		strings.write_byte(list, '\n')
+	}
+	for b in f.blocks {
+		for id in b.values do if f.values[id].kind == .Call do add_line(&list, f, changed, "call", ssa.args(f, id)[1:], false)
+		if b.term.kind == .Exit do add_line(&list, f, changed, "return", b.term.args[1:], true)
+	}
+	return strings.to_string(list)
+}
+
+// A register of 16 bits, and its two halves.
+@(private = "file")
+with_halves :: proc(g: ^Graph, name: string) -> (whole, low, high: V) {
+	whole = register(g, name, 16)
+	low = register(g, fmt.tprintf("%s_low", name), 8)
+	high = register(g, fmt.tprintf("%s_high", name), 8)
+	for half, i in ([]V{low, high}) {
+		r := &g.regs[half.reg]
+		r.parent, r.offset = whole.reg, u8(8 * i)
+	}
+	return
+}
+
+// Adds a number to the parts of another one, with a carry in that is always 0, which only the rules find out.
+@(private = "file")
+add_nothing :: proc(g: ^Graph, number: []V) {
+	carry := do_(g, .Carry, add(g, register(g, "e16", 16), num(0x100, 16)), imm = 8)
+	sums := make([]V, len(number), context.temp_allocator)
+	for &s, i in sums {
+		s = add(g, number[i], num(0, number[i].bits), carry)
+		carry = carry_of(g, s)
+	}
+	for s, i in sums do set(g, number[i], s)
+}
+
+// A call or exit does not list a register that the function has not written, also if its phi is joined with others.
+@(test)
+simplify_rules_phis_untouched :: proc(t: ^testing.T) {
+	store :: proc(g: ^Graph, v: V) { append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = v}) }
+	// Two loops inside of each other put the number together, and that is all that says that it is one. In the inner one there is a call, and then
+	// `change` on one of two ways. The part `zero` is 0 at first.
+	loops :: proc(g: ^Graph, number: []V, change: proc(g: ^Graph, number: []V) = nil, zero := -1) {
+		whole :: proc(g: ^Graph, number: []V) -> V {
+			v := number[0]
+			for x in number[1:] do v = do_(g, .Concat, v, x)
+			return v
+		}
+		OUTER, INNER, BEHIND :: 1, 2, 7
+		store(g, num(1, 8))
+		if zero >= 0 do set(g, number[zero], num(0, 8))
+		next_instruction(g)
+		store(g, whole(g, number))
+		next_instruction(g)
+		store(g, whole(g, number))
+		branch(g, BEHIND, c_(g))
+		call(g)
+		branch(g, 6, register(g, "e", 1))
+		if change != nil do change(g, number)
+		next_instruction(g)
+		jump_to(g, INNER)
+		branch(g, OUTER, register(g, "d", 1))
+		call(g)
+	}
+	Example :: struct {
+		name:   string,
+		make:   proc(g: ^Graph),
+		joined: int,
+		want:   string,
+		pieces: int, // that have a line
+		line:   string, // the text has it
+		plain:  string, // the list of the plain form, if it is another one
+	}
+	for x in ([]Example{
+		// In a plain form, what is taken out of a value that was put together counts as written, and so do all bits of a value.
+		{name = "taken out again unchanged", want = "call\ncall\nreturn\n", plain = "call p q r\ncall p q r\nreturn\n", make = proc(g: ^Graph) {
+			p, q, r := p_(g), q_(g), register(g, "r", 8)
+			again :: proc(g: ^Graph, p, q, r: V) {
+				split(g, do_(g, .Concat, p, q), p, q)
+				set(g, r, piece(g, r, 0, 8))
+			}
+			again(g, p, q, r)
+			call(g)
+			branch(g, 3, c_(g))
+			again(g, p, q, r)
+			next_instruction(g)
+			call(g)
+		}},
+		{name = "nothing is written", joined = 2, want = "call\ncall\nreturn\n", make = proc(g: ^Graph) { loops(g, {p_(g), q_(g)}) }},
+		{name = "four bytes", joined = 6, want = "call\ncall\nreturn\n", make = proc(g: ^Graph) {
+			a := long_of(g, "a")
+			loops(g, a[:])
+		}},
+		{name = "one byte is written on one way", joined = 2, want = "call q\ncall q\nreturn\n", pieces = 1, make = proc(g: ^Graph) {
+			loops(g, {p_(g), q_(g)}, proc(g: ^Graph, v: []V) { set(g, v[1], do_(g, .Not, v[1])) })
+		}},
+		{name = "the third of four bytes is written on one way", joined = 6, want = "call a2\ncall a2\nreturn\n", pieces = 1, make = proc(g: ^Graph) {
+			a := long_of(g, "a")
+			loops(g, a[:], proc(g: ^Graph, v: []V) { set(g, v[2], do_(g, .Not, v[2])) })
+		}},
+		// Each has only values from the entry and from calls, but one of them has those of the other one.
+		{name = "they change places on one way", joined = 2, want = "call p q\ncall p q\nreturn\n", pieces = 2, make = proc(g: ^Graph) {
+			loops(g, {p_(g), q_(g)}, proc(g: ^Graph, v: []V) {
+				low := kept(g, v[0])
+				set(g, v[0], v[1])
+				set(g, v[1], low)
+			})
+		}},
+		{name = "one gets the other one on one way", joined = 2, want = "call q\ncall q\nreturn\n", pieces = 1, make = proc(g: ^Graph) {
+			loops(g, {p_(g), q_(g)}, proc(g: ^Graph, v: []V) { set(g, v[1], v[0]) })
+		}},
+		// There is no phi of r. The place where it is written leads to the phi, too, but is none of a phi.
+		{name = "one always has what another register had, which gets it back", joined = 2, want = "call p r\ncall p r\nreturn\n", pieces = 1, make = proc(g: ^Graph) {
+			p, r := p_(g), register(g, "r", 8)
+			both := proc(g: ^Graph) {
+				set(g, register(g, "r", 8), p_(g))
+				store(g, do_(g, .Concat, p_(g), q_(g)))
+			}
+			set(g, p, r)
+			store(g, num(1, 8))
+			next_instruction(g)
+			both(g)
+			next_instruction(g)
+			both(g)
+			branch(g, 5, c_(g))
+			call(g)
+			set(g, p, r)
+			jump_to(g, 2)
+			branch(g, 1, register(g, "d", 1))
+			call(g)
+		}},
+		{name = "written on one way, with more ways behind it", want = "call\ncall p\ncall p\ncall p\nreturn\n", make = proc(g: ^Graph) {
+			call(g)
+			branch(g, 3, c_(g))
+			set(g, p_(g), do_(g, .Not, p_(g)))
+			next_instruction(g)
+			for _ in 0 ..< 2 {
+				branch(g, len(g.code) + 2, c_(g))
+				call(g)
+			}
+			store(g, num(1, 8))
+			next_instruction(g)
+			call(g)
+		}},
+		// An argument is a zext then.
+		{name = "the high byte is 0 at first", joined = 2, want = "call q\ncall q\nreturn\n", pieces = 1, line = "= zext p.0", make = proc(g: ^Graph) { loops(g, {p_(g), q_(g)}, zero = 1) }},
+		// The other argument is concat(concat(a0, a1), a2)[8:16] then, over a border.
+		{name = "two of three bytes that get themselves again", joined = 1, want = "call\nreturn\n", line = "[8:16]", make = proc(g: ^Graph) {
+			a := long_of(g, "a")
+			store(g, do_(g, .Concat, a[1], a[2]))
+			branch(g, 2, c_(g))
+			add_nothing(g, a[:3])
+			next_instruction(g)
+			store(g, do_(g, .Concat, a[1], a[2]))
+			call(g)
+		}},
+		// Registers and variables are not counted alike then. Half of what the last call left in `w` is still there.
+		{name = "one half of a register is written", joined = 2, want = "call\ncall\ncall w\nreturn\n", pieces = 2, make = proc(g: ^Graph) {
+			_, _, high := with_halves(g, "w")
+			loops(g, {p_(g), q_(g)})
+			set(g, high, do_(g, .Not, high))
+			call(g)
+		}},
+		{name = "one half of a register is written in a loop", joined = 2, want = "call w\ncall w\nreturn\n", pieces = 1, make = proc(g: ^Graph) {
+			with_halves(g, "w")
+			loops(g, {p_(g), q_(g)}, proc(g: ^Graph, v: []V) { set(g, register(g, "w_high", 8), do_(g, .Not, v[0])) })
+		}},
+		{name = "the low byte is 0 at first", joined = 2, want = "call p\ncall p\nreturn\n", pieces = 1, line = "= concat 0x0, q.0", make = proc(g: ^Graph) { loops(g, {p_(g), q_(g)}, zero = 0) }},
+	}) {
+		for join in ([]bool{false, true}) {
+			g := Graph{n = 8}
+			graph_init(&g)
+			x.make(&g)
+			finish(&g)
+			m: Made_Up
+			defer made_up_destroy(&m)
+			if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+			plain := listed_registers(m.f)
+			testing.expectf(t, plain == x.plain || x.plain == "", "%s, plain:\n%s", x.name, plain)
+			stats, err := simplify.simplify(m.f, rules = join ? ~{} : ~{.Join_Phis})
+			testing.expect(t, err == .None && made_up_valid(t, &m))
+			testing.expectf(t, stats.applied[.Join_Phis] == (join ? x.joined : 0), "%s: joined %d", x.name, stats.applied[.Join_Phis])
+			sb := strings.builder_make(context.temp_allocator)
+			ssa.write_function(&sb, m.f)
+			text := strings.to_string(sb)
+			testing.expectf(t, listed_registers(m.f) == x.want, "%s, joined %v:\n%s", x.name, join, text)
+			by_bits := listed_by_bits(m.f)
+			testing.expectf(t, by_bits == x.want, "%s, joined %v, by bits:\n%s", x.name, join, by_bits)
+			pieces := 0
+			for v in ([]string{"[0:8]", "[8:8]", "[16:8]", "[24:8]"}) do pieces += strings.count(text, v)
+			testing.expectf(t, !join || (pieces == x.pieces && strings.contains(text, x.line)), "%s:\n%s", x.name, text)
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+// The bits of a phi that is joined can come over any number of values of which each is a part of the next one. This is a row
+// of them, and at each there is such a phi: the time must grow with the length and not with its square. What was cut off can even be a ring.
+@(test)
+simplify_rules_phis_untouched_far :: proc(t: ^testing.T) {
+	FEW :: 750
+	small: int
+	for steps in ([]int{0, FEW, 4 * FEW}) {
+		ring := steps == 0
+		g := Graph{n = 8}
+		graph_init(&g)
+		p, q, v := p_(&g), q_(&g), register(&g, "v", 24)
+		round :: proc(g: ^Graph, v: V) { set(g, v, piece(g, do_(g, .Concat, c_(g), v), 1, 24)) }
+		take :: proc(g: ^Graph, p, q, v: V) {
+			all := kept(g, v)
+			set(g, p, piece(g, all, 0, 8))
+			set(g, q, piece(g, all, 8, 8))
+		}
+		together :: proc(g: ^Graph, p, q: V) { append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = do_(g, .Concat, p, q)}) }
+		if ring {
+			// 0 goes on to 1 or 3. 1 is cut off, and 2 goes back to it or on to 3.
+			branch(&g, 3, c_(&g))
+			round(&g, v)
+			next_instruction(&g)
+			take(&g, p, q, v)
+			branch(&g, 1, register(&g, "d", 1))
+			together(&g, p, q)
+		} else {
+			set(&g, v, do_(&g, .Concat, do_(&g, .Concat, p, q), register(&g, "r", 8)))
+			for _ in 0 ..< steps {
+				round(&g, v)
+				branch(&g, len(g.code) + 2, c_(&g))
+				take(&g, p, q, v)
+				next_instruction(&g)
+				together(&g, p, q)
+			}
+		}
+		next_instruction(&g)
+		call(&g)
+		finish(&g)
+		m: Made_Up
+		defer made_up_destroy(&m)
+		if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		f := m.f
+		if ring {
+			for to, slot in f.blocks[0].term.succs do if f.blocks[to].addr == MADE_UP_START + 1 {
+				made_up_cut(f, 0, slot)
+				break
+			}
+			place, found := ssa.find_place(f, .Phi, MADE_UP_START + 1, v.reg)
+			if !testing.expect(t, found) do return
+			phi := place.value
+			testing.expect_value(t, len(ssa.args(f, phi)), 1)
+			testing.expect_value(t, ssa.replace(f, phi, ssa.args(f, phi)[0], pass = .Trivial_Phis), ssa.Replace_Error.None)
+			if !made_up_valid(t, &m) do return
+		}
+		stats, err := simplify.simplify(f, rules = {.Join_Phis})
+		testing.expect(t, err == .None && made_up_valid(t, &m))
+		testing.expect_value(t, stats.applied[.Join_Phis], ring ? 1 : steps)
+		list := listed_registers(f)
+		testing.expectf(t, list == (ring ? "call p q v\nreturn\n" : "call v\nreturn\n"), "ring %v: %s", ring, list)
+		if ring do continue
+		// In an open edit the work is counted.
+		testing.expect_value(t, ssa.edit_begin(f, context.temp_allocator), ssa.Edit_Error.None)
+		before := f.edit.work
+		sb := strings.builder_make(context.temp_allocator)
+		ssa.write_function(&sb, f)
+		work := f.edit.work - before
+		ssa.edit_end(f)
+		log.infof("%d values: work %d", len(f.values), work)
+		if steps == FEW do small = work
+		else do testing.expectf(t, small > len(f.values) / 4 && work <= 5 * small, "work %d and %d", small, work)
+	}
+	free_all(context.temp_allocator)
+}
+
+// The same for random loops and calls, where numbers of several parts become each other: joined or not, the same registers are listed, and these are
+// the ones of which a bit was changed.
+@(test)
+simplify_rules_phis_untouched_random :: proc(t: ^testing.T) {
+	joined, some, none := 0, 0, 0
+	for n in 0 ..< 1500 {
+		seed := 20261230_1 * 10000 + u64(n)
+		random := rand.create(seed)
+		context.random_generator = rand.default_random_generator(&random)
+		g := Graph{n = 8}
+		graph_init(&g)
+		numbers: [2][]V
+		count := rand.choice([]int{2, 2, 3, 4})
+		halves := rand.int_max(3) == 0 // of the first part of each
+		low, high: [2]V
+		for &v, i in numbers {
+			v = make([]V, count, context.temp_allocator)
+			for &x, k in v {
+				if k == 0 && halves do x, low[i], high[i] = with_halves(&g, fmt.tprintf("n%d_0", i))
+				else do x = register(&g, fmt.tprintf("n%d_%d", i, k), 8)
+			}
+		}
+		length := 4 + rand.int_max(8)
+		for _ in 0 ..< length {
+			which := rand.int_max(2)
+			a := numbers[which]
+			for _ in 0 ..< rand.int_max(3) {
+				i, k := rand.int_max(count), rand.int_max(count)
+				if a[i].bits != a[k].bits do i = k
+				switch rand.int_max(18) {
+				case 0:
+					x := a[k]
+					if x.bits == 16 && rand.int_max(3) > 0 do x = rand.int_max(2) == 0 ? low[which] : high[which]
+					set(&g, x, do_(&g, .Not, x))
+				case 1: set(&g, a[k], num(0, a[k].bits))
+				case 2: set(&g, a[k], rand.choice(numbers[:])[k])
+				case 3:
+					low := kept(&g, a[i])
+					set(&g, a[i], a[k])
+					set(&g, a[k], low)
+				case 4: add_nothing(&g, a)
+				case 5: // all but the first part are taken out of the whole again
+					all := kept(&g, long_part(&g, a))
+					at := u64(a[0].bits)
+					for x in a[1:] {
+						set(&g, x, piece(&g, all, at, x.bits))
+						at += u64(x.bits)
+					}
+				case: // a number is put together, mostly one that is the same everywhere, or with two parts swapped
+					v := slice.clone(numbers[rand.int_max(6) / 5], context.temp_allocator)
+					if rand.int_max(5) == 0 do v[0], v[1] = v[1], v[0]
+					if rand.int_max(3) == 0 do v = v[len(v) - 2:]
+					append(&g.now, ir.Op{code = .Store, space = 1, a = register(&g, "sp", 16), b = long_part(&g, v)})
+				}
+			}
+			if rand.int_max(4) == 0 do append(&g.now, ir.Op{code = .Jump, a = num(0x1000, 16), hint = .Call})
+			else if rand.int_max(3) > 0 {
+				branch(&g, rand.int_max(length + 1), register(&g, rand.int_max(2) == 0 ? "c" : "d", 1))
+				continue
+			}
+			next_instruction(&g)
+		}
+		call(&g)
+		finish(&g)
+		listed: [2]string
+		for &list, join in listed {
+			m: Made_Up
+			defer made_up_destroy(&m)
+			if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+			stats, err := simplify.simplify(m.f, rules = join == 1 ? ~{} : ~{.Join_Phis})
+			if !testing.expect(t, err == .None && made_up_valid(t, &m)) do return
+			list = listed_registers(m.f)
+			by_bits := listed_by_bits(m.f)
+			if !testing.expectf(t, list == by_bits, "seed %d, joined %d:\n%s\nand by bits\n%s", seed, join, list, by_bits) do return
+			if stats.applied[.Join_Phis] == 0 do continue
+			joined += 1
+			names := strings.count(list, "n0_") + strings.count(list, "n1_")
+			some += names
+			none += 2 * count * strings.count(list, "\n") - names
+		}
+		if !testing.expectf(t, listed[0] == listed[1], "seed %d:\n%s\nand with joined phis\n%s", seed, listed[0], listed[1]) do return
+		free_all(context.temp_allocator)
+	}
+	log.infof("%d functions with joined phis: %d registers listed, %d not", joined, some, none)
+	testing.expect(t, joined > 200 && some > 400 && none > 1000)
+}
+
+// All rules together, as text.
+@(test)
+simplify_rules_phis_with_others :: proc(t: ^testing.T) {
+	Example :: struct {
+		name: string,
+		make: proc(g: ^Graph),
+		want: string,
+	}
+	// There are no numbers but in the sums, and in what is done at the end.
+	for x in ([]Example{
+		{name = "a sum of four bytes in a loop", make = proc(g: ^Graph) {
+			a, b := long_of(g, "a"), long_of(g, "b")
+			for v in a do set(g, v, num(0, 8))
+			next_instruction(g)
+			long_add(g, a, b)
+			branch(g, 1, c_(g))
+			out(g, long_value(g, a))
+		}, want = `
+b0:  0x0010
+  goto b1
+b1:  0x0011  from b0, b1
+  t1:32 = phi  b0: 0x0, b1: o10.1
+  t2:16 = concat b0.0, b1.0
+  t3:24 = concat t2, b2.0
+  t4:32 = concat t3, b3.0
+  o10.1 = add t1, t4
+  a0.1  = o10.1[0:8]
+  a1.1  = o10.1[8:8]
+  a2.1  = o10.1[16:8]
+  a3.1  = o10.1[24:8]
+  if c.0 goto b1 else b2
+b2:  0x0012  from b1
+  return  a0 = a0.1, a1 = a1.1, a2 = a2.1, a3 = a3.1, o10 = o10.1, ...
+`},
+		{name = "loops inside of each other", make = proc(g: ^Graph) {
+			a, b, s := long_of(g, "a"), long_of(g, "b"), long_of(g, "s")
+			for v in a do set(g, v, num(0, 8))
+			for v, i in s do set(g, v, num(i == 0 ? 1 : 0, 8))
+			next_instruction(g)
+			for v, i in s do set(g, v, a[i])
+			next_instruction(g)
+			long_add(g, s, b)
+			branch(g, 2, c_(g))
+			for v, i in a do set(g, v, s[i])
+			branch(g, 1, register(g, "d", 1))
+			out(g, long_value(g, a))
+		}, want = `
+b0:  0x0010
+  goto b1
+b1:  0x0011  from b0, b3
+  t1:32 = phi  b0: 0x0, b3: o15.1
+  goto b2
+b2:  0x0012  from b1, b2
+  t2:32 = phi  b1: t1, b2: o15.1
+  t3:16 = concat b0.0, b1.0
+  t4:24 = concat t3, b2.0
+  t5:32 = concat t4, b3.0
+  o15.1 = add t2, t5
+  s0.1  = o15.1[0:8]
+  s1.1  = o15.1[8:8]
+  s2.1  = o15.1[16:8]
+  s3.1  = o15.1[24:8]
+  if c.0 goto b2 else b3
+b3:  0x0013  from b2
+  if d.0 goto b1 else b4
+b4:  0x0014  from b3
+  return  a0 = s0.1, a1 = s1.1, a2 = s2.1, a3 = s3.1, s0 = s0.1, s1 = s1.1, s2 = s2.1, s3 = s3.1, o15 = o15.1, ...
+`},
+		{name = "both ways bring the same", make = proc(g: ^Graph) {
+			branch(g, 2, c_(g))
+			split(g, wide_(g), x_(g), y_(g))
+			jump_to(g, 3)
+			split(g, wide_(g), x_(g), y_(g))
+			next_instruction(g)
+			out(g, x_y(g))
+		}, want = `
+b0:  0x0010
+  if c.0 goto b2 else b1
+b1:  0x0011  from b0
+  goto b3
+b2:  0x0012  from b0
+  goto b3
+b3:  0x0013  from b1, b2
+  y.1 = w.0[8:8]
+  x.1 = w.0[0:8]
+  return  x = x.1, y = y.1, o5 = w.0, ...
+`},
+		{name = "three bytes, put together from the high end", make = proc(g: ^Graph) {
+			x, y, p := x_(g), y_(g), p_(g)
+			split(g, add(g, do_(g, .Concat, x, do_(g, .Concat, y, p)), register(g, "w", 24)), x, y, p)
+			branch(g, 0, c_(g))
+		}, want = `
+b0:  0x0010
+  t1:16 = concat y.0, p.0
+  t2:24 = concat x.0, t1
+  goto b1
+b1:  0x0010  from b0, b1
+  t3:24 = phi  b0: t2, b1: t4
+  t4:24 = add t3, w.0
+  x.1   = t4[0:8]
+  y.1   = t4[8:8]
+  p.1   = t4[16:8]
+  if c.0 goto b1 else b2
+b2:  0x0011  from b1
+  return  x = x.1, y = y.1, p = p.1, ...
+`},
+		{name = "each byte with the next one", make = proc(g: ^Graph) {
+			a := long_of(g, "a")
+			out(g, do_(g, .Concat, a[0], a[1]))
+			out(g, do_(g, .Concat, a[1], a[2]))
+			out(g, do_(g, .Concat, a[2], a[3]))
+			split(g, register(g, "l", 32), a[0], a[1], a[2], a[3])
+			branch(g, 0, c_(g))
+		}, want = `
+b0:  0x0010
+  t1:16 = concat a0.0, a1.0
+  t2:16 = concat a2.0, a3.0
+  goto b1
+b1:  0x0010  from b0, b1
+  t3:16 = phi  b0: t1, b1: t5
+  t4:16 = phi  b0: t2, b1: t6
+  a2.1  = t4[0:8]
+  a1.1  = t3[8:8]
+  o6.1  = concat a1.1, a2.1
+  a0.1  = l.0[0:8]
+  a1.2  = l.0[8:8]
+  a2.2  = l.0[16:8]
+  a3.1  = l.0[24:8]
+  t5:16 = l.0[0:16]
+  t6:16 = l.0[16:16]
+  if c.0 goto b1 else b2
+b2:  0x0011  from b1
+  return  a0 = a0.1, a1 = a1.2, a2 = a2.2, a3 = a3.1, o5 = t3, o6 = o6.1, o7 = t4, ...
+`},
+	}) {
+		g := Graph{n = 8}
+		graph_init(&g)
+		x.make(&g)
+		finish(&g)
+		forms: [Ssa_Version]Made_Up
+		defer for &m in forms do made_up_destroy(&m)
+		for &m in forms do if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		f := forms[.Simplified].f
+		stats, err := simplify.simplify(f, after = expect_valid_each_time(t, &forms[.Simplified]))
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &forms[.Simplified]))
+		sb := strings.builder_make(context.temp_allocator)
+		ssa.write_function(&sb, f)
+		want, _ := strings.replace_all(x.want, "\r\n", "\n", context.temp_allocator) // a checkout can have CRLF
+		testing.expectf(t, strings.to_string(sb) == strings.trim_left(want, "\n"), "%s: %v\n%s", x.name, stats.applied, strings.to_string(sb))
+		walk: Two_Forms_Walk
+		difference := walk_made_up(&forms[.Plain], &forms[.Simplified], &walk, 200, 20)
+		testing.expectf(t, difference == "", "%s: %s", x.name, difference)
+	}
+	free_all(context.temp_allocator)
+}
+
+// If a joined phi turns out to be one value, its places are gone for that reason, like those of any phi.
+@(test)
+simplify_rules_joined_phi_is_trivial :: proc(t: ^testing.T) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	branch(&g, 2, c_(&g))
+	split(&g, wide_(&g), x_(&g), y_(&g))
+	jump_to(&g, 3)
+	split(&g, wide_(&g), x_(&g), y_(&g))
+	next_instruction(&g)
+	out(&g, x_y(&g))
+	finish(&g)
+	m: Made_Up
+	defer made_up_destroy(&m)
+	if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	stats, err := simplify.simplify(m.f)
+	testing.expect(t, err == .None && stats.applied[.Join_Phis] == 1 && made_up_valid(t, &m))
+	testing.expect_value(t, outputs_text(m.f), "w")
+	for v in ([]V{x_(&g), y_(&g)}) {
+		p, ok := ssa.find_place(m.f, .Phi, MADE_UP_START + 3, v.reg)
+		testing.expectf(t, ok && p.value == ssa.NO_VALUE && p.gone == .Trivial_Phis, "%v", p^)
+	}
+	free_all(context.temp_allocator)
+}
+
+// Edges from blocks that cannot be reached have an argument, too, and it can say that two phis belong together. Phis that are in such blocks stay.
+@(test)
+simplify_rules_phis_out_of_reach :: proc(t: ^testing.T) {
+	Way :: enum {
+		An_Edge,
+		The_Phis,
+	}
+	for way in Way {
+		g := Graph{n = 8}
+		graph_init(&g)
+		branch(&g, 2, c_(&g))
+		if way == .An_Edge {
+			split(&g, wide_(&g), x_(&g), y_(&g))
+			jump_to(&g, 4)
+			branch(&g, 4, register(&g, "d", 1))
+			set(&g, x_(&g), do_(&g, .Not, x_(&g)))
+			set(&g, y_(&g), do_(&g, .Not, y_(&g)))
+			next_instruction(&g)
+		} else {
+			jump_to(&g, 3)
+			split(&g, add(&g, x_y(&g), wide_(&g)), x_(&g), y_(&g))
+			branch(&g, 2, register(&g, "d", 1))
+		}
+		out(&g, way == .An_Edge ? x_y(&g) : x_(&g))
+		finish(&g)
+		forms: [Ssa_Version]Made_Up
+		defer for &m in forms do made_up_destroy(&m)
+		for &m in forms {
+			if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+			f := m.f
+			for to, slot in f.blocks[0].term.succs do if f.blocks[to].addr == MADE_UP_START + (way == .An_Edge ? 1 : 2) {
+				made_up_cut(f, 0, slot)
+				break
+			}
+			testing.expect_value(t, f.blocks[0].term.kind, ssa.Terminator_Kind.Goto)
+			if !made_up_valid(t, &m) do return
+		}
+		stats, err := simplify.simplify(forms[.Simplified].f, rules = {.Join_Phis})
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &forms[.Simplified]))
+		testing.expectf(t, stats.applied[.Join_Phis] == (way == .An_Edge ? 1 : 0), "%v: %v", way, stats)
+		walk: Two_Forms_Walk
+		difference := walk_made_up(&forms[.Plain], &forms[.Simplified], &walk, 50, 10)
+		testing.expectf(t, difference == "", "%v: %s", way, difference)
+	}
+	free_all(context.temp_allocator)
+}
+
+// Which rule waits for which: a phi of two parts hides that one of them is the same on all ways, and that can come out only when sums are joined. And
+// a carry out of zeros still belongs to a sum that can be joined only once phis are.
+@(test)
+simplify_rules_phis_wait :: proc(t: ^testing.T) {
+	Way :: enum {
+		For_The_Others,
+		For_Chains,
+		Before_Carries,
+	}
+	for way in Way {
+		g := Graph{n = 8}
+		graph_init(&g)
+		x, y, p, zero := x_(&g), y_(&g), p_(&g), num(0, 8)
+		split(&g, wide_(&g), x, y)
+		next_instruction(&g)
+		want: [2]int // chains and phis
+		switch way {
+		case .For_The_Others:
+			out(&g, x_y(&g))
+			set(&g, x, add(&g, x, zero)) // x never changes
+			set(&g, y, do_(&g, .Mul, y, p))
+		case .For_Chains: // x + 1 - 1 is x, but the carries of both ask about the sums
+			out(&g, x_y(&g))
+			more := add(&g, x, num(1, 8))
+			more_y := add(&g, y, zero, carry_of(&g, more))
+			less := sub(&g, more, num(1, 8))
+			less_y := sub(&g, more_y, zero, carry_of(&g, less))
+			set(&g, x, less)
+			set(&g, y, do_(&g, .Mul, less_y, p))
+			want = {2, 0}
+		case .Before_Carries: // the concat is computed after the low part of the sum, but the phi is not
+			low := add(&g, p, zero)
+			high := add(&g, x_y(&g), num(5, 16), carry_of(&g, low))
+			out(&g, low)
+			split(&g, high, x, y)
+			want = {1, 1}
+		}
+		branch(&g, 1, c_(&g))
+		finish(&g)
+		forms: [Ssa_Version]Made_Up
+		defer for &m in forms do made_up_destroy(&m)
+		for &m in forms do if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		stats, err := simplify.simplify(forms[.Simplified].f)
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &forms[.Simplified]))
+		testing.expectf(t, [2]int{stats.applied[.Chain], stats.applied[.Join_Phis]} == want, "%v: %v", way, stats.applied)
+		walk: Two_Forms_Walk
+		difference := walk_made_up(&forms[.Plain], &forms[.Simplified], &walk, 100, 20)
+		testing.expectf(t, difference == "", "%v: %s", way, difference)
+	}
+	free_all(context.temp_allocator)
+}
+
+// One of two concats of a pair has found nothing that speaks for it and is gone then, before there is something: in the next pass it is found from the
+// other one.
+@(test)
+simplify_rules_phis_second_look :: proc(t: ^testing.T) {
+	g := Graph{n = 8}
+	graph_init(&g)
+	pair :: proc(g: ^Graph, name: string) -> [2]V { return {register(g, fmt.tprintf("%sl", name), 8), register(g, fmt.tprintf("%sh", name), 8)} }
+	concat :: proc(g: ^Graph, v: [2]V) -> V { return do_(g, .Concat, v[0], v[1]) }
+	store :: proc(g: ^Graph, v: V) { append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = v}) }
+	// Everything is behind branches. a is one of two numbers of which nothing says that they are ones, b is w on both ways, c is a or
+	// w, and d is a or another number.
+	a, b, c, d := pair(&g, "a"), pair(&g, "b"), pair(&g, "c"), pair(&g, "d")
+	w := wide_(&g)
+	branch(&g, 2, c_(&g))
+	for v in a do set(&g, v, do_(&g, .Not, v))
+	branch(&g, 4, register(&g, "f", 1))
+	split(&g, w, b[0], b[1])
+	split(&g, w, c[0], c[1])
+	for v in d do set(&g, v, do_(&g, .Not, v))
+	jump_to(&g, 5)
+	split(&g, w, b[0], b[1])
+	for v, i in c do set(&g, v, a[i])
+	for v, i in d do set(&g, v, a[i])
+	next_instruction(&g)
+	branch(&g, 7, register(&g, "g", 1))
+	store(&g, do_(&g, .And, concat(&g, d), do_(&g, .Xor, concat(&g, b), w))) // it is 0
+	next_instruction(&g)
+	store(&g, concat(&g, c)) // when this is joined, there is a concat of a
+	branch(&g, 9, register(&g, "h", 1))
+	store(&g, concat(&g, d))
+	next_instruction(&g)
+	finish(&g)
+	forms: [Ssa_Version]Made_Up
+	defer for &m in forms do made_up_destroy(&m)
+	for &m in forms do if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+	stats, err := simplify.simplify(forms[.Simplified].f)
+	testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &forms[.Simplified]))
+	testing.expect_value(t, stats.applied[.Join_Phis], 3)
+	walk: Two_Forms_Walk
+	difference := walk_made_up(&forms[.Plain], &forms[.Simplified], &walk, 100, 20)
+	testing.expect(t, difference == "", difference)
+	free_all(context.temp_allocator)
+}
+
+// Without memory it says so, also if that is missed while a pair wakes others.
+@(test)
+simplify_rules_phis_without_memory :: proc(t: ^testing.T) {
+	PAIRS :: 21
+	for star in ([]bool{false, true}) {
+		g := Graph{n = 8}
+		graph_init(&g)
+		if star do star_of_pairs(&g, PAIRS)
+		else do row_of_pairs(&g, PAIRS)
+		finish(&g)
+		for fail_at := 1; ; fail_at += 1 {
+			m: Made_Up
+			defer made_up_destroy(&m)
+			if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+			failing := Failing_Allocator{backing = context.allocator, fail_at = fail_at}
+			stats, err := simplify.simplify(m.f, {failing_allocator_proc, &failing})
+			enough := failing.calls < fail_at
+			testing.expectf(t, err == (enough ? ssa.Edit_Error.None : .Out_Of_Memory) && failing.alive == 0 && made_up_valid(t, &m), "a star %v, call %d: %v", star, fail_at, err)
+			if !enough do continue
+			testing.expect_value(t, stats.applied[.Join_Phis], PAIRS)
+			break
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+// All pairs are a number a behind one way, and on the other one a with its parts swapped. Only the last pair is a wide one there, and all others wait
+// for the concat of a that it needs then.
+@(private = "file")
+star_of_pairs :: proc(g: ^Graph, n: int) {
+	low, high := p_(g), q_(g)
+	branch(g, 2, c_(g))
+	for part in ([]V{low, high}) do set(g, part, do_(g, .Not, part))
+	next_instruction(g)
+	first := len(g.regs)
+	for _ in 0 ..< n do append(&g.regs, arch.Register{"l", 8, arch.REG_NONE, 0, false, false}, arch.Register{"h", 8, arch.REG_NONE, 0, false, false})
+	pair :: proc(first, i: int) -> [2]V { return {ir.reg(arch.Reg_Id(first + 2 * i), 8), ir.reg(arch.Reg_Id(first + 2 * i + 1), 8)} }
+	last := pair(first, n - 1)
+	assign :: proc(g: ^Graph, to: [2]V, low, high: V) {
+		set(g, to[0], low)
+		set(g, to[1], high)
+		next_instruction(g)
+	}
+	for i in 0 ..< n - 1 do assign(g, pair(first, i), high, low)
+	split(g, wide_(g), last[0], last[1])
+	branch(g, len(g.code) + 1 + n, register(g, "d", 1))
+	for i in 0 ..< n do assign(g, pair(first, i), low, high)
+	for i in 0 ..< n {
+		v := pair(first, i)
+		append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = do_(g, .Concat, v[0], v[1])})
+		next_instruction(g)
+	}
+}
+
+// Pair i is one of the numbers i and i - 1, of which each is one of two, behind a branch of its own. Only the last pair can be a wide one,
+// too. When that is joined, it needs the concat of the number before it, which is what the pair before it waits for.
+@(private = "file")
+row_of_pairs :: proc(g: ^Graph, n: int) {
+	x, y, c := x_(g), y_(g), c_(g)
+	numbers := [2][2]V{{p_(g), q_(g)}, {register(g, "r", 8), register(g, "s", 8)}} // the last two
+	for i in 0 ..= n {
+		now, before := numbers[i % 2], numbers[1 - i % 2]
+		for part, k in now do set(g, part, num(u64(2 * i + k), 8))
+		branch(g, len(g.code) + 2, c)
+		for part in now do set(g, part, do_(g, .Not, part))
+		next_instruction(g)
+		if i == 0 do continue
+		set(g, x, now[0])
+		set(g, y, now[1])
+		at := len(g.code)
+		branch(g, i == n ? at + 3 : at + 2, c)
+		set(g, x, before[0])
+		set(g, y, before[1])
+		if i == n {
+			branch(g, at + 3, register(g, "d", 1))
+			split(g, wide_(g), x, y)
+		}
+		next_instruction(g)
+		append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = x_y(g)})
+	}
+}
+
+// The time grows with the length of the code.
+@(test)
+simplify_rules_phis_are_linear :: proc(t: ^testing.T) {
+	Way :: enum {
+		Numbers, // many in one loop
+		Edges,   // to one pair
+		Copies,  // of one concat of two phis with many edges, which do not belong together
+		Nest,    // loops inside of each other
+		Row,     // each pair is joined only once the next one is
+		Star,    // all pairs are joined only once the last one is
+	}
+	work_for :: proc(t: ^testing.T, way: Way, n: int) -> (work, size: int) {
+		store :: proc(g: ^Graph, v: V) { append(&g.now, ir.Op{code = .Store, space = 1, a = register(g, "sp", 16), b = v}) }
+		g := Graph{n = 8}
+		graph_init(&g)
+		x, y, c, d := x_(&g), y_(&g), c_(&g), register(&g, "d", 1)
+		joined := n
+		switch way {
+		case .Numbers:
+			for i in 0 ..< n {
+				// By their numbers, as to look for a name takes long.
+				append(&g.regs, arch.Register{"l", 8, arch.REG_NONE, 0, false, false}, arch.Register{"h", 8, arch.REG_NONE, 0, false, false})
+				low, high := ir.reg(arch.Reg_Id(len(g.regs) - 2), 8), ir.reg(arch.Reg_Id(len(g.regs) - 1), 8)
+				split(&g, add(&g, do_(&g, .Concat, low, high), num(u64(i + 1), 16)), low, high)
+				next_instruction(&g)
+			}
+			branch(&g, 0, c)
+		case .Edges, .Copies:
+			for i in 0 ..< n {
+				if way == .Edges do split(&g, add(&g, wide_(&g), num(u64(i), 16)), x, y)
+				else {
+					set(&g, x, do_(&g, .Mul, x, num(3, 8)))
+					set(&g, y, do_(&g, .Mul, y, num(5, 8)))
+				}
+				branch(&g, n, i % 2 == 0 ? c : d)
+			}
+			// Beside each other, so that Equal leaves all of them.
+			for _ in 0 ..< (way == .Edges ? 1 : n) {
+				branch(&g, len(g.code) + 2, c)
+				store(&g, x_y(&g))
+				next_instruction(&g)
+			}
+			joined = way == .Edges ? 1 : 0
+		case .Nest:
+			for _ in 0 ..< n {
+				set(&g, c, do_(&g, .Not, c)) // so that each loop has a start of its own
+				next_instruction(&g)
+			}
+			split(&g, add(&g, x_y(&g), num(1, 16)), x, y)
+			#reverse for _, i in g.code[:n] do branch(&g, i, i % 2 == 0 ? c : d)
+		case .Row:
+			row_of_pairs(&g, n)
+		case .Star:
+			star_of_pairs(&g, n)
+		}
+		finish(&g)
+		m: Made_Up
+		defer made_up_destroy(&m)
+		if !made_up_init(t, &m, g.regs[:], 0, g.code[:]) do return
+		stats, err := simplify.simplify(m.f)
+		testing.expect(t, err == .None && !stats.stopped && made_up_valid(t, &m))
+		testing.expectf(t, stats.applied[.Join_Phis] == joined, "%v: joined %d and not %d", way, stats.applied[.Join_Phis], joined)
+		return stats.work, len(m.f.values)
+	}
+	for way in Way {
+		n := 250
+		since := time.tick_now()
+		small, few := work_for(t, way, n)
+		between := time.tick_now()
+		large, many := work_for(t, way, 4 * n)
+		log.infof("phis, %v: work %d and %d for %d and %d values, with the building %v and %v", way, small, large, few, many, time.tick_diff(since, between), time.tick_since(between))
+		testing.expectf(t, small > n && many > 3 * few && 4 * large * few < 5 * small * many, "%v: work %d for %d values, %d for %d", way, small, few, large, many)
+		free_all(context.temp_allocator)
+	}
+}
+
 // --- random functions ---------------------------------------------------------------------------
 
 // Any value of that width: one of this instruction, a register, a constant, or made from something wider or narrower.
@@ -2075,6 +3448,74 @@ random_chains :: proc(g: ^Graph, several: bool) {
 	finish(g)
 }
 
+// Numbers of two to four parts, which are computed whole or part by part, become each other, change places or get another part, in loops and behind
+// branches of all kinds.
+@(private = "file")
+random_loops :: proc(g: ^Graph) {
+	graph_init(g)
+	register(g, "c", 1)
+	register(g, "d", 1)
+	N :: 4
+	parts: [N][]V
+	width := rand.choice([]u8{8, 8, 8, 3, 16})
+	count := rand.choice([]int{2, 2, 3, 4})
+	narrow := rand.int_max(4) == 0 // the last part
+	for &list, i in parts {
+		list = make([]V, count, context.temp_allocator)
+		for &v, k in list do v = register(g, fmt.tprintf("n%d_%d", i, k), narrow && k == count - 1 ? 2 : width)
+	}
+	bits := u8(0)
+	for v in parts[0] do bits += v.bits
+	whole :: proc(g: ^Graph, list: []V) -> V {
+		v := list[0]
+		for x in list[1:] do v = do_(g, .Concat, v, x)
+		return v
+	}
+	length := 4 + rand.int_max(8)
+	for _ in 0 ..< length {
+		for _ in 0 ..< 1 + rand.int_max(2) {
+			a, b := rand.choice(parts[:]), rand.choice(parts[:])
+			switch rand.int_max(12) {
+			case 0, 1, 2: // as a whole
+				by := rand.int_max(2) == 0 ? num(random_value(bits), bits) : whole(g, b)
+				split(g, do_(g, rand.choice([]ir.Op_Code{.Add, .Sub, .Xor, .Mul}), whole(g, a), by), ..a)
+			case 3, 4: // part by part
+				carry: V
+				sums := make([]V, count, context.temp_allocator)
+				for &s, k in sums {
+					s = add(g, a[k], b[k], carry)
+					carry = carry_of(g, s)
+				}
+				for s, k in sums do set(g, a[k], s)
+			case 5, 6: // another number
+				list := make([]V, count, context.temp_allocator)
+				for &v, k in list do v = kept(g, b[k])
+				for v, k in list do set(g, a[k], v)
+			case 7: // a constant
+				for v in a do set(g, v, num(random_value(v.bits), v.bits))
+			case 8: // something wide that is no number
+				split(g, register(g, "w", bits), ..a)
+			case 9: // two parts change places
+				if a[0].bits != a[1].bits do continue
+				first := kept(g, a[0])
+				set(g, a[0], a[1])
+				set(g, a[1], first)
+			case 10: // one part alone
+				k := rand.int_max(count)
+				set(g, a[k], do_(g, .Not, b[k]))
+			case 11: // two numbers in one, with the parts between them in another order
+				if count > 2 || bits > 32 do continue
+				out(g, do_(g, .Concat, whole(g, a), whole(g, b)))
+			}
+		}
+		if rand.int_max(4) == 0 do out(g, whole(g, rand.choice(parts[:])))
+		if rand.int_max(3) > 0 do branch(g, rand.int_max(length + 1), register(g, rand.int_max(2) == 0 ? "c" : "d", 1))
+		else do next_instruction(g)
+	}
+	out(g, whole(g, parts[0]))
+	finish(g)
+}
+
 // Random functions with all rules together. Four parts, so that they run beside each other.
 @(test)
 simplify_random_functions_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_1) }
@@ -2092,15 +3533,29 @@ simplify_random_functions_cut :: proc(t: ^testing.T) { random_functions(t, 20261
 // And with registers that are parts of others. One instruction can write several of them, so that one value has the origins
 // and places of what later comes from different ones.
 @(test)
-simplify_random_functions_parts :: proc(t: ^testing.T) { random_functions(t, 20261230_6, parts = true) }
+simplify_random_functions_parts :: proc(t: ^testing.T) { random_functions(t, 20261230_6, of = .Parts) }
 
 // Of random chains, where the rules for them have most to do.
 @(test)
-simplify_random_chains_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_6, of_chains = true) }
+simplify_random_chains_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_6, of = .Chains) }
 @(test)
-simplify_random_chains_2 :: proc(t: ^testing.T) { random_functions(t, 20261229_7, of_chains = true) }
+simplify_random_chains_2 :: proc(t: ^testing.T) { random_functions(t, 20261229_7, of = .Chains) }
 @(test)
-simplify_random_chains_cut :: proc(t: ^testing.T) { random_functions(t, 20261229_8, true, of_chains = true) }
+simplify_random_chains_cut :: proc(t: ^testing.T) { random_functions(t, 20261229_8, true, of = .Chains) }
+
+// Of loops with numbers in parts, where phis have to be joined.
+@(test)
+simplify_random_loops_1 :: proc(t: ^testing.T) { random_functions(t, 20261229_9, of = .Loops) }
+@(test)
+simplify_random_loops_cut :: proc(t: ^testing.T) { random_functions(t, 20261230_0, true, of = .Loops) }
+
+@(private = "file")
+Random_Kind :: enum {
+	All, // operations
+	Parts, // the same, and some registers are parts of others
+	Chains,
+	Loops,
+}
 
 // Cuts up to three branches. How many blocks cannot be reached then?
 @(private = "file")
@@ -2118,7 +3573,7 @@ cut_branches :: proc(f: ^ssa.Function, seed: u64) -> (lost: int) {
 }
 
 @(private = "file")
-random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, of_chains := false, parts := false) {
+random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, of := Random_Kind.All) {
 	applied: [simplify.Rule]int
 	not_joined: [simplify.Not_Joined]int
 	walk: Two_Forms_Walk
@@ -2129,10 +3584,14 @@ random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, of_chains
 		seed := first_seed * 10000 + u64(n)
 		random := rand.create(seed)
 		context.random_generator = rand.default_random_generator(&random)
-		several := cut || n % 3 > 0
+		several := cut || of == .Loops || n % 3 > 0
 		g: Graph
-		if of_chains do random_chains(&g, several)
-		else do random_function(&g, several, parts)
+		switch of {
+		case .All:    random_function(&g, several)
+		case .Parts:  random_function(&g, several, parts = true)
+		case .Chains: random_chains(&g, several)
+		case .Loops:  random_loops(&g)
+		}
 
 		forms: [3]Made_Up
 		defer for &m in forms do made_up_destroy(&m)
@@ -2166,13 +3625,15 @@ random_functions :: proc(t: ^testing.T, first_seed: u64, cut := false, of_chains
 		}
 		if !testing.expectf(t, difference == "", "seed %d: %s", seed, difference) do return
 	}
-	rare := bit_set[simplify.Rule]{.Chain, .Carry_Of_Zeros, .Carry_Of_Constants, .Zero_Chain}
-	if of_chains {
-		rare = {.Sums, .Small_Addend}
+	rare := bit_set[simplify.Rule]{.Chain, .Join_Phis, .Carry_Of_Zeros, .Carry_Of_Constants, .Zero_Chain}
+	#partial switch of {
+	case .Loops: rare = ~{.Join_Phis, .Chain, .Join_Pieces, .Piece, .Equal}
+	case .Chains:
+		rare = {.Sums, .Small_Addend, .Join_Phis}
 		for k, why in not_joined do testing.expectf(t, k > 20, "%v only %d times", why, k)
 	}
 	for k, rule in applied do if rule not_in rare do testing.expectf(t, k > 60, "%v was applied only %d times", rule, k)
-	if cut do testing.expectf(t, lost > (of_chains ? 100 : 500), "only %d blocks cannot be reached", lost)
+	if cut do testing.expectf(t, lost > (of == .All ? 500 : 100), "only %d blocks cannot be reached", lost)
 	log.infof("random functions: rules applied %v, not joined %v, %d blocks with phis, %d out of reach, %v, %d times with another argument", applied, not_joined, loops, lost, walk, tally.bases)
 	free_all(context.temp_allocator)
 }

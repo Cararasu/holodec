@@ -101,7 +101,7 @@ Printer :: struct {
 	detail:    Detail,
 	shown:     []bool,
 	number:    []u32,
-	untouched: []bool, // see find_untouched
+	untouched: Untouched,
 	work:      [dynamic]Value_Id,
 	line:      strings.Builder,
 }
@@ -174,14 +174,13 @@ print :: proc(sb: ^strings.Builder, f: ^Function, detail: Detail, scratch: mem.A
 		detail    = detail,
 		shown     = make([]bool, len(f.values), scratch),
 		number    = make([]u32, len(f.values), scratch),
-		untouched = make([]bool, len(f.values), scratch),
 		work      = make([dynamic]Value_Id, scratch),
 		line      = strings.builder_make(scratch),
 	}
 	if detail == .Complete {
 		for &s in p.shown do s = true
 	} else {
-		find_untouched(&p)
+		p.untouched = find_untouched(f, scratch)
 		find_shown(&p)
 	}
 	number_values(&p)
@@ -227,37 +226,6 @@ made_at :: proc(f: ^Function, id: Value_Id) -> (addr, site: Maybe(u64)) {
 
 // --- what is shown ------------------------------------------------------------------------------
 
-// Values that a register has without this function having written it: the one at the entry, what a
-// call left in it, and phis of only these. A group of phis that refer to each other counts, too.
-@(private = "file")
-find_untouched :: proc(p: ^Printer) {
-	f := p.f
-	for &v, i in f.values {
-		#partial switch v.kind {
-		case .Entry, .Phi: p.untouched[i] = v.type == .Bits
-		case .Result:      p.untouched[i] = v.type == .Bits && f.values[v.args[0]].kind == .Call
-		}
-	}
-	for b in f.blocks do for phi in b.phis do append(&p.work, phi)
-	for len(p.work) > 0 {
-		phi := pop(&p.work)
-		if !p.untouched[phi] do continue
-		ok := true
-		for arg in args(f, phi) do ok &&= is_untouched(p, arg, int(f.values[phi].imm))
-		if ok do continue
-		p.untouched[phi] = false
-		for use := f.values[phi].users; use != 0; use = f.uses[use].next {
-			user, _ := user_value(f.uses[use].user) or_continue
-			if f.values[user].kind == .Phi do append(&p.work, user)
-		}
-	}
-}
-
-@(private = "file")
-is_untouched :: proc(p: ^Printer, id: Value_Id, var: int) -> bool {
-	return p.untouched[id] && p.f.values[id].imm == u64(var)
-}
-
 // Whether a call or exit names the register, which has the value `id` there.
 @(private = "file")
 is_listed :: proc(p: ^Printer, var: int, id: Value_Id, is_return: bool) -> bool {
@@ -265,7 +233,7 @@ is_listed :: proc(p: ^Printer, var: int, id: Value_Id, is_return: bool) -> bool 
 	v := p.f.vars[var]
 	if v.reg == REG_NONE || p.f.arch.registers[v.reg].bits == 1 do return false
 	if is_return && v.reg == p.f.arch.stack_pointer do return false
-	return !is_untouched(p, id, var)
+	return !is_untouched(&p.untouched, p.f, id, var)
 }
 
 @(private = "file")

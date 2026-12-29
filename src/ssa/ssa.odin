@@ -16,6 +16,8 @@ Block_Id :: distinct u32
 
 NO_VALUE :: Value_Id(0)
 NO_BLOCK :: max(Block_Id)
+// The variable of a phi that is of none: a pass has put it into the place of phis of several, each of which has some of its bits.
+NO_VAR :: max(u64)
 
 @(private)
 REG_NONE :: arch.REG_NONE
@@ -25,7 +27,7 @@ Kind :: enum u8 {
 	Removed,   // args[0] says what has replaced it, see `resolve`, or is NO_VALUE if nothing uses it any more
 	Const,     // imm; one per (value, width) in a function, in no block
 	Entry,     // what variable `imm` holds when the function is entered; in the first block
-	Phi,       // of variable `imm`, one argument per edge into the block
+	Phi,       // of variable `imm`, or NO_VAR, one argument per edge into the block
 	Op,        // what the ir operation `code` makes
 	Call,      // no value of its own. args: the target, then every variable
 	Intrinsic, // no value of its own. imm: the id, args: every space
@@ -108,7 +110,7 @@ Block :: struct {
 	kind:   Block_Kind,
 	addr:   u64, // first instruction; for Exit the instruction that leaves
 	preds:  [dynamic]Pred,
-	phis:   [dynamic]Value_Id, // in the order of the variables, registers first
+	phis:   [dynamic]Value_Id, // in the order of the variables, registers first, then those of no variable
 	values: [dynamic]Value_Id, // in the order they are computed. Loads, stores and ordered writes must stay in it
 	term:   Terminator,
 }
@@ -160,7 +162,7 @@ Origin :: struct {
 // instruction that writes the register.
 Place_Kind :: enum u8 {
 	Entry,       // (function entry, register): the value it comes in with
-	Phi,         // (block start, register): there is a phi for it
+	Phi,         // (block start, register): there is a phi for it, or one of no variable, where it has these bits
 	Write,       // (instruction, register), the only one whose site can be another address
 	Call_Result, // (call instruction, register): the value after the call
 }

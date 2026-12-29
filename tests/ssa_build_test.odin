@@ -4520,3 +4520,111 @@ ssa_valid_after_random_replaces :: proc(t: ^testing.T) {
 	testing.expectf(t, whole > 1000 && pieces > 1000, "%d values and %d pieces replaced", whole, pieces)
 	free_all(context.temp_allocator)
 }
+
+// --- phis of no variable -------------------------------------------------------------------------
+
+// Puts one phi in the place of those for b and c at the start of LOOP.
+@(private = "file")
+join_phis_of_loop :: proc(f: ^ssa.Function) -> ssa.Value_Id {
+	b := f.blocks[LOOP]
+	p, q := b.phis[0], b.phis[1]
+	assert(ssa.edit_begin(f) == .None)
+	list: [3]ssa.Value_Id
+	for &arg, i in list do arg, _ = ssa.insert_at_end(f, b.preds[i].block, .Concat, 16, {ssa.args(f, p)[i], ssa.args(f, q)[i]})
+	id, err := ssa.insert_phi(f, LOOP, 16, list[:])
+	assert(err == .None && ssa.replace(f, p, id, {0, 8}) == .None && ssa.replace(f, q, id, {8, 8}) == .None)
+	ssa.edit_end(f)
+	assert(ssa.validate(f) == {})
+	return id
+}
+
+@(test)
+ssa_validate_phis_of_no_variable :: proc(t: ^testing.T) {
+	expect_damage(t, {
+		proc(f: ^ssa.Function) -> ssa.Invalid { // it has no register
+			id := join_phis_of_loop(f)
+			f.values[id].reg = SP // of its width
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // nor is it a memory
+			id := join_phis_of_loop(f)
+			f.values[id].type, f.values[id].bits, f.values[id].space = .Memory, 0, DATA
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // other numbers are variables
+			id := join_phis_of_loop(f)
+			f.values[id].imm = ssa.NO_VAR - 1
+			return wrong(f, .Bad_Value, id)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { return has_address(f, join_phis_of_loop(f)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Width, join_phis_of_loop(f), 1, ssa.constant(f, 1, 8)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { return wrong_arg(f, .Wrong_Type, join_phis_of_loop(f), 2, memory_at_entry(f, DATA)) },
+		proc(f: ^ssa.Function) -> ssa.Invalid { // it comes after those of the variables
+			phis := &f.blocks[LOOP].phis
+			assert(ssa.edit_begin(f) == .None)
+			id, _ := ssa.insert_phi(f, LOOP, 8, ssa.args(f, phis[0]))
+			ssa.edit_end(f)
+			assert(ssa.validate(f) == {} && phis[2] == id)
+			phis[1], phis[2] = phis[2], phis[1]
+			return wrong(f, .Phi_Order, phis[2])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // two of them may be in any order
+			phis := &f.blocks[LOOP].phis
+			assert(ssa.edit_begin(f) == .None)
+			for nth in 0 ..< 2 do ssa.insert_phi(f, LOOP, 8, ssa.args(f, phis[nth]))
+			ssa.edit_end(f)
+			phis[2], phis[3] = phis[3], phis[2]
+			return {}
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // the place of a phi of another block
+			id := join_phis_of_loop(f)
+			_ = add_place(f, .Phi)
+			p := &f.places[len(f.places) - 1]
+			p.value = id
+			relink_places(f)
+			return wrong_place(f, .Unexpected_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // a part of a register has no phi
+			join_phis_of_loop(f)
+			p := &f.places[find_place_index(f, .Phi, B)]
+			p.reg = AH
+			return wrong_place(f, .Unexpected_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // both have the low bits
+			join_phis_of_loop(f)
+			f.places[find_place_index(f, .Phi, C)].offset = 0
+			relink_places(f)
+			return wrong_place(f, .Bad_Place, f.places[find_place_index(f, .Phi, B)]) // the second one in the list
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // or one bit of them
+			join_phis_of_loop(f)
+			f.places[find_place_index(f, .Phi, C)].offset = 7
+			relink_places(f)
+			return wrong_place(f, .Bad_Place, f.places[find_place_index(f, .Phi, B)])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // of three, the first and the last one have a bit together
+			id := join_phis_of_loop(f)
+			b, c := find_place_index(f, .Phi, B), find_place_index(f, .Phi, C)
+			p := ssa.Place{addr = f.places[c].addr, site = f.places[c].site, kind = .Phi, reg = Z, value = id, offset = 7, bits = 1}
+			if old, found := ssa.find_place(f, .Phi, p.addr, Z); found do old^ = p
+			else do inject_at(&f.places, c + 1, p)
+			relink_places(f)
+			assert(f.places[f.places[f.meta[id].places].next].reg == C) // it is between them
+			return wrong_place(f, .Bad_Place, f.places[b])
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // it leads to a value that is no phi
+			join_phis_of_loop(f)
+			p := &f.places[find_place_index(f, .Phi, B)]
+			p.value = find_op(f, .Neg)
+			relink_places(f)
+			return wrong_place(f, .Unexpected_Place, p^)
+		},
+		proc(f: ^ssa.Function) -> ssa.Invalid { // what is written there is not the same, and can have any of the bits
+			id := join_phis_of_loop(f)
+			p := &f.places[find_place_index(f, .Write, AH)]
+			p.value, p.offset = id, 4
+			relink_places(f)
+			return {}
+		},
+	})
+}

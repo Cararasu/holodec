@@ -108,7 +108,7 @@ Replace_Error :: enum u8 {
 	Cyclic,          // `old` is an argument of `new`, which is no phi. Longer ways are not looked for
 	Carry_Asked_For, // a Carry or Overflow asks about `old`, and `new` is another operation
 	Orders_Memory,   // `old` is a memory that an Ordered_Write gives: accesses could pass the write then
-	No_Pass,         // `old` is a phi, whose place needs a reason to be gone, and `pass` is None or Unused
+	No_Pass,         // `old` is a phi, whose place needs a reason to be gone, and `pass` is None or Unused. Not if the place moves
 	Unknown_Basis,   // Function.bases does not have `basis`; it can be one of another table
 }
 
@@ -118,7 +118,8 @@ Replace_Error :: enum u8 {
 //
 // The origins and places of `old` go to `new`. If `old` has no effect, it is removed: `resolve` finds
 // from it what its users have now, `new` or an Extract of the piece, so always as many bits as `old`.
-// The place of a phi is then gone, with `pass` as the reason, so a phi needs one. Loads, stores, results,
+// The place of a phi is then gone, with `pass` as the reason, so a phi needs one: nothing is chosen there any more. But if `new` is a
+// phi of no variable in the same block, that does the same there. Then `pass` can be None, and the place moves, too. Loads, stores, results,
 // also those of ordered writes, and entry values stay where they are, without users. The memory that an
 // ordered write gives cannot be replaced at all (`Orders_Memory`).
 //
@@ -151,7 +152,8 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	if n.kind != .Phi && slice.contains(args(f, new), old) do return .Cyclic
 	asked := carry_asked_for(f, old)
 	if asked && !(whole && same_operation(f, old, new)) do return .Carry_Asked_For
-	if o.kind == .Phi && (pass == .None || pass == .Unused) do return .No_Pass
+	joined := o.kind == .Phi && pass == .None && n.kind == .Phi && n.imm == NO_VAR && n.block == o.block
+	if o.kind == .Phi && (pass == .None || pass == .Unused) && !joined do return .No_Pass
 	if !facts.basis_exists(&f.bases, basis) do return .Unknown_Basis
 	basis := basis
 	if asked do for id in ([2]Value_Id{old, new}) do basis = facts.basis_union(&f.bases, basis, all_args_basis(f, id))
@@ -171,7 +173,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 			inject_at(list, found ? at + 1 : 0, by) // a phi is not in the list, but before it
 		}
 	}
-	if whole && n.reg == REG_NONE && n.kind != .Const do f.values[new].reg = o.reg
+	if whole && n.reg == REG_NONE && n.kind != .Const && n.kind != .Phi do f.values[new].reg = o.reg
 
 	for use := o.users; use != 0; {
 		next := f.uses[use].next
@@ -186,7 +188,7 @@ replace :: proc(f: ^Function, old, new: Value_Id, piece := Piece{}, pass := Pass
 	for at := f.meta[old].places; at != 0; {
 		p := &f.places[at]
 		next := p.next
-		if p.kind == .Phi && removed {
+		if p.kind == .Phi && removed && !joined {
 			p.value, p.next, p.gone, p.basis = NO_VALUE, 0, pass, 0
 		} else {
 			p.value = new

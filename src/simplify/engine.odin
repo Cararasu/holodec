@@ -10,7 +10,7 @@ import "../ssa"
 // here, so that no rule can leave out users, places, origins or what a result rests on.
 
 // Looks at `id`, a value of a block that something uses, and calls `instead` if it applies. Nothing else may change
-// the function, but for `insert`, `ssa.insert_at_end` and `ssa.constant`: it can make values for its answers.
+// the function, but for `insert`, `ssa.insert_at_end`, `ssa.insert_phi` and `ssa.constant`: it can make values for its answers.
 // What it makes and nothing uses then is removed again.
 //
 // The block of `id` is one that can be reached. In others, which a pass has cut off, a value can be made from itself (x = y + 1
@@ -31,8 +31,9 @@ import "../ssa"
 //   has changed is looked at again.
 // All this is only about time, as the last pass finds nothing any more.
 //
-// `id` can be a phi, and a rule can look at phis and through them. But for now it cannot answer for one: the
-// place of a phi that is replaced must say why it is gone, and there is no reason for that yet but `Trivial_Phis`.
+// `id` can be a phi, and a rule can look at phis and through them. But it can put only a phi of no variable in the same block in the
+// place of one. For anything else the place of the old one must say why it is gone, and there is no reason for that yet but
+// `Trivial_Phis`.
 //
 // A rule must make something smaller in an order that no other rule of its group makes larger, or the two would
 // undo each other for ever. See STAGES for that order.
@@ -90,6 +91,7 @@ Engine :: struct {
 	lost:    [dynamic]ssa.Value_Id, // what has lost a user
 
 	equal:   Equal_Table, // for the rule Equal
+	pairs:   Pair_Table,  // for the rule Join_Phis
 
 	allocator: mem.Allocator, // of all of it
 }
@@ -129,6 +131,7 @@ engine_init :: proc(e: ^Engine, f: ^ssa.Function, after := After_Rule{}, allocat
 	e.marks.allocator = allocator
 	e.lookers.allocator = allocator
 	equal_init(e)
+	pairs_init(e)
 	if reserve(&e.queue, len(f.values)) != nil do return .Out_Of_Memory
 
 	context.allocator = allocator
@@ -155,6 +158,7 @@ engine_destroy :: proc(e: ^Engine) {
 	delete(e.order, e.allocator)
 	ssa.dominators_destroy(&e.doms, e.allocator)
 	equal_destroy(e)
+	pairs_destroy(e)
 }
 
 // For a rule: the argument number `nth` of a value. Its answers rest on that of all arguments it has asked for, also
@@ -187,11 +191,12 @@ insert :: proc(e: ^Engine, code: ir.Op_Code, bits: u8, arguments: []ssa.Value_Id
 // `ssa.replace` can refuse one: if a carry asks about `old`, or if `new` is made from it. Then `old` stays, and the
 // others are taken all the same. So the answers for the carries must come before that for what they ask about.
 //
-// `old` must not be a phi, see `Rule_Proc`. Each `old` can be there only once, and `new` must not be the `old` of
-// an answer before it: both would be gone.
+// If `old` is a phi, `new` must be one of no variable in the same block, see `Rule_Proc`. Each `old` can be there only
+// once, and `new` must not be the `old` of an answer before it: both would be gone.
 instead :: proc(e: ^Engine, old, new: ssa.Value_Id, piece := ssa.Piece{}, loc := #caller_location) {
 	assert(new != ssa.NO_VALUE, "a rule answers with no value", loc)
-	assert(e.f.values[old].kind != .Phi, "a rule cannot replace a phi yet", loc)
+	o, n := &e.f.values[old], &e.f.values[new]
+	assert(o.kind != .Phi || (n.kind == .Phi && n.imm == ssa.NO_VAR && n.block == o.block), "a rule cannot replace a phi by that", loc)
 	if _, err := append(&e.answers, Answer{old, new, piece}); err != nil do e.no_memory = true
 }
 
@@ -209,8 +214,8 @@ instead :: proc(e: ^Engine, old, new: ssa.Value_Id, piece := ssa.Piece{}, loc :=
 // stays where it is. But if each of these is found only by an answer of its own, and the one that dominates the others last, then each
 // one does take the place of the one before it. That is the slow chain of replacements that ssa/insert.odin tells of at its start.
 //
-// It ends: only an answer that is taken puts something into the queue or leads to another pass, and there are
-// at most e.left of those. A refused one changes nothing, as what the rule has made for it is removed again.
+// It ends: only an answer that is taken leads to another pass, and there are at most e.left of those. In a pass each value is
+// put into the queue only so often. A refused one changes nothing, as what the rule has made for it is removed again.
 run_group :: proc(e: ^Engine, rules: ^[$Rule]Rule_Proc, group: bit_set[Rule], applied: ^[Rule]int) -> ssa.Edit_Error {
 	f := e.f
 	for changed := !e.stopped; changed; {
@@ -218,6 +223,7 @@ run_group :: proc(e: ^Engine, rules: ^[$Rule]Rule_Proc, group: bit_set[Rule], ap
 		e.removed += ssa.remove_unused(f) or_return
 		for &mark in e.marks do mark = {}
 		clear(&e.lookers)
+		pairs_clear(e)
 		e.work += len(f.values)
 		// All before the first change: a value that is replaced has no next one.
 		for block in e.order do for list in ssa.Block_List {
@@ -319,6 +325,13 @@ apply :: proc(e: ^Engine, made: int) -> (done: bool, err: ssa.Edit_Error) {
 	enqueue_in_order(e, e.users[:]) or_return
 	for id in e.lost do enqueue(e, id) or_return
 	return
+}
+
+// For a rule: `id` is to be looked at again, for another reason than those that `apply` knows. This is no change that leads to another pass, and
+// in this one it is done only so often. Lack of memory is noted.
+@(private)
+look_again :: proc(e: ^Engine, id: ssa.Value_Id) {
+	if enqueue(e, id) != .None do e.no_memory = true
 }
 
 @(private = "file")

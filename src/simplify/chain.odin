@@ -51,8 +51,8 @@ chain :: proc(e: ^Engine, id: ssa.Value_Id) {
 	// make a constant for each operand, too. They fit, as the carry between the parts asks, too, and needs only one of its three.
 	if !make_room(e, 3 * n + 3) do return
 
-	x := put_together(e, low, arg(e, low, 0), arg(e, high, 0))
-	y := put_together(e, low, arg(e, low, 1), arg(e, high, 1))
+	x := put_together(e, Before(low), arg(e, low, 0), arg(e, high, 0))
+	y := put_together(e, Before(low), arg(e, low, 1), arg(e, high, 1))
 	operands := [3]ssa.Value_Id{x, y, ssa.NO_VALUE}
 	count := int(f.values[low].n_args)
 	if count == 3 do operands[2] = arg(e, low, 2)
@@ -118,10 +118,20 @@ count_not_joined :: proc(e: ^Engine) -> (count: [Not_Joined]int) {
 	return
 }
 
-// concat(low, high) directly before `before`, for an operand. Constants at the high end become one, as the parts come one after the
+@(private)
+Before :: distinct ssa.Value_Id
+@(private)
+End_Of :: distinct ssa.Block_Id
+@(private)
+Position :: union #no_nil {
+	Before,
+	End_Of,
+}
+
+// concat(low, high) at that position, for an operand or the argument of a phi. Constants at the high end become one, as the parts come one after the
 // other: x, 0, 0 is concat(x, 0) and not concat(concat(x, 0), 0). All else is for the rules about pieces.
-@(private = "file")
-put_together :: proc(e: ^Engine, before, low, high: ssa.Value_Id) -> ssa.Value_Id {
+@(private)
+put_together :: proc(e: ^Engine, at: Position, low, high: ssa.Value_Id) -> ssa.Value_Id {
 	f := e.f
 	low, high := low, high
 	bits := f.values[low].bits + f.values[high].bits
@@ -138,7 +148,16 @@ put_together :: proc(e: ^Engine, before, low, high: ssa.Value_Id) -> ssa.Value_I
 			low, high = rest, ssa.constant(f, l | k << between, between + f.values[high].bits)
 		}
 	}
-	return insert(e, .Concat, bits, {low, high}, before = before)
+	id: ssa.Value_Id
+	switch position in at {
+	case Before:
+		id = insert(e, .Concat, bits, {low, high}, before = ssa.Value_Id(position))
+	case End_Of:
+		err: ssa.Insert_Error
+		id, err = ssa.insert_at_end(f, ssa.Block_Id(position), .Concat, bits, {low, high})
+		assert(err == .None)
+	}
+	return id
 }
 
 @(private)
